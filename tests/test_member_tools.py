@@ -8,6 +8,7 @@ from backend.agent.runtime import AgentRuntime
 from backend.competition.conversation import ToolCall, Turn
 from backend.members.adapters import ACTION_KINDS, MemberAction
 from backend.members.member_tools import (
+    PLANNER_ONLY_OPERATIONS,
     MEMBER_TOOL_NAMES,
     MEMBER_TOOLS,
     TOOL_ACTIONS,
@@ -85,8 +86,13 @@ def runtime(turns, executor, **kwargs):
 
 
 def test_every_action_kind_has_exactly_one_tool():
-    """The split must not quietly drop a capability."""
-    assert set(TOOL_ACTIONS.values()) == set(ACTION_KINDS)
+    """The split must not quietly drop a capability.
+
+    plan_work is the one exception by design: planning belongs to Diamond, so the
+    Member surface exposes no tool for it (the store enforces the same rule).
+    """
+    planner_tools = {f"pentest_{operation}" for operation in PLANNER_ONLY_OPERATIONS}
+    assert set(TOOL_ACTIONS.values()) == set(ACTION_KINDS) - planner_tools
     assert len(MEMBER_TOOLS) == len(MEMBER_TOOL_NAMES) == len(set(MEMBER_TOOL_NAMES))
     for tool in MEMBER_TOOLS:
         assert tool["name"] in TOOL_ACTIONS
@@ -106,7 +112,6 @@ def test_each_tool_payload_builds_a_valid_member_action():
         "list_tools": {},
         "get_tool": {"name": "nmap"},
         "skill_read": {"name": "ctf-web"},
-        "report": {"progress": "stuck", "difficulty": "high"},
         "declare_intent": {"description": "probe the admin panel"},
         "conclude": {"description": "confirmed LFI"},
         "submit_flag": {"flag": "flag{x}", "description": "derived from LFI"},

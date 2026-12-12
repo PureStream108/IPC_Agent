@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from backend.blackboard import edge_store, graph_store, node_store
 from backend.core.config import AppConfig, MemberConfig
 from backend.core.curator import SUGILITE, is_curator_project
-from backend.core.difficulty import extra_members_for_difficulty, normalize_difficulty
+from backend.core.diamond_planner import DiamondPlanner, PlanRound
 from backend.core.logging_util import IPCLogger
 from backend.core.wp_writer import WRITEUP_SYSTEM_PROMPT, generate_wp_content, write_wp
 from backend.members.adapters import make_adapter
@@ -29,6 +29,9 @@ class Diamond:
         self.config = config
         self.logger = logger
         self._pentest_tick_logged_at = 0.0
+        # Pentest planning is LLM-driven: the planner merges ARTEX's planner and
+        # goals roles. It reads the config lazily so a UI config reload applies.
+        self.planner = DiamondPlanner(lambda: self.config, logger)
 
 
     def available_member_configs(self) -> list[MemberConfig]:
@@ -40,54 +43,16 @@ class Diamond:
             members = [member for member in members if member.name != SUGILITE]
         return members
 
-    def _idle_members(self, project_id: str) -> list[MemberConfig]:
-        """Members free to take new work on this project.
-
-        Both fences matter: a Member already active on this project, and a
-        Member holding a durable competition seat on a *different* challenge.
-        """
-
-        with self.db.connect() as conn:
-            active = set(graph_store.active_member_names(conn, project_id))
-        occupied = active | self._members_seated_elsewhere(project_id)
-        return [m for m in self._solver_members(project_id) if m.name not in occupied]
-
-    def _members_seated_elsewhere(self, project_id: str) -> set[str]:
-        """Members holding a durable competition seat on another challenge.
-
-        Without this the nomination only considered the current project, so a
-        Member already seated elsewhere was picked, the orchestrator's seat
-        fence refused the launch, the intent fell back to the primary, and the
-        reinforcement silently never happened — while filling the log with
-        ``legacy_member_blocked_by_competition``.
-
-        Failure is deliberately non-fatal: with no competition tables (a plain
-        standalone project, or the first boot of a migration) there are no
-        seats to respect.
-        """
-
-        try:
-            with self.db.connect() as conn:
-                rows = conn.execute(
-                    """SELECT DISTINCT a.member
-                         FROM competition_assignments a
-                         JOIN competition_challenges c ON c.id=a.challenge_id
-                         JOIN competition_runs r ON r.id=a.run_id
-                        WHERE a.released_at IS NULL
-                          AND r.status NOT IN ('finished','stopped')
-                          AND (c.project_id IS NULL OR c.project_id <> %s)""",
-                    (project_id,),
-                ).fetchall()
-        except Exception:
-            _recovery_logger.debug('Error handled in _members_seated_elsewhere', exc_info=True)
-            return set()
-        return {row["member"] for row in rows}
-
-
-    def assign_initial(
+    def bootstrap_ctf_intent(
         self, project_id: str, excluded_members: set[str] | None = None,
         preferred_member: str | None = None,
     ) -> Assignment | None:
+        """Seed the first CTF intent for the starting Member.
+
+        Pentest projects do not use this: Diamond plans their goals, work items,
+        intents and dispatch itself (plan_pentest_round), so there is no fixed
+        bootstrap intent to hand out.
+        """
         excluded = excluded_members or set()
         avail = [
             member for member in self._solver_members(project_id)
@@ -103,81 +68,47 @@ class Diamond:
             graph_store.set_agent_state(conn, project_id, "diamond", "active")
             if not graph_store.link_exists(conn, project_id, "ipc", "diamond", "start"):
                 graph_store.add_link(conn, project_id, "ipc", "diamond", "start")
-            row = graph_store.get_project_row(conn, project_id)
-            description = ("读取渗透任务板，核对明确的范围与约束，分解用户目标，然后用 pentest_plan_work 登记聚焦工作；"
-                           "登记发现的资产与实际证据。只使用现有任务执行环境，不得把候选发现当作已验证结论。"
-                           if row and row["category"] == "pentest" else BOOTSTRAP_DESC)
-            intent = edge_store.create_intent(conn, project_id, ["origin"], description, "diamond")
+            intent = edge_store.create_intent(conn, project_id, ["origin"], BOOTSTRAP_DESC, "diamond")
             graph_store.add_agent(conn, project_id, initial.name, "member", state="active", start_fact_id="origin")
             graph_store.set_agent_state(conn, project_id, initial.name, "active")
             graph_store.add_link(conn, project_id, "diamond", initial.name, "assign")
             graph_store.add_link(conn, project_id, initial.name, f"intent:{intent.id}", "explore")
-        self.logger.project("diamond_assign_initial", project_id, member=initial.name, intent=intent.id)
+        self.logger.project("diamond_bootstrap_intent", project_id, member=initial.name, intent=intent.id)
         return Assignment(member=initial.name, intent_id=intent.id, is_initial=True)
 
+    # -- Pentest: LLM planning (merges ARTEX's planner + goals roles) --------
+    def planner_available(self) -> bool:
+        return self.planner.available()
 
-    def decide_reinforcements(self, project_id: str, report, available_slots: int | None = None) -> list[Assignment]:
-        """On a difficulty report, add 1..N idle members on fresh directions."""
-        difficulty = normalize_difficulty(report.difficulty)
-        want = extra_members_for_difficulty(difficulty)
-        if want <= 0:
-            self.logger.project("diamond_no_reinforce", project_id, reason="low difficulty")
-            return []
-        idle = self._idle_members(project_id)
-        if not idle:
-            return []
-        want = min(want, self.config.runtime.max_members_per_report, len(idle))
-        if available_slots is not None:
-            want = min(want, max(0, available_slots))
-            if want <= 0:
-                self.logger.project("diamond_no_reinforce", project_id, reason="project_member_cap")
-                return []
+    def plan_pentest_round(self, snapshot: dict) -> PlanRound:
+        """One planning round over a board snapshot.
 
-        directions = self._dedupe_directions(
-            report.directions or [f"alternate approach to: {report.progress}"]
-        )
-        start_node = report.node_id or "origin"
+        Returns a PlanRound whose actions are PentestAction objects (or an error
+        when the model is unavailable / unparseable). Persistence and dispatch
+        stay with the orchestrator hooks.
+        """
 
-        assignments: list[Assignment] = []
-        with self.db.connect() as conn:
-            if not node_store.fact_exists(conn, project_id, start_node):
-                start_node = "origin"
-            for member, direction in zip(idle[:want], directions[:want]):
-                existing = edge_store.find_similar_open_intent(conn, project_id, [start_node], direction)
-                if existing is not None:
-                    self.logger.project(
-                        "diamond_intent_deduped",
-                        project_id,
-                        existing_intent=existing.id,
-                        source=start_node,
-                        direction=direction,
-                    )
-                    continue
-                intent = edge_store.create_intent(conn, project_id, [start_node], direction, "diamond")
-                graph_store.add_agent(conn, project_id, member.name, "member", state="active", start_fact_id=start_node)
-                graph_store.add_link(conn, project_id, "diamond", member.name, "assign")
-                graph_store.add_link(conn, project_id, member.name, f"intent:{intent.id}", "explore")
-                assignments.append(Assignment(member=member.name, intent_id=intent.id))
-        if not assignments:
-            self.logger.project("diamond_no_reinforce", project_id, reason="no_fresh_directions")
-            return []
-        self.logger.project(
-            "diamond_reinforce", project_id, count=len(assignments),
-            members=[a.member for a in assignments], difficulty=difficulty,
-        )
-        return assignments
+        from backend.pentest.diamond_policy import PentestAction
 
-    def _dedupe_directions(self, directions: list[str]) -> list[str]:
-        unique: list[str] = []
-        seen: set[str] = set()
-        for direction in directions:
-            text = (direction or "").strip()
-            key = edge_store.normalize_intent_description(text)
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            unique.append(text)
-        return unique
+        result = self.planner.plan(snapshot)
+        if result.error or not result.actions:
+            return result
+        project_id = str((snapshot.get("project") or {}).get("id") or "")
+        mapping = {"dispatch_member": "dispatch", "stop_member": "stop"}
+        actions = []
+        for item in result.actions:
+            kind = str(item.get("kind") or "")
+            payload = {key: value for key, value in item.items() if key != "kind"}
+            actions.append(
+                PentestAction(
+                    kind=mapping.get(kind, kind),
+                    project_id=project_id,
+                    reason="diamond-plan",
+                    member=str(payload.get("member") or "") or None,
+                    payload=payload,
+                )
+            )
+        return PlanRound(actions=actions, reason=result.reason, raw=result.raw)
 
 
     def plan_next_intent(self, project_id: str, detail, trigger: str):
@@ -188,7 +119,7 @@ class Diamond:
             from backend.memory.recall import recall_for_project
             with self.db.connect() as conn:
                 methods = recall_for_project(conn, project_id, MemoryStore(self.db), self.config.runtime)
-                return plan_next(conn, project_id, detail, trigger, max_open=min(2, self.config.runtime.max_members_per_report), methods=methods)
+                return plan_next(conn, project_id, detail, trigger, max_open=min(2, self.config.runtime.max_members_per_challenge), methods=methods)
         open_intents = [intent for intent in detail.intents if intent.to is None]
         if open_intents:
             self.logger.project(
@@ -230,13 +161,11 @@ class Diamond:
         return intent
 
 
-
-
     def tick_pentest(self, board, *, ladder=None) -> list:
         """Plan this tick's Pentest actions from a Board.
 
         Diamond keeps its name and its log prefix.  The CTF entry points
-        (assign_initial / decide_reinforcements / plan_next_intent) are
+        (bootstrap_ctf_intent / plan_next_intent) are
         untouched; this method is only reached for category=pentest projects
         while runtime.diamond_pentest_mode is enabled.
         """

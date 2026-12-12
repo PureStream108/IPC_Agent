@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import json
 import math
 import os
@@ -313,11 +314,23 @@ def metrics(snapshot: dict, run_events: list[dict], agent_events: list[dict], lo
         queued = elapsed(submission.get("created_at"), submission.get("submitted_at"))
         if queued is not None:
             latency["flag_queue_to_submit"].append(queued)
+    starts = defaultdict(list)
+    sessions = {key[1] for key in allocated}
+    for row in logs:
+        sid = row.get('session_id')
+        if sid in sessions and row.get('event') == 'member_start':
+            when = timestamp(row.get('ts'))
+            if when is not None:
+                starts[sid].append(when)
+    for series in starts.values():
+        series.sort()
     for key, start in allocated.items():
-        rows = [row for row in logs if row.get("event") == "member_start"
-                and row.get("session_id") == key[1] and elapsed(start, row.get("ts")) is not None]
-        if rows:
-            latency["assignment_to_logged_member_start"].append(min(elapsed(start, row["ts"]) for row in rows))
+        when = timestamp(start)
+        series = starts.get(key[1], ())
+        if when is not None:
+            idx = bisect_left(series, when)
+            if idx < len(series):
+                latency['assignment_to_logged_member_start'].append((series[idx] - when).total_seconds())
     for event in agent_events:
         payload = event.get("payload") or {}
         phase = payload.get("status")

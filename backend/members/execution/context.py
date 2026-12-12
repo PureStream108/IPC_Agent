@@ -6,6 +6,8 @@ import time
 from typing import Any
 
 from backend.blackboard import graph_store, node_store
+from backend.foundation import store as foundation_store
+from backend.foundation.context import strip_legacy
 from backend.core.flag_stats import FlagAccount, flag_account, rejection_notes
 from backend.members import facts as fact_injection
 from backend.members.plan_ledger import ledger_version, render_ledger
@@ -21,6 +23,15 @@ from backend.tools.tool_inventory import (
     member_tool_inventory_path,
 )
 from backend.tools.tool_registry import LANGUAGES, PUBLIC_MCPS
+
+
+FOUNDATION_TASK_CONTRACT = (
+    "The acceptance contract in foundation is fixed. Work the assigned item and record "
+    "evidence with locatable references (artifact path plus sha256, command, or record id). "
+    "You cannot change or shrink the acceptance items, and you cannot declare the project passed: "
+    "the verifier turns evidence into a judgment. A missing record is not a refutation, and a "
+    "rejected candidate does not prove the item false; report the gap instead."
+)
 
 
 class MemberContextMixin:
@@ -318,7 +329,7 @@ class MemberContextMixin:
         except Exception:
             _recovery_logger.debug("facts.injection_skipped log failed", exc_info=True)
 
-    def _build_context(self, project_id, intent_id, category, step, is_initial, evaluate_now) -> dict:
+    def _build_context(self, project_id, intent_id, category, step, is_initial, settling=False) -> dict:
         d = self.deps
         config = self._fact_render_config()
         with d.db.connect() as conn:
@@ -354,30 +365,8 @@ class MemberContextMixin:
             )
         ]
         cli_availability = self._probe_cli_tools()
-        reports = detail.reports[-8:]
-        sibling_insights = [
-            {
-                "member": r.member,
-                "difficulty": r.difficulty,
-                "progress": r.progress,
-                "directions": r.directions,
-                "knowledge": r.knowledge,
-            }
-            for r in reports
-            if r.member != self.name
-        ]
         pending_bumps = self._consume_bumps()
         pending_job_digests = self._consume_job_digests(project_id)
-        previous_attempts = [
-            {
-                "member": r.member,
-                "difficulty": r.difficulty,
-                "progress": r.progress,
-                "directions": r.directions,
-            }
-            for r in reports
-            if r.member == self.name or (assigned and r.node_id in (None, assigned.to))
-        ]
         attachments = [
             {"id": a.id, "filename": a.filename, "path": a.path, "created_at": a.created_at}
             for a in detail.attachments
@@ -463,7 +452,20 @@ class MemberContextMixin:
             pentest_state = self._load_state_doc(d)
             denylist = guard.merge_denylist(self._pentest_denylist(project_id))
             never_block = guard.never_block(denylist)
-        return {
+        foundation_view = None
+        try:
+            with d.db.connect() as conn:
+                if foundation_store.is_foundation(conn, project_id):
+                    from backend.foundation import controller as foundation_controller
+                    from backend.foundation.context import member_view
+
+                    state = foundation_controller.recompute(conn, project_id)
+                    work = foundation_store.work_row(conn, project_id, intent_id)
+                    observations = foundation_store.observations(conn, project_id)
+                    foundation_view = member_view(state, observations, work=work)
+        except Exception:
+            _recovery_logger.debug('foundation context failed', exc_info=True)
+        payload = {
             "role": self.name,
             "role_blurb": self.role_blurb,
             "category": category,
@@ -474,25 +476,19 @@ class MemberContextMixin:
                 "writeup, a solution, or a flag list is forbidden even when it looks faster. "
                 "Decompose explicit objectives with pentest_add_goal. "
                 "Record discovered assets and actual artifact evidence, register candidate findings, plan a separate validation "
-                "intent, then prove objectives with verified evidence. Use plan_work for dependent subtasks and publish negative "
-                "results; do not repeat failed routes. Existing jobs, bash, MCP and model configuration remain the execution harness. "
+                "intent, then prove objectives with verified evidence. Do not plan: the planner owns goals, work items and "
+                "Member dispatch, so execute only the intent you were assigned and publish negative results; do not repeat "
+                "failed routes. Existing jobs, bash, MCP and model configuration remain the execution harness. "
                 "Platform flags must still be submitted through submit_flag; a goal proof cannot substitute for platform completion."
                 if category == "pentest" else None
             ),
             "step": step,
-            "max_steps": None if d.continuous else min(d.max_steps, d.max_actions_per_task),
-            "short_task": not d.continuous,
             "task_contract": (
                 "A flag is not submitted by writing it in conclude text. Whenever you have a flag, you MUST call "
                 "submit_flag with the exact candidate and evidence before concluding; conclude text alone is never "
                 "a submission. Continue this challenge session until there is a verified result, an operator cancellation, "
-                "a lost lease, or concrete evidence that a different direction or helper is required. "
-                "There is no artificial step budget. Do not repeat previous attempts."
-                if d.continuous else
-                "This is a short exploration task. Produce one clear result quickly: "
-                "flag, conclude, a useful new intent, or a difficulty report with concrete next directions. "
-                "Evaluate difficulty every eval_interval steps, but report only when the assessed level changes "
-                "or new evidence justifies escalation. Do not repeat previous attempts."
+                "a lost lease, or concrete evidence that a different direction is required. "
+                "There is no artificial action or step budget. Do not repeat previous attempts."
             ),
             "never_block": never_block,
             "denylist": denylist,
@@ -500,8 +496,7 @@ class MemberContextMixin:
             "requested_language": "Simplified Chinese" if category == "pentest" else None,
             "sandbox_backend": getattr(d.sandbox, "__class__", type(d.sandbox)).__name__,
             "runtime_notes": runtime_notes,
-            "evaluate_now": evaluate_now,
-            "eval_interval": d.eval_interval,
+            "settling": settling,
             "is_initial": is_initial,
             "expected_flag": d.expected_flag,
             "challenge_description": next(
@@ -556,9 +551,15 @@ class MemberContextMixin:
             },
             "pending_bumps": pending_bumps,
             "pending_job_digests": pending_job_digests,
-            "bump_insights": sibling_insights,
-            "previous_attempts": previous_attempts[-5:],
+            "bump_insights": pending_bumps,
         }
+        if foundation_view is not None:
+            strip_legacy(payload)
+            payload["foundation"] = foundation_view
+            payload["task_contract"] = FOUNDATION_TASK_CONTRACT
+            payload["goal"] = str(foundation_view["contract"]["objective"] or "")
+            payload["challenge_description"] = str(foundation_view["contract"]["scope"] or "")
+        return payload
 
     def _observe(self, text: str) -> None:
         self.observations.append(

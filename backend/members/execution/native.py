@@ -14,9 +14,11 @@ from backend.core.ipc import FlagConflictError
 from backend.mcp.mcp_client import MCPRegistrySession
 from backend.members.adapters import ACTION_KINDS, MemberAction, ProviderError
 from backend.members.execution.support import (
+    SETTLE_ACTIONS,
     SolveResult,
     _recovery_logger,
     build_native_system_prompt,
+    settle_instruction,
 )
 from backend.members.member_tools import (
     action_payload,
@@ -123,6 +125,7 @@ class NativeExecutionMixin:
                 turn_timeout=getattr(runtime_config, "provider_turn_timeout", 900),
                 progress_timeout=getattr(runtime_config, "provider_progress_timeout", 300),
             )
+        settle_turns = max(0, int(getattr(runtime_config, "member_settle_turns", 0) or 0))
         kwargs = {
             "system": build_native_system_prompt(
                 self.name, self.role_blurb, skills, category
@@ -149,6 +152,8 @@ class NativeExecutionMixin:
             ),
             "keep_recent_messages": getattr(runtime_config, "keep_recent_messages", 8),
             "max_turns": getattr(runtime_config, "max_turns", 0),
+            "settle_turns": settle_turns,
+            "settle_instruction": settle_instruction(settle_turns),
             "parallel_safe": is_parallel_safe,
             "is_terminal": is_terminal,
         }
@@ -236,18 +241,10 @@ class NativeExecutionMixin:
             "graph_actions": [],
             "branch_intents": 0,
             "invalid_actions": 0,
-            "budget_exhausted": False,
             "result": None,
             "error": None,
         }
         tool = self._native_action_tool()
-        task_budget = max(
-            1,
-            min(
-                getattr(self.deps, "max_steps", 60),
-                getattr(self.deps, "max_actions_per_task", 4),
-            ),
-        )
         try:
             runner = self._make_native_runner(
                 tools_for_category(category),
@@ -289,6 +286,15 @@ class NativeExecutionMixin:
                     state["error"] = str(exc)
                     runner.cancel.set()
                     return {"status": "invalid_action", "error": str(exc)}
+                if (
+                    getattr(runner, "settling", False)
+                    and action.kind not in SETTLE_ACTIONS
+                ):
+                    # Wrap-up turns record results; they do not explore.
+                    return {
+                        "status": "rejected",
+                        "error": "wrap-up phase: only conclude, intent or flag are allowed",
+                    }
                 state["steps"] += 1
                 step = state["steps"]
                 if not member._heartbeat(project_id, intent_id):
@@ -302,14 +308,6 @@ class NativeExecutionMixin:
                         "[stuckness] repeated native action; switch exploit class or evidence source"
                     )
                 if loop_status == "break":
-                    member._submit_stall_report(
-                        project_id,
-                        intent_id,
-                        category,
-                        step,
-                        difficulty_hint="medium",
-                        extra_knowledge=["action_signature_repeat"],
-                    )
                     member.deps.logger.project(
                         "member_loop_detected", project_id, member=member.name,
                         intent=intent_id, steps=step,
@@ -391,15 +389,6 @@ class NativeExecutionMixin:
                 if dispatched.invalid_action:
                     state["invalid_actions"] += 1
                     if state["invalid_actions"] >= 2:
-                        invalid_knowledge = dispatched.invalid_knowledge or []
-                        member._submit_stall_report(
-                            project_id,
-                            intent_id,
-                            category,
-                            step,
-                            difficulty_hint="medium",
-                            extra_knowledge=["invalid_action_contract", *invalid_knowledge],
-                        )
                         member.deps.logger.project(
                             "member_invalid_action_limit", project_id,
                             member=member.name, intent=intent_id, steps=step,
@@ -409,13 +398,6 @@ class NativeExecutionMixin:
                 else:
                     state["invalid_actions"] = 0
                 result = dispatched.result
-                if (
-                    result is None
-                    and not getattr(member.deps, "continuous", False)
-                    and state["steps"] >= task_budget
-                ):
-                    state["budget_exhausted"] = True
-                    runner.cancel.set()
                 if result is not None:
                     state["result"] = result
                     runner.cancel.set()
@@ -434,7 +416,7 @@ class NativeExecutionMixin:
         runner.executor = Executor()
         try:
             context = self._build_context(
-                project_id, intent_id, category, 0, is_initial, True
+                project_id, intent_id, category, 0, is_initial, False
             )
             # The native system prompt already carries the skill catalogue;
             # keep the initial context JSON from repeating it.
@@ -527,25 +509,47 @@ class NativeExecutionMixin:
             return SolveResult(
                 status="stalled", steps=state["steps"], error=state["error"],
             )
-        if state["budget_exhausted"]:
-            if not state["graph_actions"]:
-                self._submit_stall_report(
-                    project_id, intent_id, category, state["steps"]
-                )
+        if native_result.status == "turn_budget":
+            # ARTEX semantics: the run budget is exhausted, not completed.
+            # Whatever the wrap-up managed to record is already on the board.
             self._release(project_id, intent_id)
-            status = "done" if state["graph_actions"] else "stalled"
             self.deps.logger.project(
-                "member_task_finished", project_id, member=self.name,
-                intent=intent_id, status=status, steps=state["steps"],
+                "member_task_exhausted", project_id, member=self.name,
+                intent=intent_id, steps=state["steps"],
+                settled=bool(getattr(native_result, "settled", False)),
                 runtime="provider-native",
             )
-            return SolveResult(status=status, steps=state["steps"])
+            return SolveResult(
+                status="exhausted",
+                steps=state["steps"],
+                error="run budget exhausted",
+                error_kind="turn_budget",
+            )
         if self._stop.is_set():
             self._release(project_id, intent_id)
             return SolveResult(status="stopped", steps=state["steps"])
         status = "done" if state["graph_actions"] or native_result.status == "idle" else "stalled"
         if state["error"]:
             status = "stalled"
+        if (
+            getattr(native_result, "settled", False)
+            and not state["graph_actions"]
+            and status == "done"
+        ):
+            # A wrap-up that produced nothing is a spent budget, not a
+            # conclusion: never fabricate a fact out of it.
+            self._release(project_id, intent_id)
+            self.deps.logger.project(
+                "member_task_exhausted", project_id, member=self.name,
+                intent=intent_id, steps=state["steps"],
+                settled=True, runtime="provider-native",
+            )
+            return SolveResult(
+                status="exhausted",
+                steps=state["steps"],
+                error="run budget exhausted",
+                error_kind="turn_budget",
+            )
         if status == "done" and not state["graph_actions"]:
             self._conclude_with_description(
                 project_id,

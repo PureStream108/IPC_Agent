@@ -4,14 +4,9 @@ import json
 from typing import Any
 
 from backend.blackboard import edge_store, graph_store, node_store
-from backend.core.difficulty import (
-    DIFFICULTY_RANK,
-    detect_attack_surfaces,
-    detect_exploit_classes,
-    max_difficulty,
-    normalize_difficulty,
-)
 from backend.core.ipc import submit_flag_candidate
+from backend.foundation import ledger as foundation_ledger
+from backend.foundation import store as foundation_store
 from backend.core.postprocess_store import enqueue_postprocess
 from backend.members.adapters import MemberAction
 from backend.members.execution.support import (
@@ -20,73 +15,11 @@ from backend.members.execution.support import (
 )
 
 
-class MemberReportingMixin:
-    """Reports, calibrated intent creation, stall detection and verified flags.
+class MemberActionMixin:
+    """Graph actions, action fingerprints and verified flags.
 
     Uses the facade-owned state and locks; do not instantiate separately.
     """
-
-    def _submit_report(self, project_id, intent_id, action: MemberAction):
-        d = self.deps
-        a = dict(action.args)
-        with d.db.connect() as conn:
-            row = edge_store.get_intent(conn, project_id, intent_id)
-            node_id = row["to_fact_id"] if row else None
-            if node_id is None and row is not None:
-                sources = self._intent_source_ids(conn, project_id, intent_id)
-                node_id = sources[-1] if sources else None
-            progress = self._string_arg(a.get("progress", ""))
-            steps = self._list_arg(a.get("steps", []))
-            directions = self._list_arg(a.get("directions", []))
-            knowledge = self._list_arg(a.get("knowledge", []))
-            intent_tag = f"intent:{intent_id}"
-            if intent_tag not in knowledge:
-                knowledge.append(intent_tag)
-            difficulty, evidence = self._calibrate_difficulty(
-                conn,
-                project_id,
-                intent_id,
-                node_id,
-                progress,
-                self._string_arg(a.get("difficulty", "low")) or "low",
-                steps,
-                directions,
-                knowledge,
-            )
-            for item in evidence:
-                tag = f"evidence:{item}"
-                if tag not in knowledge:
-                    knowledge.append(tag)
-            if self._should_suppress_report(conn, project_id, intent_id, node_id, difficulty, evidence):
-                d.logger.project(
-                    "difficulty_report_suppressed",
-                    project_id,
-                    member=self.name,
-                    intent=intent_id,
-                    difficulty=difficulty,
-                    reason="unchanged_difficulty",
-                )
-                return None
-            report = graph_store.create_report(
-                conn, project_id, self.name, progress, difficulty,
-                node_id, steps, directions, knowledge,
-            )
-            graph_store.add_link(conn, project_id, self.name, "diamond", "report")
-        d.logger.project(
-            "difficulty_report",
-            project_id,
-            member=self.name,
-            difficulty=report.difficulty,
-            evidence=evidence,
-        )
-        if d.competition_assignment is not None and callable(getattr(d.competition_store, "record_member_report", None)):
-            d.competition_store.record_member_report(
-                d.competition_assignment, report,
-                task_id=(self._plan_task or {}).get("task_id", f"report:{report.id}"),
-            )
-        if d.on_report is not None:
-            d.on_report(project_id, report)
-        return report
 
     def _list_arg(self, value: Any) -> list[str]:
         if value is None:
@@ -96,117 +29,19 @@ class MemberReportingMixin:
         text = str(value).strip()
         return [text] if text else []
 
-    def _calibrate_difficulty(
-        self,
-        conn,
-        project_id: str,
-        intent_id: str,
-        node_id: str | None,
-        progress: str,
-        requested: str,
-        steps: list[str],
-        directions: list[str],
-        knowledge: list[str],
-    ) -> tuple[str, list[str]]:
-        level = normalize_difficulty(requested)
-        evidence: list[str] = []
-        reports = graph_store.list_reports(conn, project_id)
-        intent_tag = f"intent:{intent_id}"
-        scoped = [
-            report for report in reports
-            if intent_tag in report.knowledge or (node_id is not None and report.node_id == node_id)
-        ]
-
-        if "short_task_stall" in knowledge or "no_new_fact" in knowledge:
-            prior_no_fact = sum(
-                1 for report in scoped
-                if "short_task_stall" in report.knowledge or "no_new_fact" in report.knowledge
-            )
-            no_fact_count = prior_no_fact + 1
-            if no_fact_count >= 3:
-                level = max_difficulty(level, "high")
-                evidence.append(f"no_new_fact_short_tasks:{no_fact_count}")
-            elif no_fact_count >= 2:
-                level = max_difficulty(level, "medium")
-                evidence.append(f"no_new_fact_short_tasks:{no_fact_count}")
-
-        if "action_signature_repeat" in knowledge:
-            prior_repeats = sum(1 for report in scoped if "action_signature_repeat" in report.knowledge)
-            level = max_difficulty(level, "high" if prior_repeats else "medium")
-            evidence.append("action_signature_repeat")
-
-        texts = [progress, *steps, *knowledge]
-        for report in scoped[-5:]:
-            texts.extend([report.progress, *report.steps, *report.knowledge])
-        exploit_classes = detect_exploit_classes(texts)
-        if len(exploit_classes) >= 4:
-            level = max_difficulty(level, "ex")
-            evidence.append("distinct_exploit_classes:4+")
-        elif len(exploit_classes) >= 3:
-            level = max_difficulty(level, "high")
-            evidence.append("distinct_exploit_classes:3")
-        elif len(exploit_classes) >= 2:
-            level = max_difficulty(level, "medium")
-            evidence.append("distinct_exploit_classes:2")
-
-        surface_texts = list(texts)
-        surface_texts.extend(f.description for f in node_store.list_facts(conn, project_id))
-        surface_texts.extend(h.content for h in graph_store.list_hints(conn, project_id))
-        surface_texts.extend(a.filename for a in graph_store.list_attachments(conn, project_id))
-        surfaces = detect_attack_surfaces(surface_texts)
-        if len(surfaces) >= 4:
-            level = max_difficulty(level, "ex")
-            evidence.append("credible_attack_surfaces:4+")
-        elif len(surfaces) >= 3:
-            level = max_difficulty(level, "high")
-            evidence.append("credible_attack_surfaces:3")
-        elif len(surfaces) >= 2:
-            level = max_difficulty(level, "medium")
-            evidence.append("credible_attack_surfaces:2")
-
-        if (
-            DIFFICULTY_RANK[level] >= DIFFICULTY_RANK["high"]
-            and len(exploit_classes) >= 2
-            and len(surfaces) >= 2
-            and any(item.startswith("no_new_fact_short_tasks:") for item in evidence)
-        ):
-            level = max_difficulty(level, "ex")
-            evidence.append("combined_stuckness")
-
-        return level, evidence
-
-    def _should_suppress_report(
-        self,
-        conn,
-        project_id: str,
-        intent_id: str,
-        node_id: str | None,
-        difficulty: str,
-        evidence: list[str],
-    ) -> bool:
-        intent_tag = f"intent:{intent_id}"
-        reports = [
-            report for report in graph_store.list_reports(conn, project_id)
-            if report.member == self.name
-            and (intent_tag in report.knowledge or (node_id is not None and report.node_id == node_id))
-        ]
-        if not reports:
-            return False
-        latest = reports[-1]
-        if normalize_difficulty(latest.difficulty) != normalize_difficulty(difficulty):
-            return False
-        latest_evidence = {
-            item.removeprefix("evidence:")
-            for item in latest.knowledge
-            if item.startswith("evidence:")
-        }
-        new_evidence = [item for item in evidence if item not in latest_evidence]
-        return not new_evidence
-
     def _declare_intent(self, project_id, current_intent_id, action: MemberAction):
         a = action.args
         requested_from = a.get("from")
         description = self._string_arg(a.get("description", "explore")) or "explore"
+        if self._foundation_project(project_id):
+            with self.deps.db.connect() as conn:
+                foundation_ledger.work_proposal(
+                    conn, project_id, member=self.name, text=description
+                )
+            self.deps.logger.project(
+                "work_proposal_recorded", project_id, member=self.name, description=description
+            )
+            return None
         with self.deps.db.connect() as conn:
             if requested_from:
                 from_ids = self._list_arg(requested_from)
@@ -261,44 +96,6 @@ class MemberReportingMixin:
             return [facts[-1]]
         return current_sources or ["origin"]
 
-    def _submit_stall_report(
-        self,
-        project_id,
-        intent_id,
-        category,
-        step,
-        *,
-        difficulty_hint: str = "low",
-        extra_knowledge: list[str] | None = None,
-    ) -> None:
-        recent = self.observations[-4:]
-        progress = "Short exploration ended without a confirmed result."
-        if recent:
-            progress = "Short exploration observations:\n" + "\n\n".join(recent)
-        knowledge = [category, "short_task_stall", "no_new_fact", *(extra_knowledge or [])]
-        action = MemberAction(
-            kind="report",
-            thought="short task budget exhausted; sharing observations for follow-up",
-            args={
-                "progress": progress[:1800],
-                "difficulty": difficulty_hint,
-                "steps": recent or [f"Used {step} short-task actions on {category} intent."],
-                "directions": [
-                    "Try a different concrete approach for this intent.",
-                    "Use sibling findings and avoid repeating the same command sequence.",
-                ],
-                "knowledge": knowledge,
-            },
-        )
-        self._submit_report(project_id, intent_id, action)
-        self.deps.logger.project(
-            "member_stalled",
-            project_id,
-            member=self.name,
-            intent=intent_id,
-            steps=step,
-        )
-
     def _record_action_signature(self, action: MemberAction) -> str | None:
         if action.kind not in {"bash", "tool", "tool_search", "memory", "memory_get", "install"}:
             return None
@@ -329,7 +126,7 @@ class MemberReportingMixin:
         args = action.args if isinstance(action.args, dict) else {}
         if action.kind == "bash":
             command = str(args.get("command", ""))
-            return "bash:" + MemberReportingMixin._normalize_command(command, re)
+            return "bash:" + MemberActionMixin._normalize_command(command, re)
         if action.kind == "tool_search":
             query = str(args.get("query") or args.get("q") or "")
             tokens = sorted(set(re.findall(r"[a-z0-9]+", query.lower())))
@@ -339,7 +136,7 @@ class MemberReportingMixin:
             tool = str(args.get("tool", ""))
             inner = args.get("args")
             inner_text = json.dumps(inner, sort_keys=True, ensure_ascii=False) if inner else ""
-            return f"tool:{server}:{tool}:" + MemberReportingMixin._normalize_command(inner_text, re)
+            return f"tool:{server}:{tool}:" + MemberActionMixin._normalize_command(inner_text, re)
         if action.kind == "memory":
             query = str(args.get("query", ""))
             tokens = sorted(set(re.findall(r"[a-z0-9]+", query.lower())))
@@ -385,6 +182,23 @@ class MemberReportingMixin:
     def _conclude_with_description(
         self, project_id, intent_id, desc: str
     ) -> SolveResult:
+        if self._foundation_project(project_id):
+            with self.deps.db.connect() as conn:
+                foundation_ledger.member_claim(
+                    conn, project_id, member=self.name, work_id=intent_id, text=desc
+                )
+                foundation_store.finish_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    status="done",
+                    lease_token=self.deps.lease_token,
+                    force=True,
+                )
+            self.deps.logger.project(
+                "claim_recorded", project_id, member=self.name, work=intent_id
+            )
+            return SolveResult(status="concluded", steps=0, fact_id=None)
         try:
             with self.deps.db.connect() as conn:
                 row = edge_store.get_intent(conn, project_id, intent_id)
@@ -414,6 +228,35 @@ class MemberReportingMixin:
         d = self.deps
         flag = self._string_arg(action.args.get("flag", ""))
         desc = self._string_arg(action.args.get("description", "flag captured")) or "flag captured"
+        if self._foundation_project(project_id):
+            with d.db.connect() as conn:
+                foundation_ledger.member_claim(
+                    conn, project_id, member=self.name, work_id=intent_id, text=desc
+                )
+                candidate = submit_flag_candidate(
+                    conn,
+                    project_id,
+                    flag,
+                    source=f"member:{self.name}",
+                )
+                foundation_store.finish_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    status="done",
+                    lease_token=d.lease_token,
+                    force=True,
+                )
+            d.logger.project("flag_found", project_id, member=self.name, flag=flag)
+            if d.on_flag is not None:
+                d.on_flag(project_id)
+            return SolveResult(
+                status="flag",
+                steps=step,
+                flag=flag,
+                fact_id=None,
+                error=None if candidate.get("mode") == "verified" else "pending_platform_verdict",
+            )
         try:
             with d.db.connect() as conn:
                 row = edge_store.get_intent(conn, project_id, intent_id)

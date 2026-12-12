@@ -225,15 +225,23 @@ class SeatRecoveryMixin:
         actionable to record) so the caller stops retrying it; returns False on
         a transient failure so the next tick tries again.
         """
-        from backend.blackboard import graph_store, node_store
+        from backend.blackboard import node_store
 
         envelope = message.get("envelope") or {}
         payload = envelope.get("payload") if isinstance(envelope, dict) else None
         if not isinstance(payload, dict):
             payload = {}
-        report = payload.get("report") if isinstance(payload.get("report"), dict) else {}
+        text = str(payload.get("description") or payload.get("progress") or "").strip()
+        if not text:
+            messages = payload.get("messages")
+            if isinstance(messages, list):
+                text = "\n".join(
+                    str(item.get("content") or "")
+                    for item in messages
+                    if isinstance(item, dict)
+                ).strip()
         receiver = message.get("receiver_member") or envelope.get("receiver_member_id") or "?"
-        sender = envelope.get("sender_member_id") or report.get("member") or "teammate"
+        sender = envelope.get("sender_member_id") or payload.get("source_member") or "teammate"
         challenge_id = message.get("challenge_id")
         try:
             with self.state.db.connect() as connection:
@@ -244,35 +252,11 @@ class SeatRecoveryMixin:
                 project_id = row["project_id"] if row else None
                 if not project_id:
                     return True
-                knowledge = [
-                    str(item).strip()
-                    for item in (report.get("knowledge") or [])
-                    if str(item).strip()
-                ]
-                directions = [
-                    str(item).strip()
-                    for item in (report.get("directions") or [])
-                    if str(item).strip()
-                ]
-                progress = str(report.get("progress") or "").strip()
-                creator = f"recon:{sender}"
                 recorded = False
-                for item in knowledge[:8]:
-                    graph_store.create_hint(
-                        connection, project_id,
-                        f"[teammate {sender}] {item}", creator,
-                    )
-                    recorded = True
-                for item in directions[:4]:
-                    graph_store.create_hint(
-                        connection, project_id,
-                        f"[teammate {sender} suggests] {item}", creator,
-                    )
-                    recorded = True
-                if progress:
+                if text:
                     node_store.create_fact(
                         connection, project_id,
-                        f"Undelivered teammate recon from {sender}: {progress}"[:4000],
+                        f"Undelivered teammate recon from {sender}: {text}"[:4000],
                     )
                     recorded = True
                 if not recorded:

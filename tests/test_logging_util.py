@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import threading
 
+import pytest
+
 from backend.core.logging_util import IPCLogger
 
 
@@ -123,3 +125,69 @@ def test_concurrent_appends_keep_every_line(tmp_path):
     path = tmp_path / "project_logs" / "proj_6.jsonl"
     assert logger.count_file(path) == workers * per_worker
     assert len(logger.read_project_log("proj_6", None)) == workers * per_worker
+
+
+def test_tail_page_cursor_drives_incremental_reads(tmp_path):
+    logger = IPCLogger(tmp_path)
+    for index in range(3):
+        logger.project("tick", "proj_7", index=index)
+
+    page = logger.read_tail_page("project", "proj_7", 2)
+    assert [entry["index"] for entry in page["entries"]] == [1, 2]
+    assert page["file_id"]
+    cursor = page["next_offset"]
+    assert cursor > 0
+
+    for index in range(3, 6):
+        logger.project("tick", "proj_7", index=index)
+    delta = logger.read_since(
+        "project", "proj_7", after=cursor, limit=10, file_id=page["file_id"]
+    )
+    assert [entry["index"] for entry in delta["entries"]] == [3, 4, 5]
+    assert delta["next_offset"] > cursor
+
+    idle = logger.read_since(
+        "project", "proj_7", after=delta["next_offset"], limit=10,
+        file_id=delta["file_id"],
+    )
+    assert idle["entries"] == []
+
+
+@pytest.mark.parametrize("limit", [1, None, 0])
+@pytest.mark.parametrize("split", [5, -1])
+def test_tail_page_waits_for_newline_before_advancing(tmp_path, limit, split):
+    path = tmp_path / "events.jsonl"
+    first, second = b'{"id":1}\n', b'{"id":2}\n'
+    path.write_bytes(first + second[:split])
+
+    page = IPCLogger.read_file_tail_page(path, limit)
+    assert page["entries"] == ([] if limit == 0 else [{"id": 1}])
+    assert page["next_offset"] == len(first)
+    with path.open("ab") as handle:
+        handle.write(second[split:])
+    delta = IPCLogger.read_file_since(path, after=page["next_offset"], file_id=page["file_id"])
+    assert delta["entries"] == [{"id": 2}]
+    assert delta["next_offset"] == path.stat().st_size
+
+
+def test_tail_page_reports_a_missing_file(tmp_path):
+    logger = IPCLogger(tmp_path)
+
+    page = logger.read_tail_page("project", "proj_missing", 10)
+
+    assert page == {"entries": [], "next_offset": 0, "file_id": "", "has_more": False}
+
+
+def test_read_since_restarts_when_the_file_identity_changes(tmp_path):
+    logger = IPCLogger(tmp_path)
+    logger.project("tick", "proj_8", index=0)
+    page = logger.read_tail_page("project", "proj_8", 10)
+    (tmp_path / "project_logs" / "proj_8.jsonl").unlink()
+
+    logger.project("tick", "proj_8", index=99)
+    reset = logger.read_since(
+        "project", "proj_8", after=page["next_offset"], limit=10,
+        file_id=page["file_id"],
+    )
+
+    assert [entry["index"] for entry in reset["entries"]] == [99]

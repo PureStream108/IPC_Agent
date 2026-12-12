@@ -15,6 +15,7 @@ import requests
 
 from backend.agent.session import AgentSessionStore
 from backend.blackboard import graph_store
+from backend.foundation.runtime import engine_for
 from backend.core.state import AppState
 from backend.members.adapters import health_check
 from backend.ops.agent_bridge import (
@@ -1247,6 +1248,7 @@ class OpsAgentService:
                         project_id = graph_store.create_project(
                             connection, challenge.title, origin, "capture the flag", challenge.category,
                             external_id=challenge.external_id, platform=spec.challenges.platform,
+                            engine=engine_for(self.state.config),
                         )
                         created.append(project_id)
                         destination = self.state.attachments_dir(project_id)

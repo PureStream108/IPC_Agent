@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
 import psycopg.errors
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 
 from backend.api.deps import get_state
 from backend.api.project_groups import project_competition_groups
@@ -64,6 +67,19 @@ def _expire(state: AppState, conn, project_id: str | None = None) -> None:
     graph_store.expire_reason_leases(conn, rt, project_id)
 
 
+def _foundation_payload(state, project_id: str) -> dict | None:
+    from backend.foundation import controller as foundation_controller
+    from backend.foundation import store as foundation_store
+
+    try:
+        with state.db.connect() as conn:
+            if not foundation_store.is_foundation(conn, project_id):
+                return None
+            return foundation_controller.summary(conn, project_id)
+    except Exception:
+        return None
+
+
 def _public_detail(detail):
     if detail is None:
         return None
@@ -113,6 +129,8 @@ def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPE
         if body.category != "pentest":
             raise HTTPException(400, "pentest setup requires pentest category")
     hints = [(h.content, h.creator) for h in (body.hints or [])]
+    from backend.foundation.runtime import engine_for
+
     with state.db.connect() as conn:
         pid = graph_store.create_project(
             conn,
@@ -123,11 +141,13 @@ def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPE
             hints,
             external_id=(body.external_id or "").strip()[:240] or None,
             pentest_setup=body.pentest,
+            engine=engine_for(state.config),
         )
     state.logger.project("project_created", pid, title=body.title, category=body.category)
     project_list_cache.clear()
     with state.db.connect() as conn:
-        return _public_detail(graph_store.project_detail(conn, pid))
+        detail = _public_detail(graph_store.project_detail(conn, pid))
+    return detail.model_copy(update={"foundation": _foundation_payload(state, pid)})
 
 
 @router.get("/projects/competitions")
@@ -137,8 +157,19 @@ def list_project_competitions(state: AppState = _GET_STATE_DEPENDENCY):
     return {"competitions": competitions}
 
 
+def _detail_etag(detail: ProjectDetail) -> str:
+    """Content tag for the polled project detail view."""
+
+    payload = json.dumps(
+        detail.model_dump(mode="json"), sort_keys=True, default=str, ensure_ascii=False
+    )
+    return '"' + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32] + '"'
+
+
 @router.get("/projects/{project_id}", response_model=ProjectDetail)
-def get_project(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
+def get_project(
+    project_id: str, request: Request, state: AppState = _GET_STATE_DEPENDENCY
+):
     def read():
         with state.db.connect() as conn:
             _expire(state, conn, project_id)
@@ -156,10 +187,19 @@ def get_project(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
         raise HTTPException(404, "Project not found")
     public = _public_detail(detail)
     public = public.model_copy(
-        update={"ownership": project_ownership_for(state, project_id)}
+        update={
+            "ownership": project_ownership_for(state, project_id),
+            "foundation": _foundation_payload(state, project_id),
+        }
     )
     project_detail_cache.put(project_id, public)
-    return public
+    etag = _detail_etag(public)
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(
+        content=public.model_dump(mode="json"), headers=headers
+    )
 
 
 @router.delete("/projects/{project_id}", status_code=204)
@@ -251,10 +291,24 @@ def _require_active(conn, project_id: str):
     return row
 
 
+def _require_legacy_blackboard(conn, project_id: str) -> None:
+    """Foundation projects are driven by the contract, not by client intents."""
+
+    from backend.foundation import store as foundation_store
+
+    if foundation_store.is_foundation(conn, project_id):
+        raise HTTPException(
+            409,
+            "foundation projects are driven by the acceptance contract; "
+            "blackboard writes are closed",
+        )
+
+
 @router.post("/projects/{project_id}/intents", response_model=Intent, status_code=201)
 def create_intent(project_id: str, body: CreateIntentRequest, state: AppState = _GET_STATE_DEPENDENCY):
     with state.db.connect() as conn:
         _require_active(conn, project_id)
+        _require_legacy_blackboard(conn, project_id)
         for fid in body.from_:
             if not node_store.fact_exists(conn, project_id, fid):
                 raise HTTPException(404, f"Fact {fid} not found")
@@ -271,6 +325,7 @@ def heartbeat_intent(
 ):
     with state.db.connect() as conn:
         _require_active(conn, project_id)
+        _require_legacy_blackboard(conn, project_id)
         _expire(state, conn, project_id)
         row = edge_store.get_intent(conn, project_id, intent_id)
         if row is None:
@@ -298,6 +353,7 @@ def release_intent(
 ):
     with state.db.connect() as conn:
         _require_active(conn, project_id)
+        _require_legacy_blackboard(conn, project_id)
         row = edge_store.get_intent(conn, project_id, intent_id)
         if row is None:
             raise HTTPException(404, "Intent not found")
@@ -365,6 +421,7 @@ def conclude_intent(
 ):
     with state.db.connect() as conn:
         _require_active(conn, project_id)
+        _require_legacy_blackboard(conn, project_id)
         _expire(state, conn, project_id)
         row = edge_store.get_intent(conn, project_id, intent_id)
         if row is None:

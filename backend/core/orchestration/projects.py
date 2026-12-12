@@ -272,6 +272,14 @@ class ProjectLifecycleMixin:
             self.resources.preflight_project(project_id)
             self._ensure_curator(project_id)
             self._set_runtime_phase(project_id, "assigning")
+            if self._foundation_project(project_id):
+                started = self._dispatch_project(project_id)
+                with self._lock:
+                    already_running = bool(self._members.get(project_id))
+                if not started and not already_running:
+                    self.state.logger.project("foundation_waiting", project_id)
+                self._set_runtime_phase(project_id, "ready")
+                return
             assignment = None
             # A seated challenge already owns its intents: the primary's line,
             # and the helper contract the scheduler minted for its second seat.
@@ -300,11 +308,23 @@ class ProjectLifecycleMixin:
                             f"seat conflict: seated member {preferred} is already active; "
                             "the challenge seat cannot start"
                         )
-                    assignment = self.diamond.assign_initial(
-                        project_id, occupied, preferred_member=preferred,
-                    )
-                    if assignment is not None:
-                        self._reserved_members.add(assignment.member)
+                pentest_task = self._pentest_mode() and self._category(project_id) == "pentest"
+                assignment = None
+                if pentest_task:
+                    # Diamond now owns goals, work items and dispatch: the first
+                    # planning round replaces the old fixed bootstrap intent.
+                    if not self._pentest_bootstrap(project_id):
+                        self.state.logger.project(
+                            "project_bootstrap_pending", project_id
+                        )
+                    started = max(started, 1)
+                else:
+                    with self._lock:
+                        assignment = self.diamond.bootstrap_ctf_intent(
+                            project_id, occupied, preferred_member=preferred,
+                        )
+                        if assignment is not None:
+                            self._reserved_members.add(assignment.member)
             if assignment is None and not started:
                 if already_running:
                     self._set_runtime_phase(project_id, "ready")
@@ -423,6 +443,17 @@ class ProjectLifecycleMixin:
             self.resources.preflight_project(project_id)
             self._ensure_curator(project_id)
             self._set_runtime_phase(project_id, "assigning")
+            if self._foundation_project(project_id):
+                self.state.logger.project("project_resumed", project_id)
+                self._set_runtime_phase(project_id, "sandbox_starting")
+                self._dispatch_project(project_id)
+                if self.lifecycle.status(project_id) in {
+                    "parked", "solved", "completed", "stopped", "timeout", "failed", "infra_error",
+                }:
+                    self.stop_project(project_id)
+                    return
+                self._set_runtime_phase(project_id, "ready")
+                return
             with self.state.db.connect() as conn:
                 edge_store.expire_workers(
                     conn,

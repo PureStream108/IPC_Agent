@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="960" viewBox="0 0 1440 960" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">控制论与根基：从证据到停止条件</title>
+  <desc id="desc">这是对两篇文章的概念解读，并非 CyberRadix 官方架构。以备份恢复验收为例，目标定义验收标准，控制器比较当前状态，未达标时进行恢复检查，实际输出的证据返回控制器。运行时保留原始证据、带条件的判断以及未覆盖范围，以区分单点成功和全面验收。</desc>
+  <defs>
+    <marker id="ink-arrow" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 9 4.5 0 9Z" fill="#284750"/></marker>
+    <marker id="teal-arrow" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0 9 4.5 0 9Z" fill="#087469"/></marker>
+    <style>
+      text {font-family:'Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#183540}
+      .tag {font-family:'Segoe UI',sans-serif;font-size:17px;font-weight:bold;letter-spacing:1.3px}
+      .h {font-size:27px;font-weight:bold}.s {font-size:21px}.body {font-size:20px;fill:#34535a}.note {font-size:17px;fill:#476068}
+      .line {fill:none;stroke:#284750;stroke-width:3;marker-end:url(#ink-arrow)}
+      .fb {fill:none;stroke:#087469;stroke-width:4;stroke-linejoin:round;marker-end:url(#teal-arrow)}
+    </style>
+  </defs>
+  <rect width="1440" height="960" fill="#f7faf9"/>
+  <rect width="1440" height="166" fill="#16333d"/>
+  <g transform="translate(60 0)">
+    <text class="tag" y="38" style="fill:#8dd5bd">CYBERNETICS × RADIX</text>
+    <text y="101" font-size="48" font-weight="bold" style="fill:white">控制论 + 根基：从证据到停止条件</text>
+    <text y="139" class="s" style="fill:#cce1e0">用备份恢复验收来读懂 CyberRadix 的命名，不假设它的内部实现。</text>
+  </g>
+  <text x="1378" y="38" class="note" text-anchor="end" style="fill:#cce1e0">概念架构图  /  非产品蓝图</text>
+  <text x="60" y="220" class="h">01　控制论：下一步由实际结果决定</text>
+  <text x="60" y="253" class="body">一个循环只有在上轮结果能改变下一轮判断时，才是这里所说的反馈闭环。</text>
+  <g stroke="#a8bfc0" stroke-width="1.5" fill="white">
+    <rect x="60" y="289" width="238" height="124" rx="7"/><rect x="361" y="289" width="270" height="124" rx="7" fill="#e2f2ee" stroke="#087469"/>
+    <rect x="694" y="289" width="268" height="124" rx="7"/><rect x="1025" y="289" width="355" height="124" rx="7"/>
+  </g>
+  <path class="line" d="M299 350H351"/><path class="line" d="M632 350H684"/><path class="line" d="M963 350H1015"/>
+  <g transform="translate(82 0)"><text y="319" class="tag" style="fill:#5a6e73">REFERENCE</text><text y="356" class="h">目标 / 验收标准</text><text y="390" class="body">四份备份都能恢复</text></g>
+  <g transform="translate(383 0)"><text y="319" class="tag" style="fill:#087469">CONTROLLER</text><text y="356" class="h">比较目标与现状</text><text y="390" class="body">仍有未知，还是已达标？</text></g>
+  <g transform="translate(716 0)"><text y="319" class="tag" style="fill:#5a6e73">ACTION</text><text y="356" class="h">执行一次检查</text><text y="390" class="body">恢复一份待验收的备份</text></g>
+  <g transform="translate(1047 0)"><text y="319" class="tag" style="fill:#5a6e73">OBSERVATION</text><text y="356" class="h">读取实际结果</text><text y="390" class="body">恢复记录、校验值、运行条件</text></g>
+  <path class="fb" d="M1202 414V466H495V420"/>
+  <rect x="638" y="448" width="429" height="34" rx="5" fill="#f7faf9"/>
+  <text x="852" y="472" class="s" text-anchor="middle" style="fill:#087469;font-weight:bold">反馈：这条证据改变了什么判断？</text>
+  <text x="60" y="517" class="note">退出也需要理由：全部证据满足标准 → 验收通过；预算耗尽仍有缺口 → 记录为未完成。</text>
+  <rect x="0" y="548" width="1440" height="236" fill="#e6efed"/>
+  <text x="60" y="599" class="h">02　根基：运行时要让三种信息可以区分</text>
+  <text x="1378" y="597" text-anchor="end" class="note">下列是解释模型，不代表产品有三个模块</text>
+  <path d="M508 628V750 M962 628V750" fill="none" stroke="#b1c4c0" stroke-width="1.5"/>
+  <g transform="translate(60 0)"><text y="653" class="h">观测：实际发生了什么</text><text y="696" class="body">A 备份在环境 X 恢复，校验值一致。</text><text y="731" class="note">保留原始记录，摘要可以回查。</text></g>
+  <g transform="translate(539 0)"><text y="653" class="h">判断：证据支持什么</text><text y="696" class="body">仅能说 A 在条件 X 下通过。</text><text y="731" class="note">条件换了，结论不能自动沿用。</text></g>
+  <g transform="translate(993 0)"><text y="653" class="h">范围：还有什么未知</text><text y="696" class="body">B、C、D 没有验收结论。</text><text y="731" class="note">未测、失败、成功是不同状态。</text></g>
+  <text x="60" y="837" class="h">同一条成功记录，两种答案</text>
+  <path d="M60 862V908" stroke="#087469" stroke-width="5"/><path d="M744 862V908" stroke="#be7732" stroke-width="5"/>
+  <text x="83" y="892" class="s"><tspan font-weight="bold">达成型：</tspan>至少一份可用？　A 已通过，可以停。</text>
+  <text x="767" y="892" class="s"><tspan font-weight="bold">覆盖型：</tspan>四份都可用？　仅验证 1/4，不能签字。</text>
+  <text x="60" y="942" class="note">阅读依据：Cairn v2 / CyberRadix 架构复盘（淚笑的赛博日记） · 《Less Than Nothing》（ChainReactor）</text>
+</svg>

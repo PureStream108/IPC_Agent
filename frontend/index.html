@@ -188,6 +188,7 @@
     <main class="relative flex-1 flex overflow-hidden min-w-0">
       <section class="flex-1 relative min-w-0 graph-grid" :class="workspaceMode==='pentest' ? 'pentest-grid' : 'ctf-grid'">
         <div class="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center gap-1.5" :class="workspaceMode==='pentest' && 'pentest-top-actions w-fit right-auto'" x-show="selectedId">
+          <button type="button" x-cloak class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="reviewEnabled && current && ['solved','completed','failed','timeout','infra_error','stopped'].includes(current.project.status)" @click="openReview()">复盘</button>
           <button x-show="workspaceMode==='pentest'" class="h-7 w-7 bg-white/90 backdrop-blur rounded-lg shadow-sm border border-slate-200/60 text-slate-500 hover:text-slate-700 hover:bg-white transition inline-flex items-center justify-center" @click="fit()" title="Fit graph">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
           </button>
@@ -308,7 +309,7 @@
             :class="sideTab==='hints' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">
             提示 <span class="ml-0.5 text-[10px] opacity-60" x-text="current ? current.hints.length : 0"></span>
           </button>
-          <button @click="sideTab='log'" class="flex-1 px-3 py-3 text-xs font-medium transition"
+          <button @click="sideTab='log'; loadLog()" class="flex-1 px-3 py-3 text-xs font-medium transition"
             :class="sideTab==='log' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">日志</button>
           <button x-show="workspaceMode!=='pentest'" class="px-3 text-slate-400 hover:text-slate-700 md:hidden" @click="clearSelection()" aria-label="关闭 CTF 详情" title="关闭详情">
             <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
@@ -324,19 +325,28 @@
           </div>
           <p class="px-1 text-xs text-slate-600" x-text="pentestOverview()"></p>
           <div class="flex flex-wrap gap-1 text-xs">
-            <template x-for="kind in ['goal','finding','asset','evidence','work','coverage']" :key="kind">
+            <template x-for="kind in ['finding','asset','evidence','work','coverage']" :key="kind">
               <button class="pentest-record-tab" :class="pentestRecordTab===kind && 'active'" @click="openPentestRecords(kind)" x-text="pentestRecordLabels[kind]+' '+(pentestBoard?.record_counts?.[kind]??pentestRecords(kind).length)"></button>
             </template>
           </div>
-          <template x-for="record in pentestRecords(pentestRecordTab)" :key="record.id">
+          <p x-show="pentestRecordTab==='finding' && pentestSeveritySummary()" class="px-1 text-[11px] font-medium text-slate-500" x-text="pentestSeveritySummary()"></p>
+          <template x-for="record in (pentestRecordTab==='finding' ? pentestSortedFindings() : pentestRecords(pentestRecordTab))" :key="record.id">
             <div class="pentest-record-card text-xs">
-              <button class="w-full text-left font-medium leading-5 text-slate-700" @click="inspectPentest(record.id, record)" x-text="pentestRecordListTitle(record)"></button>
-              <div class="mt-1.5 text-[11px] text-slate-400" x-text="pentestStateLabel(record.state)"></div>
+              <div class="flex items-start gap-2">
+                <span x-show="record.kind==='finding'" class="shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-4" :class="pentestSeverityBadgeClass(pentestFindingSeverity(record))" x-text="pentestSeverityLabels[pentestFindingSeverity(record)]||'未分级'"></span>
+                <button class="min-w-0 flex-1 text-left font-medium leading-5 text-slate-700" @click="inspectPentest(record.id, record)" x-text="pentestRecordListTitle(record)"></button>
+              </div>
+              <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                <span x-show="record.kind==='finding' && record.data?.vulnerability" class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600" x-text="record.data?.vulnerability"></span>
+                <span x-show="record.kind==='finding' && pentestFindingAsset(record)" class="truncate" x-text="'资产 ' + pentestFindingAsset(record)"></span>
+                <span x-show="record.kind==='finding' && pentestFindingEvidenceCount(record)" x-text="'证据 ' + pentestFindingEvidenceCount(record)"></span>
+                <span x-text="pentestStateLabel(record.state)"></span>
+              </div>
               <button x-show="record.kind==='finding' && current?.project?.status==='running'" @click="retestFinding(record)" class="mt-2 font-medium text-brand-600">安排独立复核</button>
             </div>
           </template>
           <button x-show="pentestBoard?.records_more" class="text-xs text-brand-600" @click="loadMorePentestRecords()">加载更多记录</button>
-          <p x-show="pentestRecords(pentestRecordTab).length===0" class="rounded-xl border border-dashed border-slate-200 px-3 py-5 text-center text-xs text-slate-400">暂无记录。</p>
+          <p x-show="pentestRecords(pentestRecordTab).length===0" class="rounded-xl border border-dashed border-slate-200 px-3 py-5 text-center text-xs leading-5 text-slate-400" x-text="pentestEmptyRecordText(pentestRecordTab)">暂无记录。</p>
           </div>
           <template x-for="panel in (pentestSelected ? [pentestInspection()] : [])" :key="pentestSelected?.data?.id || pentestSelected?.data?.record?.id"><section data-testid="pentest-selection" class="pentest-inline-detail p-4 space-y-3">
             <div class="flex items-start gap-2">
@@ -361,6 +371,59 @@
 
 
         <div x-show="sideTab==='detail'" class="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/40">
+          <!-- Read-only contract / acceptance panel. foundationPanels() stays empty until the
+               backend returns a foundation contract for a foundation-engine project. -->
+          <template x-for="panel in foundationPanels()" :key="'foundation'">
+            <section data-testid="foundation-panel" class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+              <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">契约 / 验收</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold" :class="panel.verdictClass" x-text="panel.verdictLabel"></span>
+                </div>
+                <p class="mt-1 font-mono text-[10px] text-slate-400" x-show="panel.metaLabel" x-text="panel.metaLabel"></p>
+              </div>
+              <div class="p-4 space-y-3">
+                <div x-show="panel.objective">
+                  <p class="text-[10px] font-semibold uppercase tracking-widest text-slate-400">目标</p>
+                  <p class="mt-1 text-xs leading-relaxed text-slate-700 whitespace-pre-wrap break-words" x-text="panel.objective"></p>
+                </div>
+                <div x-show="panel.scope">
+                  <p class="text-[10px] font-semibold uppercase tracking-widest text-slate-400">范围</p>
+                  <p class="mt-1 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap break-words" x-text="panel.scope"></p>
+                </div>
+                <div class="pt-1 border-t border-slate-100">
+                  <div class="flex items-center justify-between gap-2">
+                    <p class="text-[10px] font-semibold uppercase tracking-widest text-slate-400">验收项</p>
+                    <span class="text-[10px] text-slate-400 tabular-nums" x-text="panel.items.length"></span>
+                  </div>
+                  <div class="mt-2 space-y-2">
+                    <template x-for="item in panel.items" :key="item.key">
+                      <article data-testid="foundation-item" class="rounded-xl border border-slate-100 bg-slate-50/60 p-3">
+                        <div class="flex items-start gap-2">
+                          <span class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-4"
+                            :class="item.required ? 'bg-brand-50 text-brand-700' : 'bg-slate-200/70 text-slate-500'"
+                            x-text="item.requiredLabel"></span>
+                          <span class="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] leading-4 text-slate-400"
+                            x-show="item.kindLabel" x-text="item.kindLabel"></span>
+                          <span class="min-w-0 flex-1 break-words text-xs font-medium leading-5 text-slate-700" x-text="item.description || item.key"></span>
+                          <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="item.resultClass" x-text="item.resultLabel"></span>
+                        </div>
+                        <template x-if="item.gaps.length">
+                          <div class="mt-2 flex flex-wrap gap-1">
+                            <template x-for="gap in item.gaps" :key="gap">
+                              <span class="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700" x-text="reviewLabel(gap)"></span>
+                            </template>
+                          </div>
+                        </template>
+                      </article>
+                    </template>
+                    <p x-show="!panel.items.length" class="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-400">没有验收项</p>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </template>
+
           <template x-if="!selectedNode">
             <div class="rounded-2xl border border-dashed border-slate-200 bg-white/80 px-5 py-10 text-center shadow-sm">
               <p class="text-sm text-slate-400">Click a node or edge</p>
@@ -466,20 +529,7 @@
                   <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">State</span><span class="text-slate-600 text-right" x-text="selectedAgentRecord().state"></span></div>
                   <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Start Fact</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedAgentRecord().start_fact_id || '-'"></span></div>
                 </div>
-                <template x-if="agentReports(selectedAgentRecord().name).length">
-                  <div class="pt-4 border-t border-slate-100">
-                    <p class="text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-3">Reports</p>
-                    <div class="space-y-2">
-                      <template x-for="r in agentReports(selectedAgentRecord().name)" :key="r.id">
-                        <div class="rounded-xl border border-slate-100 bg-slate-50/80 p-3 text-xs">
-                          <div class="flex justify-between gap-2 mb-1"><span class="font-medium text-slate-600" x-text="r.difficulty"></span><span class="text-slate-400" x-text="formatTime(r.created_at)"></span></div>
-                          <p class="text-slate-700 whitespace-pre-wrap break-words" x-text="r.progress"></p>
-                          <p class="mt-1 text-slate-400 break-words" x-show="r.directions.length" x-text="'Directions: ' + r.directions.join(', ')"></p>
-                        </div>
-                      </template>
-                    </div>
-                  </div>
-                </template>
+
                 <template x-if="nodeThoughts().length">
                   <div class="pt-4 border-t border-slate-100">
                     <p class="text-[10px] font-semibold text-sky-500 uppercase tracking-widest mb-3">Thoughts</p>
@@ -713,15 +763,15 @@
           <div class="text-xs text-amber-600 mb-2" x-show="cfg.startup_errors.length">
             <template x-for="e in cfg.startup_errors" :key="e"><div x-text="'! ' + e"></div></template>
           </div>
-          <div class="text-xs text-sky-700 mb-2" x-show="(cfg.startup_warnings||[]).length">
-            <template x-for="w in (cfg.startup_warnings||[])" :key="w"><div x-text="'· ' + w"></div></template>
+          <div class="text-xs text-sky-700 mb-2" x-show="(cfg.startup_warnings||[]).filter(w=>!w.includes('backup key equals primary')).length">
+            <template x-for="w in (cfg.startup_warnings||[]).filter(w=>!w.includes('backup key equals primary'))" :key="w"><div x-text="'· ' + w"></div></template>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-white p-3 mb-3">
             <div class="text-sm font-semibold text-slate-700 mb-2">Diamond <span class="text-[10px]" :class="health.diamond?(health.diamond.skipped?'text-slate-400':(health.diamond.ok?'text-emerald-600':'text-rose-600')):'text-slate-400'" x-text="health.diamond?(health.diamond.skipped?'skipped':(health.diamond.ok?'healthy':'unreachable')):''"></span></div>
             <div x-html="llmFields('diamond', cfg.diamond)"></div>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-white p-3 mb-3">
-            <div class="text-sm font-semibold text-slate-700 mb-2">Member ? 10 shared workers</div>
+            <div class="text-sm font-semibold text-slate-700 mb-2">Member · 10 shared workers</div>
             <div class="text-xs text-amber-600 mb-2" x-show="cfg.member_config_conflict">Legacy endpoints differ. Enter the complete shared configuration to continue.</div>
             <div x-show="cfg.member_config_conflict" class="flex flex-wrap gap-2 mb-2">
               <template x-for="legacy in cfg.members" :key="legacy.name">
@@ -732,8 +782,6 @@
           </div>
           <div class="rounded-2xl border border-slate-200 bg-white p-3 mb-3">
             <div class="text-sm font-semibold text-slate-700 mb-1">Member (backup) · 5 seats <span class="text-[10px]" :class="health.member_backup?(health.member_backup.skipped?'text-slate-400':(health.member_backup.ok?'text-emerald-600':'text-rose-600')):'text-slate-400'" x-text="health.member_backup?(health.member_backup.skipped?'skipped':(health.member_backup.ok?'healthy':'unreachable')):''"></span></div>
-            <div class="text-[11px] text-slate-400 mb-2">Optional second Member key. When set, 5 of the 10 Member seats use it: even seats (amber, topaz, …) keep the primary key, odd seats (agate, …) use this one.</div>
-            <div class="text-xs text-amber-600 mb-2" x-show="(cfg.startup_warnings||[]).some(w=>w.includes('backup key equals primary'))">Backup key equals the primary Member key, so requests are not spread.</div>
             <div x-html="llmFields('member_backup', cfg.member_backup || {api_format:'openai',api_surface:'auto',reasoning_effort:'max',model:'',base_url:'',api_key_set:false,api_key_preview:''})"></div>
             <div class="mt-2 flex justify-end" x-show="cfg.member_backup">
               <button class="btn-ghost text-xs px-2 py-1 rounded" @click="clearMemberBackup()">Clear backup slot</button>
@@ -742,9 +790,7 @@
           <template x-if="opsCfg">
             <div class="rounded-2xl border border-brand-100 bg-brand-50/30 p-3 mb-3">
               <div class="text-sm font-semibold text-slate-700 mb-1">IPC action agent <span class="text-[10px]" :class="health.ops_agent?(health.ops_agent.ok?'text-emerald-600':'text-rose-600'):'text-slate-400'" x-text="health.ops_agent?(health.ops_agent.ok?'healthy':'unreachable'):''"></span></div>
-              <div class="text-[11px] text-slate-400 mb-2">Pick the wire format of your endpoint. Every mode runs on the same durable agent runtime, so conversation context is rebuilt from persisted events.</div>
               <div x-html="llmFields('ops_agent', opsCfg)"></div>
-              <div class="mt-2 text-[10px] leading-relaxed text-slate-400">IPC runs independently from the solver, persists action logs, and can be interrupted. Interruption takes effect at the next safe model/tool boundary.</div>
             </div>
           </template>
           <div class="flex justify-end gap-2 mt-3">
@@ -886,7 +932,7 @@
                 </template>
               </div>
               <div x-show="globalLogLoading" class="text-xs text-slate-400 mb-2">Loading entries…</div>
-              <template x-for="(entry,i) in selectedLogEntries()" :key="globalLogKind+'-'+i">
+              <template x-for="(entry,i) in selectedLogEntries()" :key="globalLogKind+'-'+(entry._k===undefined?i:entry._k)">
                 <div class="rounded-xl border border-slate-100 bg-slate-50/70 p-3 mb-2">
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="text-[11px] text-slate-400 tabular-nums" x-text="formatTime(entry.ts)"></span>
@@ -1388,6 +1434,30 @@
   <script src="/static/js/ops-chat.js"></script>
   <script src="/static/js/workflows.js"></script>
   <script src="/static/js/settings.js"></script>
+  <template x-if="reviewId && reviewId===selectedId">
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" @click.self="closeReview()" @keydown.escape.window="closeReview()">
+      <section role="dialog" aria-modal="true" aria-label="项目复盘" class="bg-white rounded-lg shadow-lg p-4 w-full max-w-2xl max-h-[80vh] overflow-auto text-sm">
+        <div class="flex justify-between items-center"><strong>项目复盘</strong><button type="button" class="btn-ghost" aria-label="关闭复盘" @click="closeReview()">关闭</button></div>
+        <p x-show="!reviewData" x-text="reviewError || '正在读取…'"></p>
+        <template x-if="reviewData"><div class="space-y-2 mt-3">
+          <p>运行结果：<span x-text="reviewData.run_status"></span> · 证据结论：<strong x-text="reviewLabel(reviewData.result)"></strong></p>
+          <template x-for="c in reviewData.checks" :key="c.item"><details><summary><span x-text="reviewLabel(c.item)"></span>：<span x-text="reviewLabel(c.result)"></span></summary><div class="break-all text-xs"><p x-text="c.gaps.map(k=>reviewLabel(k)).join('；')"></p><p x-text="c.refs.join(' · ')"></p></div></details></template>
+          <template x-for="bucket in ['events','unknown_time']" :key="bucket"><details @toggle="if($el.open) reviewEvents(bucket)">
+            <summary x-text="bucket==='events'?'时间线':'时间未知'"></summary>
+            <p class="text-xs" x-show="reviewPages[bucket].busy">正在读取…</p>
+            <p class="text-xs" x-show="reviewPages[bucket].error" x-text="reviewPages[bucket].error"></p>
+            <p class="text-xs" x-show="reviewPages[bucket].loaded && !reviewPages[bucket].items.length">无记录</p>
+            <template x-for="e in reviewPages[bucket].items"><p class="text-xs break-all" x-text="[e.ts,e.kind,e.ref].filter(Boolean).join(' · ')"></p></template>
+            <button type="button" class="btn-ghost" :disabled="reviewPages[bucket].busy || reviewPages[bucket].history.length<2" @click="reviewEvents(bucket,-1)">上一页</button><button type="button" class="btn-ghost" :disabled="reviewPages[bucket].busy || !reviewPages[bucket].next" @click="reviewEvents(bucket,1)">下一页</button>
+          </details></template>
+          <a class="btn-ghost" download="review.yaml" :href="'/projects/'+encodeURIComponent(reviewId)+'/review/export?format=yaml'">导出 YAML</a>
+          <a class="btn-ghost" download="timeline.txt" :href="'/projects/'+encodeURIComponent(reviewId)+'/review/export?format=timeline'">导出时间线</a>
+        </div></template>
+      </section>
+    </div>
+  </template>
+  <script src="/static/js/review-feature.js"></script>
+  <script src="/static/js/foundation-panel.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

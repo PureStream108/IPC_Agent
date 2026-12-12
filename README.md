@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_v3-blue.svg?logo=gnu&logoColor=white" alt="License: AGPL v3" /></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/API-FastAPI-009688.svg?logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Runtime-PostgreSQL_16-4169E1.svg?logo=postgresql&logoColor=white" alt="PostgreSQL" />
   <img src="https://img.shields.io/badge/Deploy-Docker_Compose-2496ED.svg?logo=docker&logoColor=white" alt="Docker Compose" />
@@ -76,7 +76,7 @@ res = d.sandbox.exec(command, timeout=_INSTALL_TIMEOUT)
 
 本项目不采用内置 codex、claudecode、pi 等成熟 Agent 作为 Worker，而是从零设计了一套 Harness
 
-![Diamond 与子 Agent 的题内 Harness：Diamond 拆解意图并汇总报告，primary 与 helper 通过席位消息协作，在共享工具与工作区完成事实回写](image/readme/harness-architecture.gif)
+![Diamond 与子 Agent 的题内 Harness：Diamond 拆解意图并按图状态补后续规划，primary 与 helper 通过席位消息协作，在共享工具与工作区完成事实回写](image/readme/harness-architecture.gif)
 
 - **会话与事件**：`backend/agent/` 统一处理模型消息、工具结果、后台作业、上下文压缩与事件恢复。`agent_sessions` / `agent_events` 保存可重放历史；压缩只改变后续模型看到的上下文，不会抹掉原始事件。
 - **任务与调度**：CTF 统一由 `CompetitionRun` 调度，本地单题首次 Start 也会 adopt 为 one-challenge run；Pentest 由 Board 推进目标与证据；IPC 行动代理与比赛 Member 共用同一运行时，而不是另接一条 Agent 流水线。
@@ -120,17 +120,23 @@ Web 控制台提供三类工作面：
 
 ## 🏗️ 系统架构
 
+### 任务引擎：契约 / 观测 / 判断
+
+新项目默认使用 `backend/foundation/` 的三层任务引擎：**契约**固定验收项，**观测**只追加带出处、摘要和去重的原始记录，**判断**由纯函数按验收项重算；只有全部必需项 `supported` 才结案，成员声明、工作完成和观测数量都不构成完成。旧项目保留 `engine=legacy`，继续走黑板与 goal 边判定，不做数据迁移。
+
+详见 [任务引擎架构](docs/architecture/foundation.md)。
+
 ### 两条任务路径
 
 ![两条任务路径：共享 Agent 运行时分向 CTF 的 CompetitionRun、双席位协作与平台判题，以及 Pentest 的 Board、Member 和授权目标证据链](image/readme/two-task-paths.gif)
 
 | 维度 | CTF 路径（比赛） | Pentest 路径 |
 | --- | --- | --- |
-| 驱动 | Workflow 确认 → `CompetitionRun`；每 tick 同步题目、派席、判题、对账 | 每 tick 读全体 pentest 项目 |
-| 调度依据 | 价值密度（分数 / 预期分钟）+ 难度 + 阶段（sweep / assault）；park 按 5/10/20/40 分钟退避 | 10 / 25 / 40 分钟阶梯与容量 |
-| 协作产物 | 事实、报告、`competition_messages`（sequence + 游标）、提交记录、WP | 目标、资产、覆盖、发现、证据（含 SHA-256）|
+| 驱动 | Workflow 确认 → `CompetitionRun`；每 tick 同步题目、派席、判题、对账 | Diamond 的 LLM 规划轮：board 变化边沿触发 + 30s 去抖 + 600s 心跳 |
+| 调度依据 | 价值密度（分数 / 预期分钟）+ 难度 + 阶段（sweep / assault）；时间片 park 已删除，改为 `graph_idle` 判死 | Diamond 规划轮读 Board（目标 / 工作项 / 意图 / 派发）+ 每项目最多 3 席；10/25/40 阶梯降为兜底 |
+| 协作产物 | 事实、`competition_messages`（sequence + 游标）、提交记录、WP | 目标、资产、覆盖、发现、证据（含 SHA-256）|
 | 结束条件 | 平台判题 `correct` 且题目完成 → `solved`；多 flag 题继续解剩余 flag；窗口结束 → `finished` | 所有目标都有证据 → `completed` |
-| 动作集 | 派 primary / helper、park、买提示、提交、对账、WP | `spawn` / `help` / `upgrade` / `park` / `reopen` / `verify` / `close` |
+| 动作集 | 派 primary / helper、park、买提示、提交、对账、WP | `add_goal` / `plan_work` / `add_intent` / `dispatch_member` / `stop_member`；兜底阶梯保留 `spawn` / `help` / `upgrade` / `park` / `reopen` / `verify` / `close` |
 | 硬约束 | 平台只读、题目授权范围；提交只走平台适配器 | `never_block` 三行禁令 + `denylist`，命中即终止该 Member |
 
 Diamond 在 CTF 里退到题内：补 Intent、生成 WP；

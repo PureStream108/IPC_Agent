@@ -203,11 +203,30 @@ class CompetitionSubmissionsMixin:
                 with self.state.db.connect() as connection:
                     self.store._lock(connection, run["id"])
                     connection.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
-                    goal = connection.execute(
-                        "SELECT 1 FROM intents WHERE project_id=%s AND to_fact_id='goal' LIMIT 1",
-                        (project_id,),
-                    ).fetchone()
-                    if goal is None:
+                    from backend.foundation import store as foundation_store
+
+                    foundation = foundation_store.is_foundation(connection, project_id)
+                    if foundation:
+                        from backend.foundation import ledger
+
+                        ledger.platform_receipt(
+                            connection,
+                            project_id,
+                            candidate=flag,
+                            status="correct",
+                            complete=True,
+                            source=f"competition:{run['workflow_id']}",
+                            receipt_id=f"{run['id']}:{challenge['id']}:{flag[:12]}",
+                        )
+                    goal = (
+                        None
+                        if foundation
+                        else connection.execute(
+                            "SELECT 1 FROM intents WHERE project_id=%s AND to_fact_id='goal' LIMIT 1",
+                            (project_id,),
+                        ).fetchone()
+                    )
+                    if goal is None and not foundation:
                         fact = node_store.reserve_fact(
                             connection, project_id,
                             "Verified flag submitted through the competition closeout API.",

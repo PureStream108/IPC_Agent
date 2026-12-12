@@ -105,7 +105,7 @@ class PlanRepositoryMixin:
                     "UPDATE competition_plans SET retired_at=now(),updated_at=now() WHERE id=%s",
                     (p["id"],),
                 )
-            # The run advisory lock serializes MAX+1, including concurrent report writers.
+            # The run advisory lock serializes MAX+1, including concurrent plan writers.
             seq = conn.execute(
                 "SELECT COALESCE(MAX(seq),0)+1 AS seq FROM competition_plans WHERE challenge_id=%s",
                 (challenge_id,),
@@ -195,44 +195,6 @@ class PlanRepositoryMixin:
                     {**payload, "watchdog": True},
                 )
             return updated
-
-    def record_member_report(self, assignment, report, *, task_id):
-        with self.plan_transaction(assignment["run_id"]) as conn:
-            self._check_plan_writer(conn, assignment)
-            if assignment["role"] != "primary":
-                return None
-            previous = conn.execute(
-                "SELECT id FROM competition_plans WHERE challenge_id=%s AND evidence->>'report_id'=%s",
-                (assignment["challenge_id"], report.id),
-            ).fetchone()
-            if previous:
-                return previous
-            plan = self.append_plan(
-                assignment["run_id"],
-                assignment["challenge_id"],
-                source="member",
-                member=assignment["member"],
-                diagnosis=report.progress,
-                directions=report.directions,
-                evidence={"report_id": report.id},
-                connection=conn,
-            )
-            challenge = conn.execute(
-                "SELECT * FROM competition_challenges WHERE id=%s",
-                (assignment["challenge_id"],),
-            ).fetchone()
-            self._plan_event(
-                conn,
-                assignment["run_id"],
-                "plan.reported",
-                {
-                    "challenge_id": assignment["challenge_id"],
-                    "task_id": task_id,
-                    "assignment_id": assignment["id"],
-                    "signature": self.progress_signature(challenge, connection=conn),
-                },
-            )
-            return plan
 
     @staticmethod
     def _check_plan_writer(conn, assignment):
@@ -445,7 +407,7 @@ class PlanRepositoryMixin:
                 continue
             task = conn.execute(
                 """SELECT payload->>'task_id' AS task_id FROM competition_run_events
-                                    WHERE run_id=%s AND kind IN ('member_task_finished','plan.reported')
+                                    WHERE run_id=%s AND kind IN ('member_task_finished')
                                     AND payload->>'assignment_id'=%s ORDER BY event_id DESC LIMIT 1""",
                 (assignment["run_id"], assignment["id"]),
             ).fetchone()

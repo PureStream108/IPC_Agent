@@ -5,6 +5,12 @@ ENV DEBIAN_FRONTEND=noninteractive
 ARG GITHUB_MIRROR=https://github.com
 ARG GITHUB_RELEASE_PROXY=https://gh-proxy.com/
 
+# Toolset profile: full = the original all-category CTF image (default,
+# unchanged behaviour); core = pwn / web / pentest only, skipping the layers
+# that belong only to crypto / reverse / misc / ai. Layers print an
+# "IPC_TOOLSET=<profile>: skip ..." line so a build log shows what was left out.
+ARG IPC_TOOLSET=full
+
 RUN set -eux; \
     if [ -f /etc/apt/sources.list ]; then cp /etc/apt/sources.list /etc/apt/sources.list.orig; fi; \
     if [ -f /etc/apt/sources.list.d/kali.sources ]; then cp /etc/apt/sources.list.d/kali.sources /etc/apt/sources.list.d/kali.sources.orig; fi; \
@@ -173,21 +179,31 @@ RUN printf '%s\n' 'wireshark-common wireshark-common/install-setuid boolean fals
         | debconf-set-selections
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry \
-        nmap netcat-openbsd binutils file binwalk steghide libimage-exiftool-perl \
+        nmap netcat-openbsd binutils file \
         gdb gdbserver sqlmap unzip zip jq openssl checksec \
-        ripgrep xxd bsdmainutils pngcheck imagemagick ffmpeg sox \
-        tesseract-ocr tesseract-ocr-eng \
-        tshark tcpdump strace socat musl-tools foremost elfutils \
-        upx-ucl radare2 cmake pkg-config python3-dev \
-        python3-onnx python3-onnxruntime \
-        libgmp-dev libmpfr-dev libfplll-dev libjpeg-dev zlib1g-dev \
+        ripgrep xxd bsdmainutils \
+        tcpdump strace socat musl-tools elfutils \
+        upx-ucl cmake pkg-config python3-dev \
+        libjpeg-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
+
+# Camera/misc, reverse and AI packages are only installed for the full image.
+RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+      apt-install-retry \
+        binwalk steghide libimage-exiftool-perl \
+        pngcheck imagemagick ffmpeg sox \
+        tesseract-ocr tesseract-ocr-eng \
+        tshark foremost radare2 \
+        python3-onnx python3-onnxruntime \
+        libgmp-dev libmpfr-dev libfplll-dev \
+      && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*; \
+    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip misc/reverse/ai apt tools"; fi
 
 # Kali's upx-ucl is 4.x; the Ubuntu 22.04 package was 3.96, which is why the
 # image used to build UPX from an upstream release. Verify the distro build.
-RUN upx --version 2>&1 | head -1 | grep -Eiq 'upx 4\.' && r2 -v
+RUN upx --version 2>&1 | head -1 | grep -Eiq 'upx 4\.' && if [ "$IPC_TOOLSET" = "full" ]; then r2 -v; fi
 
-RUN set -eux; \
+RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
     mkdir -p /opt/cado-nfs; \
     curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/cado-nfs.tar.gz https://codeload.github.com/sethtroisi/cado-nfs/tar.gz/refs/heads/master; \
     tar -xzf /tmp/cado-nfs.tar.gz -C /opt/cado-nfs --strip-components=1; \
@@ -201,7 +217,7 @@ RUN set -eux; \
     && CFLAGS="-O2 -fcommon -Wno-array-parameter -Wno-error=array-parameter -Wno-error" CXXFLAGS="-O2 -Wno-array-parameter -Wno-error=array-parameter -Wno-error" make -j2 \
     && find /opt/cado-nfs -type f -name '*.o' -delete \
     && printf '#!/bin/sh\nexec python3 /opt/cado-nfs/cado-nfs.py "$@"\n' > /usr/local/bin/cado-nfs \
-    && chmod +x /usr/local/bin/cado-nfs
+    && chmod +x /usr/local/bin/cado-nfs; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip cado-nfs (crypto)"; fi
 
 # Official Node 22 rather than the distro's nodejs package. The checksum makes
 # the build fail closed when a mirror serves a different artifact.
@@ -228,18 +244,25 @@ ENV PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
 # goes through @playwright/cli below.
 RUN pip3 install --no-cache-dir --ignore-installed \
         pyjwt jwcrypto==1.5.6 scapy dpkt \
-        pwntools pycryptodome sympy gmpy2 requests flask z3-solver \
-        Pillow pytesseract scipy numpy angr capstone unicorn ropgadget tqdm \
-        fpylll volatility3
+        pwntools requests flask \
+        Pillow numpy tqdm \
+        capstone unicorn ropgadget
 
-RUN pip3 install --no-cache-dir \
-        filelock fsspec jinja2 "networkx>=3.2,<4" sympy typing-extensions
+# Crypto / reverse / misc / AI Python packages belong to the full image only.
+RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+      pip3 install --no-cache-dir --ignore-installed \
+        pycryptodome sympy gmpy2 z3-solver pytesseract scipy \
+        angr fpylll volatility3; \
+    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip crypto/reverse/misc/ai pip packages"; fi
+
+RUN pip3 install --no-cache-dir filelock fsspec jinja2 typing-extensions
+RUN if [ "$IPC_TOOLSET" = "full" ]; then pip3 install --no-cache-dir "networkx>=3.2,<4" sympy; fi
 
 # The CPU torch wheel is ~210 MB and this build network drops long transfers
 # (observed: IncompleteRead at 138/209 MB). pip retries a failed request but
 # not a broken body, so retry the install itself and keep the cache clean.
 ARG TORCH_CPU_INDEX=https://download.pytorch.org/whl/cpu
-RUN set -eux; \
+RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
     attempt=1; \
     while [ "$attempt" -le 4 ]; do \
       if pip3 install --no-cache-dir --no-deps --retries 10 --timeout 180 \
@@ -249,9 +272,9 @@ RUN set -eux; \
       test "$attempt" -lt 4; \
       attempt=$((attempt + 1)); \
       sleep $((attempt * 10)); \
-    done
+    done; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip torch (ai)"; fi
 
-RUN pip3 install --no-cache-dir keras h5py
+RUN if [ "$IPC_TOOLSET" = "full" ]; then pip3 install --no-cache-dir keras h5py; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip keras (ai)"; fi
 
 # Extra CTF tools. These are intentionally cloned here instead of copied from
 # IPC_CTFAgent/tools, so Docker builds do not upload the local tools directory.
@@ -260,7 +283,7 @@ RUN mkdir -p /opt/ipc-tools/tools \
     && github-tar frohoff/ysoserial heads/master /opt/ipc-tools/tools/ysoserial-master \
     && github-tar commixproject/commix heads/master /opt/ipc-tools/tools/commix \
     && gem install --no-document one_gadget \
-    && (gem install zsteg || true) \
+    && if [ "$IPC_TOOLSET" = "full" ]; then gem install --no-document zsteg || true; fi \
     && mkdir -p /workspace \
     && ln -s /opt/ipc-tools/tools /workspace/tools
 
@@ -322,9 +345,9 @@ RUN printf '%s\n' \
 
 # Wordlists stay in one shared location and are exposed under /workspace.
 # SecLists is pinned to the 2026.1 tag; only the useful directories are checked
-# out. rockyou comes from the same tag's Leaked-Databases archive, and every
-# download goes through github-raw because a bare curl to that host failed the
-# whole build on this network.
+# out. rockyou ships in Kali's own wordlists package: the 50MB GitHub archive
+# repeatedly truncated mid-transfer on some build networks, while the apt
+# package comes from the same mirror as the rest of the toolchain.
 RUN set -eux; \
     base="https://raw.githubusercontent.com/danielmiessler/SecLists/2026.1"; \
     mkdir -p /opt/ipc-tools/wordlists/SecLists; \
@@ -336,19 +359,20 @@ RUN set -eux; \
         mkdir -p "/opt/ipc-tools/wordlists/SecLists/$(dirname "$path")"; \
         github-raw "$base/$path" "/opt/ipc-tools/wordlists/SecLists/$path"; \
     done; \
-    github-raw "$base/Passwords/Leaked-Databases/rockyou.txt.tar.gz" /tmp/rockyou.tar.gz; \
-    tar -xzf /tmp/rockyou.tar.gz -C /opt/ipc-tools/wordlists; \
-    rm -f /tmp/rockyou.tar.gz; \
+    apt-install-retry wordlists; \
+    if [ -f /usr/share/wordlists/rockyou.txt.gz ]; then \
+      gunzip -c /usr/share/wordlists/rockyou.txt.gz > /opt/ipc-tools/wordlists/rockyou.txt; \
+    else \
+      cp /usr/share/wordlists/rockyou.txt /opt/ipc-tools/wordlists/rockyou.txt; \
+    fi; \
     test -s /opt/ipc-tools/wordlists/rockyou.txt; \
     test -s /opt/ipc-tools/wordlists/SecLists/Discovery/Web-Content/common.txt; \
     ln -sfn /opt/ipc-tools/wordlists /workspace/wordlists
 
-COPY backend/tools/member_tools.txt /tools.txt
-
-RUN sed -i 's/from fractions import gcd/from math import gcd/' /opt/cado-nfs/scripts/cadofactor/cadotask.py \
+RUN if [ "$IPC_TOOLSET" = "full" ]; then sed -i 's/from fractions import gcd/from math import gcd/' /opt/cado-nfs/scripts/cadofactor/cadotask.py \
     && sed -i 's/origin is "localhost"/origin == "localhost"/' /opt/cado-nfs/scripts/cadofactor/wuserver.py \
     && printf '#!/bin/sh\nexport PYTHONPATH=/opt/cado-nfs/scripts/cadofactor${PYTHONPATH:+:$PYTHONPATH}\nexec python3 /opt/cado-nfs/cado-nfs.py "$@"\n' > /usr/local/bin/cado-nfs \
-    && chmod +x /usr/local/bin/cado-nfs
+    && chmod +x /usr/local/bin/cado-nfs; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip cado-nfs patch (crypto)"; fi
 
 # Temurin 21 remains for Java challenges and Maven. Ghidra/PyGhidra are gone;
 # reverse engineering uses radare2, gdb, objdump/readelf and elfutils instead.
@@ -412,11 +436,21 @@ ENV PATH="/opt/maven/bin:${PATH}"
 # CLI; there is no resident Chrome and no Browser MCP.
 ARG PLAYWRIGHT_CLI_VERSION=0.1.22
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+# The official CDN is slow or unreachable on some networks; operators can
+# point the browser download at a mirror without editing this file.
+ARG PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.playwright.dev
+ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
+# Same for the npm registry used by the Playwright CLI install.
+ARG NPM_REGISTRY=https://registry.npmjs.org
+# The official CDN is slow or unreachable on some networks; operators can
+# point the browser download at a mirror without editing this file.
+ARG PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.playwright.dev
+ENV PLAYWRIGHT_DOWNLOAD_HOST=${PLAYWRIGHT_DOWNLOAD_HOST}
 RUN set -eux; \
     mkdir -p /opt/playwright-cli; \
     cd /opt/playwright-cli; \
     npm init -y >/dev/null; \
-    npm install --no-audit --no-fund "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}"; \
+    npm install --no-audit --no-fund --registry="${NPM_REGISTRY}" "@playwright/cli@${PLAYWRIGHT_CLI_VERSION}"; \
     (node /opt/playwright-cli/node_modules/playwright/cli.js install --with-deps --only-shell chromium \
        || node /opt/playwright-cli/node_modules/playwright/cli.js install --only-shell chromium); \
     find /opt/playwright-browsers -maxdepth 1 -type d -name 'chromium-*' -exec rm -rf {} +; \
@@ -437,45 +471,68 @@ RUN set -eux; \
 
 # The distro's system packaging library can be too old for current setuptools and
 # silently produce empty UNKNOWN wheels, so use an explicit build toolchain.
-RUN pip3 install --no-cache-dir --ignore-installed --upgrade "setuptools>=68" "packaging>=24" wheel \
-    && curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
+RUN pip3 install --no-cache-dir --ignore-installed --upgrade "setuptools>=68" "packaging>=24" wheel
+
+RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+      curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
         -o /tmp/r2pipe.tar.gz \
         "https://codeload.github.com/radareorg/radare2-r2pipe/tar.gz/d87a5759b1c1a522f0f7e59baa938f80415fd038" \
-    && mkdir -p /tmp/r2pipe \
-    && tar -xzf /tmp/r2pipe.tar.gz -C /tmp/r2pipe --strip-components=1 \
-    && pip3 install --no-cache-dir --no-build-isolation /tmp/r2pipe/python \
-    && rm -rf /tmp/r2pipe /tmp/r2pipe.tar.gz
+      && mkdir -p /tmp/r2pipe \
+      && tar -xzf /tmp/r2pipe.tar.gz -C /tmp/r2pipe --strip-components=1 \
+      && pip3 install --no-cache-dir --no-build-isolation /tmp/r2pipe/python \
+      && rm -rf /tmp/r2pipe /tmp/r2pipe.tar.gz; \
+    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip r2pipe (reverse)"; fi
 
 COPY pyproject.toml /opt/ipc/pyproject.toml
 COPY backend /opt/ipc/backend
 RUN pip3 install --no-cache-dir --no-build-isolation /opt/ipc
 
+# The tool inventory is documentation only: copying it after the heavy layers
+# keeps a wording change from invalidating the JDK/browser/image downloads.
+COPY backend/tools/member_tools.txt /tools.txt
+
 # Keep the frequently adjusted AI compatibility lock at the end so updating
 # it does not invalidate the large CTF/JDK layers above.
 COPY docker/member/ai-requirements.txt /opt/ipc-ai-requirements.txt
 COPY scripts/ai_smoke.py /opt/ipc-ai-smoke.py
-RUN pip3 install --no-cache-dir --ignore-installed -r /opt/ipc-ai-requirements.txt \
-    && python3 /opt/ipc-ai-smoke.py
+RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+      pip3 install --no-cache-dir --ignore-installed -r /opt/ipc-ai-requirements.txt \
+      && python3 /opt/ipc-ai-smoke.py; \
+    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip AI compatibility packages"; fi
 
 # Compatibility add-ons that must follow the app/ai installs: Keras needs
 # sympy>=1.13.3 when using the CPU torch backend, and crypto scripts use gmpy2.
 # The prebuilt ysoserial jar avoids requiring Maven/network at solve time.
 ENV KERAS_BACKEND=torch
 RUN set -eux; \
-    pip3 install --no-cache-dir "sympy>=1.13.9" "gmpy2>=2.2"; \
+    dest=/opt/ipc-tools/tools/ysoserial-master/ysoserial.jar; \
+    rm -f "$dest"; \
     downloaded=0; \
     for base in "${GITHUB_RELEASE_PROXY}${GITHUB_MIRROR}" "${GITHUB_MIRROR}"; do \
-      rm -f /opt/ipc-tools/tools/ysoserial-master/ysoserial.jar; \
-      if curl -fL --retry 3 --retry-all-errors --retry-delay 3 \
-        --speed-limit 1024 --speed-time 30 \
-        -o /opt/ipc-tools/tools/ysoserial-master/ysoserial.jar \
-        "${base}/frohoff/ysoserial/releases/download/v0.0.6/ysoserial-all.jar"; then \
-        downloaded=1; break; \
-      fi; \
+      url="${base}/frohoff/ysoserial/releases/download/v0.0.6/ysoserial-all.jar"; \
+      for attempt in 1 2 3 4 5 6 7 8; do \
+        if curl -fL --retry 2 --retry-all-errors --retry-delay 3 \
+          --speed-limit 1024 --speed-time 30 -C - \
+          -o "$dest" "$url"; then \
+          downloaded=1; break; \
+        fi; \
+        sleep 2; \
+      done; \
+      if [ "$downloaded" = 1 ]; then break; fi; \
     done; \
     test "${downloaded}" = 1; \
-    test -s /opt/ipc-tools/tools/ysoserial-master/ysoserial.jar; \
-    python3 -c "import keras, gmpy2; print(keras.__version__, gmpy2.version())"
+    test -s "$dest";
+
+RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+      pip3 install --no-cache-dir "sympy>=1.13.9" "gmpy2>=2.2"; \
+      python3 -c "import keras, gmpy2; print(keras.__version__, gmpy2.version())"; \
+    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip ai/crypto compatibility add-ons"; fi
+
+# libcap2-bin (setcap/getcap) used to arrive as a dependency of the reverse /
+# forensics packages, which the core toolset skips: install it explicitly so
+# the nmap capability fix below works in every profile.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry libcap2-bin \
+    && rm -rf /var/lib/apt/lists/*
 
 # Kali's nmap binary carries cap_net_admin in its file capabilities. Docker's
 # default bounding set does not include that capability, so exec() fails with
@@ -494,6 +551,8 @@ RUN printf '%s\n' '#!/bin/sh' \
       > /usr/local/bin/nuclei \
     && chmod 0755 /usr/local/bin/nuclei \
     && /usr/local/bin/nuclei -duc -tl 2>/dev/null | wc -l
+
+LABEL ipc.toolset="$IPC_TOOLSET"
 
 WORKDIR /workspace
 

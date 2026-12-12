@@ -10,6 +10,7 @@ from mcp.server.fastmcp import Context
 from mcp.server.transport_security import TransportSecuritySettings
 
 from backend.blackboard import edge_store, graph_store
+from backend.foundation.runtime import engine_for
 from backend.core.config import CATEGORIES
 from backend.core.ipc import (
     FlagConflictError,
@@ -405,6 +406,7 @@ class _Tools:
                 normalized_category,
                 external_id=ext,
                 pentest_setup=pentest_setup,
+                engine=engine_for(self.state.config),
             )
         self.state.logger.project(
             "ops_agent_project_started",

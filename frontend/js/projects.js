@@ -69,16 +69,28 @@ function ipcProjects() {
       },
       async loadBroadcasts(){ this.broadcasts = await this.api("GET","/broadcasts"); },
       async loadProject(id){
-        const detail = await this.api("GET","/projects/"+id);
+        const headers = (this._detailEtag && this._detailEtagId===id) ? {"If-None-Match": this._detailEtag} : undefined;
+        const meta={};
+        const detail = await this.api("GET","/projects/"+id, undefined, headers, meta);
         if(id !== this.selectedId) return;
-        this.current = detail;
-        if(detail.project.category === "pentest") await this.loadPentest(id);
+        if(detail){
+          this._detailEtag = meta.etag || ""; this._detailEtagId = id;
+          this.current = detail;
+        }
+        if(this.current && this.current.project.category === "pentest") await this.loadPentest(id);
+        return !!detail;
+      },
+      foundationPanels(){
+        const panel = renderFoundationPanel(this.current);
+        return panel ? [panel] : [];
       },
       async openProject(id){
         if(this.showWP && this.wpSource==="project" && this.wpProjectId!==id) this.closeProjectWP();
+        this._detailEtag=""; this._detailEtagId=null;
         this.selectedId=id; this.selectedNode=null; this.ctfInspectorOpen=false; this.pentestSelected=null; this.pentestBoard=null; this.pentestGraph=null; this.pentestRequest++; this.pentestInspectorOpen=false; this.sideTab=this.workspaceMode==='pentest' ? 'pentest' : 'detail';
         this.stopEdgeFlow(); if(this.cy){ this.cy.destroy(); this.cy=null; }
-        await this.loadProject(id); await this.loadLog();
+        this.logEntries=[]; this.llmEntries=[];
+        await this.loadProject(id);
         this.$nextTick(()=>{
           if(id===this.selectedId && this.workspaceMode!=="pentest") this.renderGraph(true);
         });

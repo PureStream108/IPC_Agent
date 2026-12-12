@@ -934,7 +934,7 @@ def test_orchestrator_report_bridge_uses_durable_recon_store(store):
         project_id,
         "amber",
         event_id="report:bridge-1",
-        payload={"kind": "difficulty_report", "progress": "shared evidence"},
+        payload={"kind": "confirmed_fact", "description": "shared evidence"},
     )
 
     with store.db.connect() as connection:
@@ -946,14 +946,14 @@ def test_orchestrator_report_bridge_uses_durable_recon_store(store):
         project_id,
         "amber",
         event_id="report:bridge-2",
-        payload={"kind": "difficulty_report", "progress": "shared evidence"},
+        payload={"kind": "confirmed_fact", "description": "shared evidence"},
     )
 
     assert len(competition.messages) == 1
     replay = store.replay_messages(receiver["session_id"])
     assert len(replay) == 1
     assert replay[0]["envelope"]["receiver_member_id"] == "agate"
-    assert replay[0]["envelope"]["payload"]["progress"] == "shared evidence"
+    assert replay[0]["envelope"]["payload"]["description"] == "shared evidence"
 
 
 def test_shared_workspace_rejects_stale_writes_without_losing_content(store, tmp_path):

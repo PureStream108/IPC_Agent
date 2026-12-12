@@ -28,14 +28,18 @@ member:
 #   base_url: https://api.deepseek.com
 #   model: deepseek-v4.1-flash
 runtime:
-  eval_interval_steps: 20
   interval: 2
   intent_timeout: 30
   reason_timeout: 30
-  max_members_per_report: 4
+  max_members_per_challenge: 4
+  # New projects run the contract/observation/judgment engine; legacy projects
+  # keep the blackboard engine and stay readable. Set false to create legacy
+  # projects again.
+  foundation_enabled: true
+  # Work agents per foundation project: 1 by default, at most 2 when two
+  # independent acceptance items need judgment in parallel.
+  foundation_member_agents: 1
   sandbox_backend: docker
-  max_member_steps: 60
-  max_member_actions_per_task: 20
   # Pentest mode: Diamond keeps its name and log prefix, but reads a board
   # every tick and emits at most diamond_actions_per_tick actions.
   diamond_pentest_mode: false

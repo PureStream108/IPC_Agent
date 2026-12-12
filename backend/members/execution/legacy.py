@@ -9,8 +9,10 @@ from backend.core.ipc import FlagConflictError
 from backend.mcp.mcp_client import MCPRegistrySession
 from backend.members.adapters import DecisionOutputError, ProviderError
 from backend.members.execution.support import (
+    SETTLE_ACTIONS,
     SolveResult,
     _recovery_logger,
+    settle_instruction,
 )
 
 
@@ -89,18 +91,29 @@ class LegacyExecutionMixin:
         await asyncio.to_thread(self._seed_tool_inventory, project_id)
         await asyncio.to_thread(self._prime_tool_context, project_id, intent_id, category)
         step = 0
-        task_budget = max(1, min(d.max_steps, d.max_actions_per_task))
+        max_turns = max(0, int(getattr(d.runtime, "max_turns", 0) or 0))
+        settle_turns = max(0, int(getattr(d.runtime, "member_settle_turns", 0) or 0))
+        settling = False
+        settle_deadline = 0
         graph_actions: list[str] = []
         branch_intents = 0
         invalid_actions = 0
-        while (d.continuous or step < task_budget) and not self._stop.is_set():
+        while not self._stop.is_set():
             step += 1
+            if max_turns and step > max_turns:
+                if not settling:
+                    if settle_turns <= 0:
+                        break
+                    settling = True
+                    settle_deadline = step + settle_turns - 1
+                    self._observe(settle_instruction(settle_turns))
+                elif step > settle_deadline:
+                    break
             if session_runner is not None:
                 shared = self._drain_before_turn(session_runner, project_id)
                 for message in shared:
                     self._observe(message["content"])
-            evaluate_now = step % d.eval_interval == 0
-            context = self._build_context(project_id, intent_id, category, step, is_initial, evaluate_now)
+            context = self._build_context(project_id, intent_id, category, step, is_initial, settling)
             if session_runner is not None:
                 # decide() adapters are stateless: reconstruct their bounded shared
                 # context from the same transcript that fences mailbox ACKs.
@@ -182,6 +195,31 @@ class LegacyExecutionMixin:
                     retryable=True,
                     error_kind="member_runtime",
                 )
+            if settling and action.kind not in SETTLE_ACTIONS:
+                # Wrap-up turns record results; they do not explore.
+                self._release(project_id, intent_id)
+                d.logger.project(
+                    "member_wrapup_ignored",
+                    project_id,
+                    member=self.name,
+                    intent=intent_id,
+                    steps=step,
+                    action=action.kind,
+                )
+                d.logger.project(
+                    "member_task_exhausted",
+                    project_id,
+                    member=self.name,
+                    intent=intent_id,
+                    steps=step - 1,
+                    runtime="legacy",
+                )
+                return SolveResult(
+                    status="exhausted",
+                    steps=max(0, step - 1),
+                    error="run budget exhausted",
+                    error_kind="turn_budget",
+                )
             if self._stop.is_set():
                 self._release(project_id, intent_id)
                 d.logger.project(
@@ -218,14 +256,6 @@ class LegacyExecutionMixin:
                     steps=step,
                 )
             if loop_status == "break":
-                self._submit_stall_report(
-                    project_id,
-                    intent_id,
-                    category,
-                    step,
-                    difficulty_hint="medium",
-                    extra_knowledge=["action_signature_repeat"],
-                )
                 self._release(project_id, intent_id)
                 d.logger.project("member_loop_detected", project_id, member=self.name, intent=intent_id, steps=step)
                 return SolveResult(status="stalled", steps=step)
@@ -343,15 +373,6 @@ class LegacyExecutionMixin:
             if dispatched.invalid_action:
                 invalid_actions += 1
                 if invalid_actions >= 2:
-                    invalid_knowledge = dispatched.invalid_knowledge or []
-                    self._submit_stall_report(
-                        project_id,
-                        intent_id,
-                        category,
-                        step,
-                        difficulty_hint="medium",
-                        extra_knowledge=["invalid_action_contract", *invalid_knowledge],
-                    )
                     self._release(project_id, intent_id)
                     d.logger.project(
                         "member_invalid_action_limit",
@@ -371,9 +392,23 @@ class LegacyExecutionMixin:
             d.logger.project("member_stopped", project_id, member=self.name, intent=intent_id, steps=step)
             return SolveResult(status="stopped", steps=step)
 
-        if not graph_actions:
-            self._submit_stall_report(project_id, intent_id, category, step)
         self._release(project_id, intent_id)
+        if settling:
+            # The budget ran out: the run is exhausted, not completed.
+            d.logger.project(
+                "member_task_exhausted",
+                project_id,
+                member=self.name,
+                intent=intent_id,
+                steps=step,
+                runtime="legacy",
+            )
+            return SolveResult(
+                status="exhausted",
+                steps=max(0, step - 1),
+                error="run budget exhausted",
+                error_kind="turn_budget",
+            )
         status = "done" if graph_actions else "stalled"
         d.logger.project(
             "member_task_finished",

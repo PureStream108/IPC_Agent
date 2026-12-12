@@ -75,15 +75,14 @@ class LimitsConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    eval_interval_steps: int = Field(default=20, gt=0)
     interval: int = Field(default=2, gt=0)
     intent_timeout: int = Field(default=30, ge=5)
     reason_timeout: int = Field(default=30, ge=5)
-    max_members_per_report: int = Field(default=3, gt=0)
+    foundation_enabled: bool = True
+    foundation_member_agents: int = Field(default=1, ge=1, le=2)
+    max_members_per_challenge: int = Field(default=3, gt=0)
     sandbox_backend: Literal["local", "docker"] = "docker"
     sandbox_backend_forced: bool = False
-    max_member_steps: int = Field(default=60, gt=0)
-    max_member_actions_per_task: int = Field(default=20, gt=0)
     max_output_tokens: int = Field(default=32768, gt=0)
     context_token_limit: int = Field(default=0, ge=0)
     compaction_trigger_ratio: float = Field(default=0.75, gt=0.0, le=0.95)
@@ -95,6 +94,10 @@ class RuntimeConfig(BaseModel):
     rotate_after_compactions_without_progress: int = Field(default=2, ge=0)
     keep_recent_messages: int = Field(default=8, ge=2, le=64)
     max_turns: int = Field(default=0, ge=0)
+    # ARTEX-style wrap-up: after max_turns is reached a Member gets this many
+    # final turns to record a proven fact, intent or flag before the run is
+    # reported as exhausted. 0 disables the wrap-up entirely.
+    member_settle_turns: int = Field(default=2, ge=0, le=10)
     provider_read_timeout: int = Field(default=300, ge=30)
     provider_turn_timeout: int = Field(default=900, ge=30, le=7200)
     provider_progress_timeout: int = Field(default=300, ge=10, le=3600)
@@ -107,6 +110,13 @@ class RuntimeConfig(BaseModel):
     ladder_help_minutes: int = Field(default=10, ge=1, le=600)
     ladder_upgrade_minutes: int = Field(default=25, ge=1, le=600)
     ladder_park_minutes: int = Field(default=40, ge=1, le=1440)
+    # Pentest planning is LLM-driven: Diamond merges ARTEX's planner and goals
+    # roles. A project never seats more than this many Members, plan rounds are
+    # rate-limited to one per interval and woken at least once per heartbeat.
+    max_members_per_project: int = Field(default=3, gt=0, le=10)
+    diamond_plan_min_interval: int = Field(default=30, ge=0, le=3600)
+    diamond_plan_heartbeat_seconds: int = Field(default=600, ge=60, le=86400)
+    diamond_plan_timeout: int = Field(default=90, ge=5, le=600)
     # Scheduling fairness. aging_fix switches the queue from the positional
     # (parked_rank first) ordering to the cooling -> starvation -> value one.
     scheduler_aging_fix_enabled: bool = Field(default=True)

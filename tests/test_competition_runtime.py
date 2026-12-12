@@ -1143,8 +1143,8 @@ def test_base_member_native_bridge_releases_lease_after_terminal_multi_turn_acti
             self.turns = [
                 Turn(
                     [{"role": "assistant", "tool_calls": [{"id": "native-report"}]}],
-                    [ToolCall("native-report", "member_action", {
-                        "action": "report", "progress": "recon complete",
+                    [ToolCall("native-recon", "member_action", {
+                        "action": "bash", "command": "id",
                     })],
                     "share recon",
                 ),
@@ -1201,7 +1201,7 @@ def test_base_member_native_bridge_releases_lease_after_terminal_multi_turn_acti
                     result=SolveResult(status="flag", steps=step, flag="flag{fixture}"),
                     graph_action="flag",
                 )
-            return DispatchResult(graph_action="report")
+            return DispatchResult(graph_action="bash")
 
     deps = SimpleNamespace(
         competition_native=True,
@@ -1217,7 +1217,7 @@ def test_base_member_native_bridge_releases_lease_after_terminal_multi_turn_acti
 
     assert result.status == "flag"
     assert result.steps == 2
-    assert member.dispatched == ["report", "flag"]
+    assert member.dispatched == ["bash", "flag"]
     assert member.heartbeats == [("project", "intent"), ("project", "intent")]
     assert member.releases == [("project", "intent")]
     assert sum(item["kind"] == "tool_call" for item in deps.competition_store.items) == 2
@@ -1238,7 +1238,7 @@ def test_base_member_native_bridge_releases_lease_when_heartbeat_is_fenced():
             del messages, system, tools, cancel
             return Turn(
                 [{"role": "assistant", "tool_calls": [{"id": "stale-call"}]}],
-                [ToolCall("stale-call", "member_action", {"action": "report"})],
+                [ToolCall("stale-call", "member_action", {"action": "bash", "command": "id"})],
                 "stale",
             )
 

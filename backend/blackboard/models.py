@@ -67,20 +67,9 @@ class AgentLink(BaseModel):
     id: int
     src: str
     dst: str
-    kind: Literal["assign", "report", "explore", "flag", "wp", "return", "start", "curate"]
+    kind: Literal["assign", "explore", "flag", "wp", "return", "start", "curate"]
     created_at: str
 
-
-class Report(BaseModel):
-    id: str
-    member: str
-    node_id: str | None = None
-    progress: str
-    difficulty: str
-    steps: list[str] = Field(default_factory=list)
-    directions: list[str] = Field(default_factory=list)
-    knowledge: list[str] = Field(default_factory=list)
-    created_at: str
 
 
 class Attachment(BaseModel):
@@ -130,13 +119,13 @@ class ProjectSummary(ProjectMeta):
 
 class ProjectDetail(BaseModel):
     ownership: dict | None = None
+    foundation: dict | None = None
     project: ProjectMeta
     facts: list[Fact]
     intents: list[Intent]
     hints: list[Hint]
     agents: list[Agent]
     agent_links: list[AgentLink]
-    reports: list[Report]
     attachments: list[Attachment]
 
 
@@ -219,15 +208,3 @@ class CompleteRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     _v = field_validator("description", "worker")(lambda cls, v: _non_empty(v))
-
-
-class ReportRequest(BaseModel):
-    member: str
-    node_id: str | None = None
-    progress: str
-    difficulty: str
-    steps: list[str] = Field(default_factory=list)
-    directions: list[str] = Field(default_factory=list)
-    knowledge: list[str] = Field(default_factory=list)
-
-    _v = field_validator("member", "progress", "difficulty")(lambda cls, v: _non_empty(v))

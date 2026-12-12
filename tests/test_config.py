@@ -25,7 +25,9 @@ def test_mock_config_loads_and_starts(tmp_path: Path):
     assert cfg.startup_errors() == []
     assert len(cfg.members) == 10
     assert tuple(m.name for m in cfg.members) == MEMBER_NAMES
-    assert cfg.runtime.eval_interval_steps == 20
+    assert cfg.runtime.max_members_per_challenge == 4
+    assert cfg.runtime.max_turns == 40
+    assert cfg.runtime.member_settle_turns == 2
 
 
 def test_mock_is_always_configured():

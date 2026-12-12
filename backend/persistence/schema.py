@@ -4,6 +4,7 @@ from backend.agent.schema import AGENT_SCHEMA
 from backend.competition.control_schema import CONTROL_SCHEMA
 from backend.competition.schema import COMPETITION_SCHEMA
 from backend.competition.collaboration_schema import COLLABORATION_SCHEMA
+from backend.foundation.schema import FOUNDATION_COMPATIBILITY_STATEMENTS, FOUNDATION_SCHEMA
 from backend.pentest.schema import PENTEST_SCHEMA
 
 SCHEMA_COMPATIBILITY_STATEMENTS = (
@@ -39,10 +40,6 @@ SCHEMA_COMPATIBILITY_STATEMENTS = (
     "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_version BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
     "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE IF EXISTS reports ADD COLUMN IF NOT EXISTS node_id TEXT",
-    "ALTER TABLE IF EXISTS reports ADD COLUMN IF NOT EXISTS steps_json JSONB NOT NULL DEFAULT '[]'::jsonb",
-    "ALTER TABLE IF EXISTS reports ADD COLUMN IF NOT EXISTS directions_json JSONB NOT NULL DEFAULT '[]'::jsonb",
-    "ALTER TABLE IF EXISTS reports ADD COLUMN IF NOT EXISTS knowledge_json JSONB NOT NULL DEFAULT '[]'::jsonb",
     "ALTER TABLE IF EXISTS memories ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'diamond'",
     "ALTER TABLE IF EXISTS sessions ADD COLUMN IF NOT EXISTS agent_session_id TEXT",
     "ALTER TABLE IF EXISTS agent_jobs ADD COLUMN IF NOT EXISTS project_id TEXT",
@@ -177,21 +174,6 @@ SCHEMA_STATEMENTS = (
         dst TEXT NOT NULL,
         kind TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS reports (
-        id TEXT NOT NULL,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        member TEXT NOT NULL,
-        node_id TEXT,
-        progress TEXT NOT NULL,
-        difficulty TEXT NOT NULL,
-        steps_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-        directions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-        knowledge_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-        created_at TIMESTAMPTZ NOT NULL,
-        PRIMARY KEY (id, project_id)
     )
     """,
     """
@@ -374,6 +356,15 @@ SCHEMA_STATEMENTS = (
 )
 
 
-SCHEMA_STATEMENTS = (*SCHEMA_STATEMENTS, *COMPETITION_SCHEMA, *AGENT_SCHEMA, *CONTROL_SCHEMA, *PENTEST_SCHEMA, *COLLABORATION_SCHEMA)
+SCHEMA_STATEMENTS = (
+    *SCHEMA_STATEMENTS,
+    *COMPETITION_SCHEMA,
+    *AGENT_SCHEMA,
+    *CONTROL_SCHEMA,
+    *PENTEST_SCHEMA,
+    *COLLABORATION_SCHEMA,
+    *FOUNDATION_COMPATIBILITY_STATEMENTS,
+    *FOUNDATION_SCHEMA,
+)
 
 SCHEMA_CONTRACT_STATEMENTS = (*SCHEMA_COMPATIBILITY_STATEMENTS, *SCHEMA_STATEMENTS)

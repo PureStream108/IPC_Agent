@@ -48,7 +48,7 @@ function ipcCtfGraph() {
           if(ref==="flag"){add("flag",{label:"FLAG",ntype:"flag",kind:"special",specialId:"flag"});return "flag";}
           if(ref==="wp"){add("wp",{label:"WP",ntype:"wp",kind:"special",specialId:"wp"});return "wp";}
           return ref; };
-        for(const l of d.agent_links){ if(!["start","assign","report","flag","wp","return","curate"].includes(l.kind)) continue; const s=resolve(l.src),t=resolve(l.dst); if(!have.has(s)||!have.has(t)) continue;
+        for(const l of d.agent_links){ if(!["start","assign","flag","wp","return","curate"].includes(l.kind)) continue; const s=resolve(l.src),t=resolve(l.dst); if(!have.has(s)||!have.has(t)) continue;
           edges.push({data:{id:"L"+l.id,source:s,target:t,etype:l.kind==="curate"?"curate":"orch",label:l.kind==="curate"?"审阅":l.kind}}); }
         return {nodes,edges:this.decorateCtfEdges(edges)};
       },
@@ -455,7 +455,6 @@ function ipcCtfGraph() {
       selectedAgentRecord(){ const id=this.selectedNode?.type==="agent" ? this.selectedNode.id : null; return id&&this.current ? this.current.agents.find(a=>a.name===id) || null : null; },
       selectedSpecialId(){ return this.selectedNode?.type==="special" ? this.selectedNode.id : null; },
       selectedSpecialLabel(){ return this.selectedSpecialId()==="flag" ? "Flag Captured" : this.selectedSpecialId()==="wp" ? "Writeup" : "Stage"; },
-      agentReports(name){ return this.current ? this.current.reports.filter(r=>r.member===name) : []; },
       intentStatusClass(i){ if(i.to) return "text-teal-600"; return i.worker ? "text-amber-600" : "text-slate-400"; },
       intentStatusLabel(i){ if(i.to) return "Concluded"; return i.worker ? "In Progress" : "Unclaimed"; },
       nodeThoughts(){
@@ -481,15 +480,14 @@ function ipcCtfGraph() {
         events.push({id:"created-"+this.current.project.id,type:"project_created",timestamp:this.current.project.created_at,actor:"system",title:this.current.project.title,meta:[origin?.description, goal ? "goal: "+goal.description : null].filter(Boolean),targetType:"fact",targetId:"origin",order:order++});
         for(const h of this.current.hints){ events.push({id:"hint-"+h.id,type:"hint_added",timestamp:h.created_at,actor:h.creator,title:h.content,meta:[],targetType:"hints",targetId:h.id,order:order++}); }
         for(const i of this.current.intents){
-          events.push({id:"intent-"+i.id,type:"intent_declared",timestamp:i.created_at,actor:i.creator,title:i.description,meta:[i.id,"from "+i.from.join(", ")],targetType:"intent",targetId:i.id,order:order++});
+          events.push({id:"intent-"+i.id,type:"intent_declared",timestamp:i.created_at,actor:i.creator,title:i.description,meta:[i.id, Array.isArray(i.from) && i.from.length ? "from "+i.from.join(", ") : null],targetType:"intent",targetId:i.id,order:order++});
           if(i.concluded_at&&i.to){ const f=this.getFactRecord(i.to); events.push({id:"done-"+i.id,type:i.to==="goal"?"project_completed":"intent_concluded",timestamp:i.concluded_at,actor:i.worker||i.creator,title:f?.description||i.description,meta:[i.id,"produced "+i.to],targetType:"fact",targetId:i.to,order:order++}); }
         }
-        for(const r of this.current.reports){ events.push({id:"report-"+r.id,type:"report",timestamp:r.created_at,actor:r.member,title:r.progress,meta:[r.difficulty,...(r.directions||[])],targetType:"agent",targetId:r.member,order:order++}); }
         return events.sort((a,b)=>(a.timestamp||"").localeCompare(b.timestamp||"")||a.order-b.order).map((e,i,a)=>({...e,isLast:i===a.length-1}));
       },
-      timelineEventBadge(e){ return {project_created:"Project",hint_added:"Hint",intent_declared:"Intent",intent_concluded:"Conclude",project_completed:"Complete",report:"Report"}[e.type]||"Event"; },
-      timelineEventBadgeClass(e){ return {project_created:"bg-slate-100 text-slate-600",hint_added:"bg-amber-50 text-amber-700",intent_declared:"bg-violet-50 text-violet-700",intent_concluded:"bg-teal-50 text-teal-700",project_completed:"bg-rose-50 text-rose-700",report:"bg-sky-50 text-sky-700"}[e.type]||"bg-slate-100 text-slate-600"; },
-      timelineEventDotClass(e){ return {project_created:"bg-slate-400",hint_added:"bg-amber-400",intent_declared:"bg-violet-400",intent_concluded:"bg-teal-400",project_completed:"bg-rose-400",report:"bg-sky-400"}[e.type]||"bg-slate-300"; },
+      timelineEventBadge(e){ return {project_created:"Project",hint_added:"Hint",intent_declared:"Intent",intent_concluded:"Conclude",project_completed:"Complete"}[e.type]||"Event"; },
+      timelineEventBadgeClass(e){ return {project_created:"bg-slate-100 text-slate-600",hint_added:"bg-amber-50 text-amber-700",intent_declared:"bg-violet-50 text-violet-700",intent_concluded:"bg-teal-50 text-teal-700",project_completed:"bg-rose-50 text-rose-700"}[e.type]||"bg-slate-100 text-slate-600"; },
+      timelineEventDotClass(e){ return {project_created:"bg-slate-400",hint_added:"bg-amber-400",intent_declared:"bg-violet-400",intent_concluded:"bg-teal-400",project_completed:"bg-rose-400"}[e.type]||"bg-slate-300"; },
       openTimelineEntry(e){ if(e.targetType==="fact")this.selectFact(e.targetId); if(e.targetType==="intent")this.selectIntent(e.targetId); if(e.targetType==="agent")this.selectAgent(e.targetId); if(e.targetType!=="hints")this.sideTab="detail"; },
   };
 }

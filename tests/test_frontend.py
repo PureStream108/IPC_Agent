@@ -197,7 +197,7 @@ def test_index_served(client):
     assert 'fid&&fid!=="origin"' in body
     assert "memberContextSource" in body
     assert 'etype:"context"' in body
-    assert '"start","assign","report","flag","wp","return"' in body
+    assert '"start","assign","flag","wp","return"' in body
     assert "source,target,etype:kind" in body
     assert 'etype:"producer"' not in body
     assert 'etype:kind' in body

@@ -4,7 +4,6 @@ This verifies deterministic transitions and observability. It does not measure
 live model success, human false exhaustion judgments or real benchmark deltas.
 """
 
-from types import SimpleNamespace
 
 import pytest
 
@@ -59,15 +58,6 @@ def test_eighteen_challenge_replay(planning, threshold, expected_exhausted):
             finish(service, run, seat, intent.id, f"{index}-progress")
         elif band == 4:
             finish(service, run, seat, intent.id, f"{index}-ignored", claimed=False)
-            service.store.record_member_report(
-                seat,
-                SimpleNamespace(
-                    id=f"report-{index}",
-                    progress="same binding",
-                    directions=["replacement forbidden"],
-                ),
-                task_id=f"report-task-{index}",
-            )
             assert service.store.recent_plans(row["id"])[0]["id"] == plan["id"]
             with service.state.db.connect() as conn:
                 node_store.create_fact(conn, pid, "the tightened binding was executed")

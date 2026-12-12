@@ -144,8 +144,8 @@ def build_native_system_prompt(name: str, role_blurb: str, skills=None, category
         "verified, or evidence is genuinely exhausted. Publish verified intermediate facts with publish_fact "
         "without concluding your intent; put artifacts under /workspace/shared/<member>/<task>/ and include "
         "their hash and run command. Use send_message to hand off work to an active teammate, not at every step. "
-        "Read received facts before redoing analysis. After a sustained stretch without new evidence, report "
-        "the failed approaches and switch hypothesis. For any command that may run longer than 20 seconds "
+        "Read received facts before redoing analysis. After a sustained stretch without new evidence, "
+        "record the failed approaches in a new intent and switch hypothesis. For any command that may run longer than 20 seconds "
         "(scans, brute force, fuzzing, installs, large builds), call job_start immediately and continue with "
         "other independent work instead of blocking. Sugilite reviews the finished job and returns a compact "
         "digest in pending_job_digests; use job_logs or artifact_read only when you need the raw output. "
@@ -171,11 +171,6 @@ class MemberDeps:
     mcps: MCPRegistry
     registry: ToolRegistry
     memory: MemoryStore
-    eval_interval: int = 7
-    max_steps: int = 60
-    max_actions_per_task: int = 4
-    continuous: bool = False
-    on_report: Callable[[str, Any], None] | None = None
     on_flag: Callable[[str], None] | None = None
     expected_flag: str | None = None
     lease_owner: str | None = None
@@ -194,6 +189,23 @@ class MemberDeps:
     evidence_dir: Any | None = None
     on_state: Callable[[str], Any] | None = None
     skills: Any | None = None
+
+
+# ARTEX-style wrap-up: once the run budget is spent a Member gets a bounded
+# number of final turns, and those turns may only record durable results.
+SETTLE_ACTIONS = frozenset({"conclude", "intent", "flag", "done"})
+
+
+def settle_instruction(turns: int) -> str:
+    """The wrap-up nudge appended to the transcript when the budget is spent."""
+    remaining = max(1, int(turns or 1))
+    return (
+        "Your run budget is spent. This is the wrap-up phase, not new exploration: "
+        "stop launching commands, scans and searches, and do not restate earlier attempts. "
+        f"In your remaining {remaining} turn(s) record only what the evidence already proves: "
+        "conclude for a confirmed fact, intent for one concrete next direction, or flag for a real flag. "
+        "If none applies, stop calling tools and end the run."
+    )
 
 
 @dataclass

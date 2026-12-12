@@ -19,7 +19,7 @@ function ipcSettings() {
           <label title="OpenAI-compatible APIs only">API surface<select class="w-full rounded-lg px-2 py-1 mt-0.5" oninput="window._ipc.setField('${name}','api_surface',this.value)">${surface}</select></label>
           <label title="Use auto unless a reasoning model needs an explicit effort">Reasoning<select class="w-full rounded-lg px-2 py-1 mt-0.5" oninput="window._ipc.setField('${name}','reasoning_effort',this.value)">${reasoning}</select></label>
           <label class="col-span-2">Base URL<input class="w-full rounded-lg px-2 py-1 mt-0.5" value="${this.escapeAttr(obj.base_url||'')}" oninput="window._ipc.setField('${name}','base_url',this.value)"/></label>
-          <label class="col-span-2">API Key <span class="text-slate-400">(${obj.api_key_set?'set: '+this.escapeAttr(obj.api_key_preview):'unset'})</span>
+          <label class="col-span-2">API Key
             <input type="password" class="w-full rounded-lg px-2 py-1 mt-0.5" placeholder="leave blank to keep" oninput="window._ipc.setField('${name}','api_key',this.value)"/></label>
         </div>`;
       },

@@ -58,7 +58,7 @@ IPC 工具与 Ops 执行入口同样遵守 run 归属：
 建项目（题目 + 附件 / 目标地址）
    → Diamond 读题，拆成 Intent（分析 / 利用 / 验证…）
    → Member 领 Intent，在隔离沙箱里调工具
-   → 事实、报告、检查点写回共享黑板（其他 Member 可见）
+   → 事实、检查点写回共享黑板（其他 Member 可见）
    → 验证到 flag → 提交，事务内立刻置 solved
    → 后处理（Writeup / Memory / 归档）异步重试，不影响已确认的结果
 ~~~
@@ -77,7 +77,7 @@ IPC 工具与 Ops 执行入口同样遵守 run 归属：
 | --- | --- | --- |
 | `members[]` | Member 席位与模型；没配密钥的席位自动跳过 | 至少配 3 个，Diamond 才有增援余地 |
 | `runtime.sandbox_backend` | `docker`（每题一容器）或 `local` | 有 Docker 主机就用 `docker` |
-| `runtime.max_member_steps` | 单个 Member 的动作上限 | 默认 60，长题可提到 120 |
+| `runtime.max_turns` | 单个 Member 的模型轮数上限 | 默认 0 = 不限；触顶后按 `member_settle_turns` 收尾并记 `exhausted` |
 | `runtime.provider_*_timeout` | 模型调用的读/轮/进度超时 | 默认 120/300/120 秒，别用 SDK 默认的 300/900 |
 | `IPC_WP_JOBS` | `0` 关闭 Writeup 席位 | 只求 flag 时关掉，省时间 |
 | 分类映射 | 决定 Member 拿到哪套工具（web/pwn/reverse/crypto/misc/ai/osint） | 题目分类填错会拿不到对应 CLI |
@@ -89,7 +89,7 @@ IPC 工具与 Ops 执行入口同样遵守 run 归属：
 - **工具**：按分类注册的 CTF CLI（nmap/ffuf/sqlmap、radare2/gdb、pwntools、z3、capstone/unicorn…），托管镜像还带 php 与 qemu-user。
 - **MCP**：`memory`（项目经验检索）、`tool_search` / `tools`（跨分类查工具）、`ret2shell`（配了 token 才注册）。
 - **技能**：镜像内置的上游技能包（web/pwn/reverse/crypto/misc/forensics/malware/osint + writeup）会按题目分类提示路径，Member 用 `cat` 读。
-- **黑板**：事实（fact）、报告、检查点；同一项目的所有 Member 共享，换人后新席位能读到前人的结论。
+- **黑板**：事实（fact）与检查点；同一项目的所有 Member 共享，换人后新席位能读到前人的结论。
 - **后台作业**：`job_start` 起长命令，`job_wait` 等结果，`job_logs` 读输出；作业结束会有摘要回到上下文。
 
 ---
@@ -128,7 +128,7 @@ curl http://127.0.0.1:8000/api/projects/<id>
 
 | 位置 | 内容 |
 | --- | --- |
-| `backend/core/diamond.py` | 意图分解、增援、报告 |
+| `backend/core/diamond.py` | 意图分解与后续规划 |
 | `backend/members/base_member.py` | Member 主循环、上下文构建、工具调度 |
 | `backend/agent/runtime.py` | 会话运行时、压缩、事件 |
 | `backend/sandbox/` | 题目容器与本地沙箱 |

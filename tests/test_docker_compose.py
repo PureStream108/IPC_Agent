@@ -24,6 +24,7 @@ def test_compose_persists_app_exports_and_postgres_state():
 
     env = dict(item.split("=", 1) for item in app["environment"])
     assert env["IPC_ARTIFACT_ROOT"] == "/app/data/artifacts"
+    assert "IPC_LOG_ENABLED" not in env  # Preserve the operator's saved setting on restart.
     for legacy in (
         "IPC_LOG_EXPORT_DIR",
         "IPC_WP_EXPORT_DIR",

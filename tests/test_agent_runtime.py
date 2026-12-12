@@ -928,3 +928,42 @@ def test_durable_writer_adapters_forward_fences_and_calibration():
     assert seat.renew() is True
     seat.save_calibration(0.9)
     assert any(item[0] == "turn" for item in store.calls)
+
+
+def _one_call_turn(call_id: str) -> Turn:
+    return Turn(
+        [{"role": "assistant", "tool_calls": [{"id": call_id}]}],
+        [ToolCall(call_id, "bash", {"command": "id"})],
+        "work",
+    )
+
+
+def test_turn_budget_wraps_up_instead_of_stopping():
+    """ARTEX semantics: hitting the turn cap spends a bounded wrap-up, not a hard stop."""
+    adapter = Adapter([_one_call_turn(f"c{i}") for i in range(6)])
+    runtime = AgentRuntime(
+        MemoryWriter(), adapter, Executor(),
+        system="s", tools=[], max_turns=2, settle_turns=1,
+        settle_instruction="WRAP UP NOW",
+    )
+
+    result = runtime.run("go")
+
+    assert result.status == "turn_budget"
+    assert result.settled is True
+    assert len(adapter.seen) == 3, "two budget turns plus exactly one wrap-up turn"
+    assert sum(
+        1 for messages in adapter.seen for message in messages
+        if message.get("content") == "WRAP UP NOW"
+    ) == 1
+
+
+def test_turn_budget_without_settle_turns_stops_immediately():
+    adapter = Adapter([_one_call_turn(f"c{i}") for i in range(6)])
+    runtime = AgentRuntime(MemoryWriter(), adapter, Executor(), system="s", tools=[], max_turns=2)
+
+    result = runtime.run("go")
+
+    assert result.status == "turn_budget"
+    assert result.settled is False
+    assert len(adapter.seen) == 2

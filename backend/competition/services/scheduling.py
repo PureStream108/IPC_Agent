@@ -418,6 +418,22 @@ class CompetitionSchedulingMixin:
                     {"challenge_id": challenge["id"], "error": str(exc)},
                 )
 
+    def _foundation_work_for(self, project_id: str, member: str) -> str | None:
+        """Foundation projects hand a seat its acceptance item, not an intent."""
+
+        from backend.foundation import controller as foundation_controller
+        from backend.foundation import store as foundation_store
+
+        with self.state.db.connect() as connection:
+            foundation_controller.settle(connection, project_id)
+            work = foundation_store.open_work(connection, project_id)
+            free = [
+                item
+                for item in work
+                if item.status == "open" or item.member in (None, member)
+            ]
+            return str(free[0].id) if free else None
+
     def _ensure_helper_intent(
         self, run: dict, challenge: dict, project_id: str, member: str
     ) -> str | None:
@@ -428,13 +444,15 @@ class CompetitionSchedulingMixin:
         produced a live seat with an idle session; this closes that gap by
         creating one intent owned by that Member.
 
-        The direction comes from the primary's most recent report, so the
-        helper pursues a stated alternative rather than redoing the main line.
-        Without a report it is given an explicit cross-check brief.
+        The direction comes from recalled tactics when one applies; otherwise
+        the helper is given an explicit cross-check brief.
         """
 
-        from backend.blackboard import edge_store, graph_store, node_store
+        from backend.blackboard import edge_store, graph_store
+        from backend.foundation.runtime import project_is_foundation
 
+        if project_is_foundation(self.state.db, project_id):
+            return self._foundation_work_for(project_id, member)
         tactics = self._recall_tactics(challenge)
         try:
             with self.state.db.connect() as connection:
@@ -444,28 +462,8 @@ class CompetitionSchedulingMixin:
                 for intent in detail.intents:
                     if intent.to is None and intent.worker == member:
                         return intent.id
-                reports = sorted(
-                    (report for report in detail.reports if report.member != member),
-                    key=lambda report: report.created_at,
-                )
                 direction = ""
                 start_node = "origin"
-                if reports:
-                    latest = reports[-1]
-                    candidates = [text.strip() for text in (latest.directions or []) if text.strip()]
-                    taken = {
-                        edge_store.normalize_intent_description(item.description)
-                        for item in detail.intents
-                        if item.to is None
-                    }
-                    for candidate in candidates:
-                        if edge_store.normalize_intent_description(candidate) not in taken:
-                            direction = candidate
-                            break
-                    if latest.node_id and node_store.fact_exists(
-                        connection, project_id, latest.node_id
-                    ):
-                        start_node = latest.node_id
                 if not direction:
                     if tactics:
                         from backend.memory.recall import format_method
@@ -525,7 +523,7 @@ class CompetitionSchedulingMixin:
                 "challenge_id": challenge["id"],
                 "member": member,
                 "intent_id": intent_id,
-                "source": "report_direction" if reports else "cross_check_template",
+                "source": "recalled_method" if tactics else "cross_check_template",
             },
         )
         if callable(getattr(self.store, "append_plan", None)):
@@ -547,7 +545,10 @@ class CompetitionSchedulingMixin:
         """
 
         from backend.blackboard import edge_store, graph_store
+        from backend.foundation.runtime import project_is_foundation
 
+        if project_is_foundation(self.state.db, project_id):
+            return self._foundation_work_for(project_id, member)
         availability = "reused"
         try:
             with self.state.db.connect() as connection:

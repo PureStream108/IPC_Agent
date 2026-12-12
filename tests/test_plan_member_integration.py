@@ -35,48 +35,10 @@ def member_for(service, seat, tmp_path, script):
         competition_assignment=seat,
         competition_store=service.store,
         runtime=service.state.config.runtime,
-        max_actions_per_task=2,
     )
     return create_member(
         MemberConfig(name=seat["member"], api_format="mock"), deps, script=script
     )
-
-
-def test_real_member_report_to_ledger_to_next_context(planning, tmp_path):
-    service, run, challenge, seat, iid = planning
-    member = member_for(
-        service,
-        seat,
-        tmp_path,
-        [
-            {
-                "action": "report",
-                "progress": "verified a candidate surface",
-                "difficulty": "medium",
-                "directions": ["compare response channels"],
-            },
-            {"action": "done", "reason": "handoff"},
-        ],
-    )
-    try:
-        member.solve(challenge["project_id"], iid, "web", is_initial=True)
-        service._process_plan_events(run)
-        plans = service.store.recent_plans(challenge["id"])
-        assert plans[0]["source"] == "member"
-        assert plans[0]["directions"] == ["compare response channels"]
-        assert plans[0]["outcome"] == "pending"  # created during this task
-        kinds = [e["kind"] for e in service.store.run_events(run["id"])]
-        assert "plan.reported" in kinds and "member_task_finished" in kinds
-        # A new assignment reads the same durable ledger even after recreating the Member.
-        next_member = member_for(service, seat, tmp_path / "next", [{"action": "done"}])
-        next_member._restore_progress(challenge["project_id"], iid)
-        text = next_member._plan_ledger_context()
-        assert "compare response channels" in text and "不是步骤清单" in text
-        assert next_member._plan_ledger_context() == ""
-        next_member.stop()
-    finally:
-        member.stop()
-        member.deps.sandbox.stop()
 
 
 def test_hard_binding_blocks_before_sandbox(planning, tmp_path):

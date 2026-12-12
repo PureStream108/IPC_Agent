@@ -21,10 +21,14 @@ services:
       context: .
       dockerfile: docker/member/Dockerfile
       args:
+        IPC_TOOLSET: ${IPC_TOOLSET:-full}
         IPC_TASK_BASE: ${IPC_TASK_BASE:-kalilinux/kali-rolling:latest}
         GITHUB_MIRROR: ${IPC_GITHUB_MIRROR:-https://github.com}
         GITHUB_RELEASE_PROXY: ${IPC_GITHUB_RELEASE_PROXY:-https://gh-proxy.com/}
         TEMURIN_JDK_URL: ${IPC_TEMURIN_JDK_URL:-https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse}
+        PLAYWRIGHT_DOWNLOAD_HOST: ${IPC_PLAYWRIGHT_HOST:-https://cdn.playwright.dev}
+        NPM_REGISTRY: ${IPC_NPM_REGISTRY:-https://registry.npmjs.org}
+        NODE_MIRROR: ${IPC_NODE_MIRROR:-https://nodejs.org/dist}
     image: ipc-task:latest
     command: ["true"]
     restart: "no"
@@ -42,7 +46,6 @@ services:
     environment:
       - IPC_ROOT=/app
       - IPC_ARTIFACT_ROOT=/app/data/artifacts
-      - IPC_LOG_ENABLED=true
       - IPC_DATABASE_URL=${IPC_DATABASE_URL:-postgresql://ipc:ipc@ipc-postgres:5432/ipc}
       # Optional ret2shell deployment defaults. The Member MCP is registered only
       # when BASE_URL, GAME_ID and USERNAME (or TOKEN) are all set; an IPC

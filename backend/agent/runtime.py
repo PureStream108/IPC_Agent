@@ -71,6 +71,7 @@ class SessionResult:
     status: str
     turns: int
     text: str = ""
+    settled: bool = False
 
 
 class AgentSessionWriter:
@@ -231,6 +232,8 @@ class AgentRuntime:
         repeated_batch_limit: int = 8,
         truncation_retry_limit: int = 3,
         max_turns: int = 0,
+        settle_turns: int = 0,
+        settle_instruction: str | None = None,
         context_token_limit: int = 0,
         compaction_trigger_ratio: float = 0.75,
         max_compactions: int = 0,
@@ -260,6 +263,10 @@ class AgentRuntime:
         self.repeated_batch_limit = max(3, repeated_batch_limit)
         self.truncation_retry_limit = max(1, truncation_retry_limit)
         self.max_turns = max(0, max_turns)
+        self.settle_turns = max(0, int(settle_turns or 0))
+        self.settle_instruction = (settle_instruction or "").strip() or None
+        self.settling = False
+        self._settle_limit_turn = 0
         self.context_token_limit = max(0, context_token_limit) or infer_context_limit(
             model_snapshot if model_snapshot is not None
             else getattr(adapter, "config", None),
@@ -1034,7 +1041,43 @@ class AgentRuntime:
             record(turn_number, status, usage)
 
     def _budget_exhausted(self, turn_number: int) -> bool:
+        if self.settling:
+            return turn_number > self._settle_limit_turn
         return self.max_turns > 0 and turn_number > self.max_turns
+
+    def _begin_settlement(
+        self, turn_number: int, messages: list[dict[str, Any]]
+    ) -> bool:
+        """ARTEX-style wrap-up: the last turns finish work instead of exploring.
+
+        Hitting the turn cap is not completion. Rather than stopping dead on
+        the boundary turn, append one wrap-up instruction and allow a bounded
+        number of follow-up turns, so the model can still record a proven
+        fact (conclude), a concrete next direction (intent) or a real flag
+        (flag). The Member executor refuses every other action while
+        settling is set, so the extra turns cannot start new exploration.
+        """
+        if self.settling or self.settle_turns <= 0 or not self.settle_instruction:
+            return False
+        self.settling = True
+        # The boundary turn is the first wrap-up turn, so the settlement window
+        # is [turn_number, turn_number + settle_turns - 1] -- exactly settle_turns.
+        self._settle_limit_turn = turn_number + self.settle_turns - 1
+        messages.append({"role": "user", "content": self.settle_instruction})
+        payload = {
+            "status": "settling",
+            "reason": "turn_budget",
+            "messages": len(messages),
+        }
+        self._append(
+            self._content_key("session-settle", turn_number, self.settle_instruction),
+            "status",
+            payload,
+        )
+        save = getattr(self.writer, "save_checkpoint", None)
+        if callable(save):
+            save({"turn": turn_number - 1, "status": "settling", "reason": "turn_budget"})
+        return True
 
     def _tool_groups(self, calls: list[ToolCall]) -> list[list[ToolCall]]:
         """Split one turn's tool calls into sequentially executed groups.
@@ -1233,7 +1276,10 @@ class AgentRuntime:
         while not self.cancel.is_set():
             turn_number += 1
             if self._budget_exhausted(turn_number):
-                return SessionResult("turn_budget", turn_number - 1, last_text)
+                if not self._begin_settlement(turn_number, messages):
+                    return SessionResult(
+                        "turn_budget", turn_number - 1, last_text, settled=self.settling
+                    )
             if self.before_turn is not None:
                 messages.extend(self.before_turn(self))
             messages = self._compact(messages, turn_number)
@@ -1289,7 +1335,9 @@ class AgentRuntime:
                 self.writer.save_checkpoint(
                     {"turn": turn_number, "status": "idle", "message_count": len(messages)}
                 )
-                return SessionResult("idle", turn_number, last_text)
+                return SessionResult(
+                    "idle", turn_number, last_text, settled=self.settling
+                )
 
             signature = self._batch_signature(turn.tools)
             repeat_count = repeat_count + 1 if signature == last_signature else 1
@@ -1335,7 +1383,10 @@ class AgentRuntime:
         while not self.cancel.is_set():
             turn_number += 1
             if self._budget_exhausted(turn_number):
-                return SessionResult("turn_budget", turn_number - 1, last_text)
+                if not self._begin_settlement(turn_number, messages):
+                    return SessionResult(
+                        "turn_budget", turn_number - 1, last_text, settled=self.settling
+                    )
             if self.before_turn is not None:
                 messages.extend(self.before_turn(self))
             messages = await asyncio.to_thread(self._compact, messages, turn_number)
@@ -1392,7 +1443,9 @@ class AgentRuntime:
                 self.writer.save_checkpoint(
                     {"turn": turn_number, "status": "idle", "message_count": len(messages)}
                 )
-                return SessionResult("idle", turn_number, last_text)
+                return SessionResult(
+                    "idle", turn_number, last_text, settled=self.settling
+                )
 
             signature = self._batch_signature(turn.tools)
             repeat_count = repeat_count + 1 if signature == last_signature else 1

@@ -41,9 +41,5 @@ def next_hint_id(conn: Any, project_id: str) -> str:
     return _next_scoped_id(conn, "hint", "h", project_id)
 
 
-def next_report_id(conn: Any, project_id: str) -> str:
-    return _next_scoped_id(conn, "report", "r", project_id)
-
-
 def next_attachment_id(conn: Any, project_id: str) -> str:
     return _next_scoped_id(conn, "attachment", "a", project_id)

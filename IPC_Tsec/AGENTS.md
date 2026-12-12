@@ -44,7 +44,7 @@ docker ps -a
 如果本机没有 `ipc-vpn:latest`，先构建 sidecar 镜像：
 
 ```powershell
-docker build -t ipc-vpn:latest D:\Desktop\Codex\IPC_CTFAgent\vpn-helper
+docker build -t ipc-vpn:latest C:\Users\Pure Stream\Desktop\Empty\IPC_CTFAgent\vpn-helper
 ```
 
 ---

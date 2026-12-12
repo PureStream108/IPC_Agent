@@ -153,44 +153,6 @@ def test_real_recall_does_not_acquire_a_second_pool_connection():
 
 
 @pytest.mark.postgres
-def test_project_description_and_failed_reports_feed_the_same_query():
-    from backend.blackboard import graph_store, node_store
-    from backend.persistence.database import Database
-
-    db = Database().configure()
-    try:
-        with db.connect() as conn:
-            pid = graph_store.create_project(
-                conn, "Assessment", "SQL query behavior", "Verify", "pentest"
-            )
-            store = SimpleNamespace(list=lambda _: [SQL, TEMPLATE])
-            background = recall_for_project(conn, pid, store, RuntimeConfig())
-            assert background[0]["memory_id"] == SQL.id
-            assert "任务描述" in background[0]["reason"]
-            graph_store.create_report(
-                conn,
-                pid,
-                "amber",
-                "Jinja2 模板猜测失败，需要独立验证",
-                "medium",
-                None,
-                [],
-                [],
-                [],
-            )
-            negative = recall_for_project(conn, pid, store, RuntimeConfig())
-            assert negative[0]["memory_id"] == TEMPLATE.id
-            assert "失败方向" in negative[0]["reason"]
-            node_store.create_fact(
-                conn, pid, "已确认当前输入进入 SQL 查询，能够比较响应。"
-            )
-            current = recall_for_project(conn, pid, store, RuntimeConfig())
-            assert current[0]["memory_id"] == SQL.id
-            assert "当前事实" in current[0]["reason"]
-    finally:
-        db.close()
-
-
 @pytest.mark.postgres
 def test_solved_writer_output_is_reused_by_another_pentest_plan(tmp_path):
     from backend.blackboard import graph_store, node_store

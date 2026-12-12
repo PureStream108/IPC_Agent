@@ -279,10 +279,10 @@ def test_lifecycle_transitions(state):
         lc.transition(pid, "completed")
 
 
-def test_diamond_initial_assignment(state):
+def test_diamond_bootstrap_ctf_intent(state):
     pid = _make_project(state)
     d = Diamond(state.db, state.config, state.logger)
-    a = d.assign_initial(pid)
+    a = d.bootstrap_ctf_intent(pid)
     assert a is not None
     assert a.member == "aventurine"
     assert a.is_initial is True
@@ -291,66 +291,6 @@ def test_diamond_initial_assignment(state):
     assert any(link.src == "ipc" and link.dst == "diamond" for link in detail.agent_links)
     assert any(link.src == "diamond" and link.dst == "aventurine" for link in detail.agent_links)
     assert "aventurine" in {ag.name for ag in detail.agents}
-
-
-def test_diamond_reinforcements_on_high_difficulty(state):
-    pid = _make_project(state)
-    d = Diamond(state.db, state.config, state.logger)
-    d.assign_initial(pid)
-    with state.db.connect() as conn:
-        report = graph_store.create_report(
-            conn, pid, "aventurine", "stuck on auth", "high", "origin",
-            ["recon done"], ["try jwt forge", "try sqli", "try ssti"], ["web"],
-        )
-    assignments = d.decide_reinforcements(pid, report)
-    assert 1 <= len(assignments) <= 3
-    names = {a.member for a in assignments}
-    assert "aventurine" not in names
-
-
-def test_diamond_reinforcement_dedupes_duplicate_directions(state):
-    pid = _make_project(state)
-    d = Diamond(state.db, state.config, state.logger)
-    d.assign_initial(pid)
-    with state.db.connect() as conn:
-        report = graph_store.create_report(
-            conn, pid, "aventurine", "stuck on login", "high", "origin",
-            ["recon done"], ["try sqli", "Try SQLi!!", "try sqli"], ["web"],
-        )
-    assignments = d.decide_reinforcements(pid, report)
-    assert len(assignments) == 1
-    with state.db.connect() as conn:
-        detail = graph_store.project_detail(conn, pid)
-    matching = [
-        i for i in detail.intents
-        if edge_store.normalize_intent_description(i.description) == "try sqli"
-    ]
-    assert len(matching) == 1
-
-
-def test_diamond_no_reinforce_low_difficulty(state):
-    pid = _make_project(state)
-    d = Diamond(state.db, state.config, state.logger)
-    d.assign_initial(pid)
-    with state.db.connect() as conn:
-        report = graph_store.create_report(
-            conn, pid, "aventurine", "easy", "low", "origin", [], [], ["web"]
-        )
-    assert d.decide_reinforcements(pid, report) == []
-
-
-def test_diamond_medium_difficulty_adds_one_helper(state):
-    pid = _make_project(state)
-    d = Diamond(state.db, state.config, state.logger)
-    d.assign_initial(pid)
-    with state.db.connect() as conn:
-        report = graph_store.create_report(
-            conn, pid, "aventurine", "branching web target", "medium", "origin",
-            ["basic recon done"], ["check source leak", "check auth bypass"], ["web"],
-        )
-    assignments = d.decide_reinforcements(pid, report)
-    assert len(assignments) == 1
-    assert assignments[0].member != "aventurine"
 
 
 def test_ctf_project_gets_an_independent_sugilite_curator(state):
@@ -482,35 +422,6 @@ def test_postprocess_worker_fencing_rejects_stale_completion(state):
     }
 
 
-def test_reinforcement_pipeline_with_scripts(state):
-    """A scripted member reports high difficulty -> Diamond adds members; initial script flags."""
-    from backend.core.orchestrator import Orchestrator
-
-    pid = _make_project(state, "crypto")
-    scripts = {
-        "aventurine": [
-            {"action": "report", "progress": "hard rsa", "difficulty": "high",
-             "steps": ["got n,e,c"], "directions": ["lattice attack", "common modulus"], "knowledge": ["rsa"]},
-            {"action": "flag", "flag": "flag{rsa_pwned}", "description": "broke rsa"},
-        ],
-    }
-    orch = Orchestrator(state, max_workers=6, scripts=scripts)
-    state.orchestrator = orch
-    orch.start_project(pid)
-    orch.wait(pid, timeout=20)
-    for _ in range(40):
-        if Lifecycle(state.db).status(pid) == "solved":
-            break
-        time.sleep(0.1)
-    assert Lifecycle(state.db).status(pid) == "solved"
-    with state.db.connect() as conn:
-        detail = graph_store.project_detail(conn, pid)
-    assigned = {link.dst for link in detail.agent_links if link.kind == "assign"}
-    assert len(assigned) >= 2
-    assert detail.project.flag == "flag{rsa_pwned}"
-    orch.shutdown()
-
-
 def test_orchestrator_dispatches_multiple_unclaimed_intents(state):
     from backend.core.orchestrator import Orchestrator
 
@@ -626,7 +537,6 @@ def test_orchestrator_adds_members_without_per_member_admission(state):
         intent = edge_store.create_intent(conn, pid, ["origin"], "launch jade", "diamond")
 
     state.config.runtime.sandbox_backend = "local"
-    state.config.runtime.max_member_actions_per_task = 1
     state.limiter.max_concurrent_tasks = 1
     assert state.limiter.acquire(pid) is True
     state.pool.get(pid, "jade")
@@ -1250,7 +1160,7 @@ def test_project_start_dispatches_the_seated_contract_instead_of_a_bootstrap(sta
     _stub_project_start(orch, monkeypatch, seats={"amber", "agate"}, dispatched=dispatched)
     bootstraps: list[str] = []
     monkeypatch.setattr(
-        orch.diamond, "assign_initial",
+        orch.diamond, "bootstrap_ctf_intent",
         lambda *args, **kwargs: bootstraps.append("bootstrap"),
     )
     launched: list[tuple] = []

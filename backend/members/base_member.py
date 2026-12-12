@@ -18,7 +18,7 @@ from backend.members.execution.jobs import MemberJobsMixin
 from backend.members.execution.legacy import LegacyExecutionMixin
 from backend.members.execution.native import NativeExecutionMixin
 from backend.members.execution.progress import MemberProgressMixin
-from backend.members.execution.reporting import MemberReportingMixin
+from backend.members.execution.graph_actions import MemberActionMixin
 from backend.members.execution.sessions import MemberSessionsMixin
 from backend.members.execution.support import (
     _CLI_PROBE_TOOLS as _CLI_PROBE_TOOLS,
@@ -55,7 +55,18 @@ from backend.members.execution.tools import MemberKnowledgeToolsMixin
 from backend.tools.tool_mcp import build_category_tools_mcp, build_tool_search_mcp
 
 
-class BaseMember(
+class _FoundationOwner:
+    def _foundation_project(self, project_id: str) -> bool:
+        from backend.foundation import store as foundation_store
+
+        try:
+            with self.deps.db.connect() as conn:
+                return foundation_store.is_foundation(conn, project_id)
+        except Exception:
+            return False
+
+
+class BaseMember(_FoundationOwner, 
     LegacyExecutionMixin,
     NativeExecutionMixin,
     MemberSessionsMixin,
@@ -64,7 +75,7 @@ class BaseMember(
     MemberJobsMixin,
     MemberEnvironmentMixin,
     MemberKnowledgeToolsMixin,
-    MemberReportingMixin,
+    MemberActionMixin,
     MemberContextMixin,
 ):
     """Shared Member entry point; capabilities use this instance's deps and locks."""

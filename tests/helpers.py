@@ -45,14 +45,13 @@ def write_mock_config(config_dir: Path) -> Path:
         "  base_url: ''\n"
         "  model: ''\n"
         "runtime:\n"
-        "  eval_interval_steps: 20\n"
         "  interval: 2\n"
         "  intent_timeout: 30\n"
         "  reason_timeout: 30\n"
-        "  max_members_per_report: 4\n"
+        "  max_members_per_challenge: 4\n"
         "  sandbox_backend: local\n"
-        "  max_member_steps: 60\n"
-        "  max_member_actions_per_task: 20\n",
+        "  max_turns: 40\n"
+        "  member_settle_turns: 2\n",
         encoding="utf-8",
     )
 

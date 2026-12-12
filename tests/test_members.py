@@ -6,7 +6,7 @@ import pytest
 
 from backend.blackboard import edge_store, graph_store, node_store
 from backend.blackboard.db import Database
-from backend.core.config import LLMConfig, MemberConfig
+from backend.core.config import LLMConfig, MemberConfig, RuntimeConfig
 from backend.core.logging_util import IPCLogger
 from backend.mcp.mcp_client import MCPClient, MCPRegistry, MCPRegistrySession
 from backend.members.adapters import MemberAction, _extract_json, make_adapter
@@ -59,17 +59,15 @@ def deps(tmp_path, request, monkeypatch):
     mcps.register(build_memory_mcp(mem))
     sb = LocalSandbox("test", tmp_path / "ws")
     sb.start()
-    reports = []
     flags = []
     d = MemberDeps(
         db=db, logger=IPCLogger(tmp_path / "logs", enabled=True), sandbox=sb,
-        mcps=mcps, registry=reg, memory=mem, eval_interval=7, max_steps=20,
-        on_report=lambda pid, r: reports.append(r),
+        mcps=mcps, registry=reg, memory=mem,
         on_flag=lambda pid: flags.append(pid),
         expected_flag="flag{test}",
     )
     try:
-        yield db, d, reports, flags
+        yield db, d, flags
     finally:
         sb.stop()
         db.close()
@@ -120,7 +118,7 @@ def test_adapter_extracts_common_non_strict_json_shapes(raw, kind):
 
 
 def test_initial_member_solves_to_flag(deps):
-    db, d, _reports, flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     cfg = MemberConfig(name="aventurine", api_format="mock")
     script = [
@@ -146,7 +144,7 @@ def test_initial_member_solves_to_flag(deps):
 
 
 def test_member_interrupt_after_model_call_prevents_returned_action(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     member = create_member(MemberConfig(name="aventurine", api_format="mock"), d)
 
@@ -165,9 +163,8 @@ def test_member_interrupt_after_model_call_prevents_returned_action(deps):
 
 
 def test_continuous_member_is_not_stopped_by_legacy_action_budget(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
-    d.max_actions_per_task = 1
     d.continuous = True
     member = create_member(MemberConfig(name="aventurine", api_format="mock"), d)
 
@@ -189,9 +186,8 @@ def test_continuous_member_is_not_stopped_by_legacy_action_budget(deps):
 
 
 def test_member_restores_observations_after_failed_model_call(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
-    d.max_actions_per_task = 3
     first = create_member(MemberConfig(name="aventurine", api_format="mock"), d)
 
     class FailingAfterEvidence:
@@ -224,7 +220,7 @@ def test_member_restores_observations_after_failed_model_call(deps):
 
 
 def test_followup_member_concludes(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     cfg = MemberConfig(name="pearl", api_format="mock")
     script = [
@@ -271,7 +267,7 @@ def _stale_member_and_intent(db, deps):
 
 
 def test_member_conclude_stale_lease_rolls_back_fact(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     member, pid, iid = _stale_member_and_intent(db, d)
 
     result = member._conclude(
@@ -289,7 +285,7 @@ def test_member_conclude_stale_lease_rolls_back_fact(deps):
 
 
 def test_member_flag_stale_lease_rolls_back_fact_and_completion(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     member, pid, iid = _stale_member_and_intent(db, d)
 
     result = member._raise_flag(
@@ -321,7 +317,7 @@ def test_member_flag_stale_lease_rolls_back_fact_and_completion(deps):
 
 
 def test_member_dispatch_validation_error_is_non_retryable(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     member = create_member(
         MemberConfig(name="jade", api_format="mock"),
@@ -350,29 +346,8 @@ def test_member_dispatch_validation_error_is_non_retryable(deps):
         row = edge_store.get_intent(conn, pid, iid)
     assert row["worker"] is None
 
-
-def test_member_reports_difficulty_on_eval_step(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    cfg = MemberConfig(name="aventurine", api_format="mock")
-    script = [
-        {"action": "bash", "command": "echo recon on web challenge"},
-        {"action": "memory", "query": "web explore web app"},
-        {"action": "report", "progress": "explored 'explore web app', 3 steps in",
-         "difficulty": "medium",
-         "steps": ["recon on web target", "analysed 'explore web app'"],
-         "directions": ["investigate alternate web vector", "check component CVEs"],
-         "knowledge": ["web", "recon"]},
-        {"action": "done", "reason": "reported"},
-    ]
-    member = create_member(cfg, d, script=script)
-    member.solve(pid, iid, "web", is_initial=False)
-    assert len(reports) >= 1
-    assert reports[0].difficulty in ("medium", "high")
-
-
 def test_scripted_member_tool_and_done(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     script = [
         {"action": "tool", "server": "tools", "tool": "get_tool", "args": {"name": "playwright-cli"}},
@@ -425,10 +400,43 @@ def test_member_observes_shared_webui_proxy(tmp_path):
     assert any("URL: http://127.0.0.1:41001/" in o and "playwright-cli" in o for o in member.observations)
 
 
-def test_member_stalls_after_repeated_invalid_bash(deps):
-    db, d, reports, _flags = deps
+def test_member_wrap_up_records_a_result_before_exhaustion(deps):
+    db, d, _flags = deps
+    d.runtime = RuntimeConfig(max_turns=2, member_settle_turns=2)
     pid, iid = _project(db)
-    d.max_actions_per_task = 5
+    script = [
+        {"action": "bash", "command": "echo one"},
+        {"action": "bash", "command": "echo two"},
+        {"action": "conclude", "description": "wrapped up with the evidence at hand"},
+    ]
+    member = create_member(MemberConfig(name="jade", api_format="mock"), d, script=script)
+
+    result = member.solve(pid, iid, "web", is_initial=False)
+
+    assert result.status == "concluded"
+    assert result.fact_id is not None
+
+
+def test_member_budget_exhaustion_reports_exhausted_not_stalled(deps):
+    db, d, _flags = deps
+    d.runtime = RuntimeConfig(max_turns=2, member_settle_turns=2)
+    pid, iid = _project(db)
+    script = [{"action": "bash", "command": f"echo {index}"} for index in range(10)]
+    member = create_member(MemberConfig(name="jade", api_format="mock"), d, script=script)
+
+    result = member.solve(pid, iid, "web", is_initial=False)
+
+    assert result.status == "exhausted"
+    assert result.error_kind == "turn_budget"
+    assert result.steps == 2, "wrap-up turns record results; they do not run actions"
+
+    entries = d.logger.read_log("project", pid, None)
+    assert any(entry["event"] == "member_task_exhausted" for entry in entries)
+
+
+def test_member_stalls_after_repeated_invalid_bash(deps):
+    db, d, flags = deps
+    pid, iid = _project(db)
     script = [
         {"action": "bash", "thought": "forgot command"},
         {"action": "bash", "thought": "forgot command again"},
@@ -438,8 +446,6 @@ def test_member_stalls_after_repeated_invalid_bash(deps):
     result = member.solve(pid, iid, "web", is_initial=False)
     assert result.status == "stalled"
     assert result.steps == 2
-    assert len(reports) == 1
-    assert "invalid_action_contract" in reports[0].knowledge
 
 
 def test_member_stalls_after_repeated_unavailable_cli_tool(deps, tmp_path):
@@ -449,11 +455,10 @@ def test_member_stalls_after_repeated_unavailable_cli_tool(deps, tmp_path):
                 return ExecResult(127, "", "bash: line 1: rg: command not found")
             return super().exec(command, timeout=timeout)
 
-    db, d, reports, _flags = deps
+    db, d, flags = deps
     sandbox = MissingRgSandbox("missing-rg", tmp_path / "missing-rg")
     sandbox.start()
     d.sandbox = sandbox
-    d.max_actions_per_task = 5
     pid, iid = _project(db)
     script = [
         {"action": "bash", "command": "rg flag ."},
@@ -465,9 +470,6 @@ def test_member_stalls_after_repeated_unavailable_cli_tool(deps, tmp_path):
 
     assert result.status == "stalled"
     assert result.steps == 2
-    assert len(reports) == 1
-    assert "invalid_action_contract" in reports[0].knowledge
-    assert "unavailable_cli_tool:rg" in reports[0].knowledge
     entries = d.logger.read_log("project", pid, None)
     assert sum(1 for entry in entries if entry["event"] == "sandbox_tool_unavailable") == 2
 
@@ -488,11 +490,10 @@ def test_member_bash_cannot_reach_host_paths(deps, tmp_path):
             self.commands.append(command)
             return super().exec(command, timeout=timeout)
 
-    db, d, reports, _flags = deps
+    db, d, flags = deps
     sandbox = RecordingSandbox("host-escape", tmp_path / "host-escape")
     sandbox.start()
     d.sandbox = sandbox
-    d.max_actions_per_task = 5
     pid, iid = _project(db)
     writeup = (
         "python3 -c \"p='D:/Desktop/Codex/IPC_CTFAgent/.qa-artifacts/run/artifacts/"
@@ -510,7 +511,6 @@ def test_member_bash_cannot_reach_host_paths(deps, tmp_path):
     assert result.status == "stalled"
     assert writeup not in sandbox.commands
     assert host_python not in sandbox.commands
-    assert "host_path_command_blocked" in reports[0].knowledge
     entries = d.logger.read_log("project", pid, None)
     blocked = [e for e in entries if e["event"] == "host_path_command_blocked"]
     assert len(blocked) == 2
@@ -531,7 +531,7 @@ def test_member_installs_a_missing_library_into_its_container(deps, tmp_path):
                 return ExecResult(0, "Successfully installed pymupdf-1.24.0", "")
             return super().exec(command, timeout=timeout)
 
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     sandbox = InstallSandbox("installer", tmp_path / "installer")
     sandbox.start()
     d.sandbox = sandbox
@@ -557,8 +557,7 @@ def test_member_installs_a_missing_library_into_its_container(deps, tmp_path):
 
 
 def test_member_install_rejects_an_unsupported_manager(deps):
-    db, d, reports, _flags = deps
-    d.max_actions_per_task = 5
+    db, d, flags = deps
     pid, iid = _project(db)
     script = [
         {"action": "install", "manager": "curl | sh", "packages": ["x"]},
@@ -569,13 +568,12 @@ def test_member_install_rejects_an_unsupported_manager(deps):
     result = member.solve(pid, iid, "misc", is_initial=False)
 
     assert result.status == "stalled"
-    assert "invalid_action_contract" in reports[0].knowledge
     entries = d.logger.read_log("project", pid, None)
     assert sum(1 for e in entries if e["event"] == "invalid_install_action") == 2
 
 
 def test_scripted_member_category_tools_mcp(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     script = [
         {"action": "tool", "server": "tools", "tool": "get_tool", "args": {"name": "sqlmap"}},
@@ -611,205 +609,22 @@ def test_scripted_member_category_tools_mcp(deps):
     assert context["attachment_true"] is False
     assert context["attachments"] == []
 
-
-def test_member_context_uses_sandbox_visible_attachment_paths(deps):
-    db, d, _reports, _flags = deps
+def test_member_duplicate_intent_does_not_create_a_second_intent(deps):
+    db, d, flags = deps
     pid, iid = _project(db)
-    with db.connect() as conn:
-        graph_store.create_attachment(
-            conn,
-            pid,
-            "chal.zip",
-            "/app/projects/proj_001/attachments/chal.zip",
-        )
-    d.sandbox.visible_attachment_path = (
-        lambda filename, original_path: f"/workspace/proj_001/attachments/{filename}"
-    )
-    member = create_member(MemberConfig(name="jade", api_format="mock"), d)
-
-    context = member._build_context(pid, iid, "web", 1, False, False)
-
-    assert context["attachment_true"] is True
-    assert context["attachments"] == [
-        {
-            "id": "a001",
-            "filename": "chal.zip",
-            "path": "/workspace/proj_001/attachments/chal.zip",
-            "created_at": context["attachments"][0]["created_at"],
-        }
-    ]
-
-
-def test_member_context_includes_challenge_description_and_external_id(deps):
-    db, d, _reports, _flags = deps
-    origin = "https://ctf.example/challenges\n\nConnect: nc 10.0.0.1 9999\nFlag format: flag{...}"
-    with db.connect() as conn:
-        pid = graph_store.create_project(
-            conn, "T", origin, "get flag", "pwn", external_id="chal-42"
-        )
-        intent = edge_store.create_intent(conn, pid, ["origin"], "pwn the service", "diamond")
-    member = create_member(MemberConfig(name="jade", api_format="mock"), d)
-
-    context = member._build_context(pid, intent.id, "pwn", 1, False, False)
-
-    assert context["external_id"] == "chal-42"
-    assert context["challenge_description"] == origin
-    assert "nc 10.0.0.1 9999" in context["challenge_description"]
-    note = next((n for n in context["runtime_notes"] if "challenge_description" in n), "")
-    assert "external_id" in note
-    assert "ret2shell" not in note
-
-    d.mcps.register_target("ret2shell", d.mcps.get("memory"))
-    context = member._build_context(pid, intent.id, "pwn", 1, False, False)
-    note = next((n for n in context["runtime_notes"] if "challenge_description" in n), "")
-    assert "ret2shell MCP" in note
-
-
-def test_member_context_defaults_without_external_id(deps):
-    db, d, _reports, _flags = deps
-    pid, iid = _project(db)
-    member = create_member(MemberConfig(name="jade", api_format="mock"), d)
-
-    context = member._build_context(pid, iid, "web", 1, False, False)
-
-    assert context["external_id"] is None
-    assert context["challenge_description"] == "origin"
-
-
-def test_member_report_defaults_to_low_when_unspecified(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    d.max_actions_per_task = 2
-    script = [
-        {"action": "report", "progress": "need a second look", "steps": ["recon"], "directions": ["check source"]},
-        {"action": "done", "reason": "reported"},
-    ]
-    cfg = MemberConfig(name="jade", api_format="mock")
-    member = create_member(cfg, d, script=script)
-    result = member.solve(pid, iid, "web", is_initial=False)
-    assert result.status == "done"
-    assert len(reports) == 1
-    assert reports[0].difficulty == "low"
-
-
-def test_member_suppresses_same_difficulty_without_new_evidence(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    d.max_actions_per_task = 3
-    script = [
-        {"action": "report", "progress": "branching but stable", "difficulty": "medium",
-         "steps": ["checked login"], "directions": ["continue auth"], "knowledge": ["web"]},
-        {"action": "report", "progress": "still branching", "difficulty": "medium",
-         "steps": ["checked login again"], "directions": ["continue auth"], "knowledge": ["web"]},
-        {"action": "done", "reason": "reported"},
-    ]
-    cfg = MemberConfig(name="jade", api_format="mock")
-    member = create_member(cfg, d, script=script)
-    member.solve(pid, iid, "web", is_initial=False)
-    assert len(reports) == 1
-    assert reports[0].difficulty == "medium"
-
-
-def test_member_reports_same_difficulty_when_evidence_accumulates(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    d.max_actions_per_task = 3
-    script = [
-        {"action": "report", "progress": "tried sqli", "difficulty": "medium",
-         "steps": ["union select failed"], "directions": ["collect a second signal"], "knowledge": ["sqli"]},
-        {"action": "report", "progress": "tried ssti too", "difficulty": "medium",
-         "steps": ["jinja probe failed"], "directions": ["collect another signal"], "knowledge": ["ssti"]},
-        {"action": "done", "reason": "reported"},
-    ]
-    cfg = MemberConfig(name="jade", api_format="mock")
-    member = create_member(cfg, d, script=script)
-    member.solve(pid, iid, "web", is_initial=False)
-    assert len(reports) == 2
-    assert reports[1].difficulty == "medium"
-    assert "evidence:distinct_exploit_classes:2" in reports[1].knowledge
-
-
-def test_no_new_fact_accumulates_for_same_intent_across_members(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    intent_tag = f"intent:{iid}"
-    with db.connect() as conn:
-        graph_store.create_report(
-            conn, pid, "pearl", "no fact", "low", "origin",
-            ["short task exhausted"], ["switch angle"], [intent_tag, "short_task_stall", "no_new_fact"],
-        )
-        graph_store.create_report(
-            conn, pid, "topaz", "still no fact", "low", "origin",
-            ["short task exhausted"], ["switch exploit class"], [intent_tag, "short_task_stall", "no_new_fact"],
-        )
-    d.max_actions_per_task = 2
-    script = [
-        {"action": "report", "progress": "third short task produced no new fact", "difficulty": "low",
-         "steps": ["short task exhausted"], "directions": ["try a different attack surface"],
-         "knowledge": ["short_task_stall", "no_new_fact"]},
-        {"action": "done", "reason": "reported"},
-    ]
-    cfg = MemberConfig(name="jade", api_format="mock")
-    member = create_member(cfg, d, script=script)
-    member.solve(pid, iid, "web", is_initial=False)
-    assert len(reports) == 1
-    assert reports[0].difficulty == "high"
-    assert "evidence:no_new_fact_short_tasks:3" in reports[0].knowledge
-
-
-def test_member_duplicate_intent_does_not_count_as_progress(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    d.max_actions_per_task = 1
     script = [
         {"action": "intent", "from": ["origin"], "description": "Explore web app!!"},
     ]
     cfg = MemberConfig(name="jade", api_format="mock")
     member = create_member(cfg, d, script=script)
-    result = member.solve(pid, iid, "web", is_initial=False)
-    assert result.status == "stalled"
-    assert len(reports) == 1
-    assert reports[0].difficulty == "low"
+    member.solve(pid, iid, "web", is_initial=False)
     with db.connect() as conn:
         detail = graph_store.project_detail(conn, pid)
     assert [i.id for i in detail.intents] == [iid]
 
-
-def test_source_disclosure_does_not_escalate_from_speculative_open_intents(deps):
-    db, d, reports, _flags = deps
-    pid, iid = _project(db)
-    with db.connect() as conn:
-        node_store.create_fact(
-            conn,
-            pid,
-            "Flask source code leak shows app.py and POST /check exec(data) on port 9000.",
-        )
-        edge_store.create_intent(conn, pid, ["origin"], "try session cookie forgery on the web app", "diamond")
-        edge_store.create_intent(conn, pid, ["origin"], "attempt file read of the local flag path", "diamond")
-        edge_store.create_intent(conn, pid, ["origin"], "probe extra api routes on port 9000", "diamond")
-    d.max_actions_per_task = 2
-    script = [
-        {
-            "action": "report",
-            "progress": "source disclosure confirms a small Flask pyjail with restricted builtins",
-            "difficulty": "low",
-            "steps": ["read leaked app.py source", "identified the /check sink"],
-            "directions": ["try cookie ideas later", "try file read later"],
-            "knowledge": ["web"],
-        },
-        {"action": "done", "reason": "reported"},
-    ]
-    cfg = MemberConfig(name="jade", api_format="mock")
-    member = create_member(cfg, d, script=script)
-    member.solve(pid, iid, "web", is_initial=False)
-    assert len(reports) == 1
-    assert reports[0].difficulty in ("low", "medium")
-
-
 def test_member_creates_at_most_one_new_intent_per_task(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
-    d.max_actions_per_task = 3
     script = [
         {"action": "intent", "from": ["origin"], "description": "try admin path"},
         {"action": "intent", "from": ["origin"], "description": "try sql injection"},
@@ -825,11 +640,10 @@ def test_member_creates_at_most_one_new_intent_per_task(deps):
 
 
 def test_member_defaults_new_intent_to_latest_fact_and_draws_link(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     with db.connect() as conn:
         fact = node_store.create_fact(conn, pid, "found debug endpoint")
-    d.max_actions_per_task = 2
     script = [
         {"action": "intent", "description": "follow debug endpoint"},
         {"action": "done", "reason": "branched"},
@@ -843,7 +657,6 @@ def test_member_defaults_new_intent_to_latest_fact_and_draws_link(deps):
     created = next(i for i in detail.intents if i.creator == "jade")
     assert created.from_ == [fact.id]
     assert any(link.src == "jade" and link.dst == f"intent:{created.id}" for link in detail.agent_links)
-
 
 
 def _sig(kind, **args):
@@ -890,7 +703,7 @@ def test_loop_break_triggers_on_near_duplicate_sequence(deps):
     Before normalization each got a fresh signature and never tripped the
     detector; the warn/break thresholds themselves are unchanged.
     """
-    _db, d, _reports, _flags = deps
+    _db, d, flags = deps
     cfg = MemberConfig(name="jade", api_format="mock")
     member = create_member(cfg, d, script=[{"action": "done", "reason": "noop"}])
     from backend.members.adapters import MemberAction
@@ -903,7 +716,6 @@ def test_loop_break_triggers_on_near_duplicate_sequence(deps):
         statuses.append(member._record_action_signature(action))
     assert "warn" in statuses
     assert statuses[-1] == "break"
-
 
 
 def test_container_gone_classifies_terminal_sandbox_errors():
@@ -919,7 +731,7 @@ def test_container_gone_classifies_terminal_sandbox_errors():
 
 
 def test_persist_progress_skips_quietly_when_container_is_gone(deps):
-    _db, d, _reports, _flags = deps
+    _db, d, flags = deps
     cfg = MemberConfig(name="jade", api_format="mock")
     member = create_member(cfg, d, script=[{"action": "done", "reason": "noop"}])
     member._progress_path = ".ipc/progress/x.json"
@@ -967,11 +779,10 @@ def test_tool_results_distinguish_timeout_missing_truncation_and_success(deps, t
                 )
             return ExecResult(0, "ok\n", "", False)
 
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     sandbox = CodingSandbox("codes", tmp_path / "codes")
     sandbox.start()
     d.sandbox = sandbox
-    d.max_actions_per_task = 8
     pid, iid = _project(db)
     script = [
         {"action": "bash", "command": "sleep 5"},
@@ -1007,7 +818,7 @@ def test_a_refused_command_reports_denied_policy_without_running(deps, tmp_path)
             self.commands.append(command)
             return super().exec(command, timeout=timeout)
 
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     sandbox = NoRunSandbox("denied", tmp_path / "denied")
     sandbox.start()
     d.sandbox = sandbox

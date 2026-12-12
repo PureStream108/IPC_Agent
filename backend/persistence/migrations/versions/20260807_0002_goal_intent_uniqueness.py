@@ -1,4 +1,5 @@
 
+import sqlalchemy as sa
 from alembic import op
 
 revision = "20260807_0002"
@@ -6,6 +7,60 @@ down_revision = "20260807_0001"
 branch_labels = None
 depends_on = None
 
+
+REPORT_IDS_QUERY = (
+    "("
+    "SELECT jsonb_agg(report.id ORDER BY report.created_at, report.id) "
+    "FROM reports AS report "
+    "WHERE report.project_id = ranked.project_id "
+    "AND report.knowledge_json ? ('intent:' || ranked.id)"
+    ")"
+)
+
+UPDATE_REPORTS_KNOWLEDGE =     """
+    WITH ranked AS (
+        SELECT
+            project_id,
+            id,
+            first_value(id) OVER (
+                PARTITION BY project_id
+                ORDER BY created_at NULLS LAST, id
+            ) AS canonical_id,
+            count(*) OVER (PARTITION BY project_id) AS goal_count
+        FROM intents
+        WHERE to_fact_id = 'goal'
+    ),
+    replacements AS (
+        SELECT
+            project_id,
+            'intent:' || id AS duplicate_tag,
+            'intent:' || canonical_id AS canonical_tag
+        FROM ranked
+        WHERE goal_count > 1 AND id <> canonical_id
+    )
+    UPDATE reports AS report
+    SET knowledge_json = (
+        SELECT COALESCE(jsonb_agg(item ORDER BY ordinal), '[]'::jsonb)
+        FROM (
+            SELECT DISTINCT ON (rewritten) rewritten AS item, ordinal
+            FROM jsonb_array_elements_text(report.knowledge_json)
+                 WITH ORDINALITY AS knowledge(item, ordinal)
+            LEFT JOIN replacements AS replacement
+              ON replacement.project_id = report.project_id
+             AND replacement.duplicate_tag = knowledge.item
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(replacement.canonical_tag, knowledge.item) AS rewritten
+            ) AS normalized
+            ORDER BY rewritten, ordinal
+        ) AS deduplicated
+    )
+    WHERE EXISTS (
+        SELECT 1
+        FROM replacements AS replacement
+        WHERE replacement.project_id = report.project_id
+          AND report.knowledge_json ? replacement.duplicate_tag
+    )
+    """
 
 GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS = (
     "LOCK TABLE intents IN SHARE ROW EXCLUSIVE MODE",
@@ -50,15 +105,7 @@ GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS = (
                         ),
                         '[]'::jsonb
                     ),
-                    'report_ids', COALESCE(
-                        (
-                            SELECT jsonb_agg(report.id ORDER BY report.created_at, report.id)
-                            FROM reports AS report
-                            WHERE report.project_id = ranked.project_id
-                              AND report.knowledge_json ? ('intent:' || ranked.id)
-                        ),
-                        '[]'::jsonb
-                    )
+                    'report_ids', COALESCE(__REPORT_IDS__, '[]'::jsonb)
                 )
                 ORDER BY intent_row.created_at NULLS LAST, intent_row.id
             ) FILTER (WHERE ranked.id <> ranked.canonical_id) AS duplicates
@@ -114,50 +161,7 @@ GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS = (
           OR link.dst = 'intent:' || ranked.id
       )
     """,
-    """
-    WITH ranked AS (
-        SELECT
-            project_id,
-            id,
-            first_value(id) OVER (
-                PARTITION BY project_id
-                ORDER BY created_at NULLS LAST, id
-            ) AS canonical_id,
-            count(*) OVER (PARTITION BY project_id) AS goal_count
-        FROM intents
-        WHERE to_fact_id = 'goal'
-    ),
-    replacements AS (
-        SELECT
-            project_id,
-            'intent:' || id AS duplicate_tag,
-            'intent:' || canonical_id AS canonical_tag
-        FROM ranked
-        WHERE goal_count > 1 AND id <> canonical_id
-    )
-    UPDATE reports AS report
-    SET knowledge_json = (
-        SELECT COALESCE(jsonb_agg(item ORDER BY ordinal), '[]'::jsonb)
-        FROM (
-            SELECT DISTINCT ON (rewritten) rewritten AS item, ordinal
-            FROM jsonb_array_elements_text(report.knowledge_json)
-                 WITH ORDINALITY AS knowledge(item, ordinal)
-            LEFT JOIN replacements AS replacement
-              ON replacement.project_id = report.project_id
-             AND replacement.duplicate_tag = knowledge.item
-            CROSS JOIN LATERAL (
-                SELECT COALESCE(replacement.canonical_tag, knowledge.item) AS rewritten
-            ) AS normalized
-            ORDER BY rewritten, ordinal
-        ) AS deduplicated
-    )
-    WHERE EXISTS (
-        SELECT 1
-        FROM replacements AS replacement
-        WHERE replacement.project_id = report.project_id
-          AND report.knowledge_json ? replacement.duplicate_tag
-    )
-    """,
+    UPDATE_REPORTS_KNOWLEDGE,
     """
     WITH ranked AS (
         SELECT
@@ -218,9 +222,25 @@ GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS = (
 )
 
 
+def _reports_table_present() -> bool:
+    """The report feature was removed after this revision was written.
+
+    A fresh install no longer creates the table, so the audit snapshot and the
+    tag rewrite must be skipped there instead of failing on a missing relation.
+    Databases that still carry the table keep the original behaviour.
+    """
+
+    bind = op.get_bind()
+    scalar = bind.execute(sa.text("SELECT to_regclass('public.reports') IS NOT NULL")).scalar()
+    return bool(scalar)
+
+
 def upgrade() -> None:
+    report_ids = REPORT_IDS_QUERY if _reports_table_present() else "NULL"
     for statement in GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS:
-        op.execute(statement)
+        if statement is UPDATE_REPORTS_KNOWLEDGE and report_ids == "NULL":
+            continue
+        op.execute(statement.replace("__REPORT_IDS__", report_ids))
 
 
 def downgrade() -> None:

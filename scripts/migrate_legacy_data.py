@@ -36,7 +36,6 @@ GRAPH_TABLES = (
     "hints",
     "agents",
     "agent_links",
-    "reports",
     "attachments",
     "broadcasts",
     "counters",
@@ -65,9 +64,6 @@ LEGACY_PROJECT_STATUS = {
     "failed": "failed",
 }
 JSON_COLUMNS = {
-    ("reports", "steps_json"),
-    ("reports", "directions_json"),
-    ("reports", "knowledge_json"),
     ("memories", "tags"),
     ("runs", "response_json"),
     ("workflows", "spec_json"),
@@ -85,7 +81,6 @@ SERVER_DEFAULT_COLUMNS = {
     "intents": {"lease_version", "retry_count"},
     "agents": {"state"},
     "agent_links": {"id"},
-    "reports": {"steps_json", "directions_json", "knowledge_json"},
     "broadcasts": {"id"},
     "counters": {"value"},
     "scoped_counters": {"value"},
@@ -105,7 +100,6 @@ REQUIRED_COLUMNS = {
     "hints": {"id", "project_id", "content", "creator", "created_at"},
     "agents": {"project_id", "name", "role", "created_at"},
     "agent_links": {"project_id", "src", "dst", "kind", "created_at"},
-    "reports": {"id", "project_id", "member", "progress", "difficulty", "created_at"},
     "attachments": {"id", "project_id", "filename", "path", "created_at"},
     "broadcasts": {"title", "flag", "created_at"},
     "counters": {"name"},
@@ -134,7 +128,6 @@ PROJECT_CHILD_TABLES = {
     "hints",
     "agents",
     "agent_links",
-    "reports",
     "attachments",
     "scoped_counters",
 }
@@ -353,12 +346,6 @@ def _attachment_row(row: dict[str, Any], context: dict[str, Any]) -> dict[str, A
     return row
 
 
-def _report_row(row: dict[str, Any], _context: dict[str, Any]) -> dict[str, Any]:
-    for column in ("steps_json", "directions_json", "knowledge_json"):
-        row[column] = _json_text(row.get(column), [])
-    return row
-
-
 def _memory_row(row: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     row["tags"] = _legacy_tags(row.get("tags"))
     if str(row.get("project_id") or "") not in context["project_ids"]:
@@ -525,7 +512,6 @@ TRANSFORMS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]
     "agent_links": _created_row,
     "attachments": _attachment_row,
     "broadcasts": _broadcast_row,
-    "reports": _report_row,
     "memories": _memory_row,
     "runs": _run_row,
     "events": _event_row,
@@ -591,18 +577,6 @@ TARGET_COLUMNS: dict[str, tuple[str, ...]] = {
     "hints": ("id", "project_id", "content", "creator", "created_at"),
     "agents": ("project_id", "name", "role", "state", "start_fact_id", "created_at"),
     "agent_links": ("id", "project_id", "src", "dst", "kind", "created_at"),
-    "reports": (
-        "id",
-        "project_id",
-        "member",
-        "node_id",
-        "progress",
-        "difficulty",
-        "steps_json",
-        "directions_json",
-        "knowledge_json",
-        "created_at",
-    ),
     "attachments": ("id", "project_id", "filename", "path", "created_at"),
     "broadcasts": ("id", "project_id", "title", "flag", "created_at"),
     "counters": ("name", "value"),
@@ -658,7 +632,6 @@ CONFLICT_COLUMNS: dict[str, tuple[str, ...]] = {
     "hints": ("id", "project_id"),
     "agents": ("project_id", "name"),
     "agent_links": ("id",),
-    "reports": ("id", "project_id"),
     "attachments": ("id", "project_id"),
     "broadcasts": ("id",),
     "counters": ("name",),
@@ -686,6 +659,8 @@ def _import_rows(
     if table in SERIAL_TABLES:
         source_rows.sort(key=lambda source: not _valid_serial_id(source.get("id")))
     for source in source_rows:
+        if table == "agent_links" and source.get("kind") == "report":
+            continue
         row = dict(source)
         source_columns = set(row)
         if table == "settings":

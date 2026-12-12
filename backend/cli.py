@@ -42,6 +42,36 @@ def _check(args) -> int:
     return 0
 
 
+def _dispatch(args) -> int:
+    """Seat one Member on a pentest project through the same service Diamond uses."""
+
+    import json
+    from urllib import error, request
+
+    payload: dict[str, str] = {}
+    if args.member:
+        payload["member"] = args.member
+    if args.intent:
+        payload["intent_id"] = args.intent
+    if args.direction:
+        payload["direction"] = args.direction
+    url = f"{args.api.rstrip('/')}/projects/{args.project}/pentest/dispatch"
+    body = json.dumps(payload).encode("utf-8")
+    call = request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with request.urlopen(call, timeout=args.timeout) as response:
+            print(response.read().decode("utf-8"))
+    except error.HTTPError as exc:
+        print(f"dispatch failed ({exc.code}): {exc.read().decode('utf-8')[:2000]}", file=sys.stderr)
+        return 1
+    except error.URLError as exc:
+        print(f"dispatch failed: {exc.reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ipc", description="IPC_CTFAgent")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -57,6 +87,18 @@ def main(argv: list[str] | None = None) -> int:
 
     c = sub.add_parser("check", help="report service and solver readiness")
     c.set_defaults(func=_check)
+
+    d = sub.add_parser(
+        "dispatch",
+        help="seat one Member on a pentest project (same service Diamond's dispatch action uses)",
+    )
+    d.add_argument("--project", required=True, help="pentest project id")
+    d.add_argument("--member", default=None, help="Member name; omit to let the scheduler pick an idle one")
+    d.add_argument("--intent", default=None, help="open intent id to bind; omit to take the frontier")
+    d.add_argument("--direction", default=None, help="create a new intent with this direction first")
+    d.add_argument("--api", default="http://127.0.0.1:8000", help="IPC API base URL")
+    d.add_argument("--timeout", type=int, default=60)
+    d.set_defaults(func=_dispatch)
 
     args = parser.parse_args(argv)
     return args.func(args)

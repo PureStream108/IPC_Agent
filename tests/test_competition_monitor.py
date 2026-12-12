@@ -93,6 +93,14 @@ def test_lowering_capacity_grandfathers_existing_instances_and_checks_new_admiss
     assert monitor.capacity_violations(events, 2)[0]["previously_active"] == 2
 
 
+def test_logged_start_index_matches_first_nonnegative_per_assignment():
+    events = [event('assignment.started', n, challenge_id=f'c{n}', session_id='s') for n in (2,4,9)]
+    logs = [dict(event='member_start', session_id='s', ts=at(n)) for n in (7,2,7,1)]
+    logs.append(dict(event='member_start', session_id='other', ts=at(4)))
+    measured = monitor.metrics(snapshot(), events, [], logs, [])
+    assert measured['latency']['assignment_to_logged_member_start'] == monitor.distribution([0,3])
+
+
 def test_target_delivery_and_terminal_cleanup_are_checked_from_evidence():
     data = snapshot()
     data["challenges"][0]["metadata"]["remote"] = True

@@ -42,6 +42,9 @@ class ProjectCompletionMixin:
     """
 
     def on_flag_found(self, project_id: str) -> None:
+        if self._foundation_project(project_id):
+            self._finalize_foundation(project_id)
+            return
         if self._competition_project(project_id):
             competition = getattr(self.state, "competition", None)
             if competition is not None:
@@ -60,6 +63,25 @@ class ProjectCompletionMixin:
         if not async_verdict:
             with self._lock:
                 self._completing.discard(project_id)
+
+    def _finalize_foundation(self, project_id: str) -> bool:
+        """The verdict decides; a pending platform receipt may still take over."""
+
+        from backend.foundation import controller as foundation_controller
+
+        with self.state.db.connect() as conn:
+            state = foundation_controller.recompute(conn, project_id)
+        if state.get("verdict") == "supported":
+            if self._close_foundation(project_id):
+                return False
+        if self._platform_verdict_needed(project_id):
+            return self._dispatch_platform_verdict(project_id)
+        self.state.logger.project(
+            "foundation_verdict_pending",
+            project_id,
+            verdict=state.get("verdict"),
+        )
+        return False
 
     def _finalize(self, project_id: str) -> bool:
         """Close out a reported Flag.
@@ -231,6 +253,9 @@ class ProjectCompletionMixin:
             )
             if verdict == "correct":
                 self._verdict_unknown_attempts.pop(project_id, None)
+                self._record_platform_observation(
+                    project_id, submission, platform=platform, status="correct", complete=True
+                )
                 self._commit_solved(
                     project_id,
                     submission["normalized_flag"],
@@ -239,6 +264,14 @@ class ProjectCompletionMixin:
                 return
             if verdict == "wrong":
                 self._verdict_unknown_attempts.pop(project_id, None)
+                self._record_platform_observation(
+                    project_id,
+                    submission,
+                    platform=platform,
+                    status="wrong",
+                    complete=False,
+                    detail=detail,
+                )
                 self._reject_submission(project_id, row, submission, detail)
                 continue
             with self.state.db.connect() as conn:
@@ -265,6 +298,46 @@ class ProjectCompletionMixin:
                     project_id, reason="platform verdict retries exhausted"
                 )
             return
+
+    def _record_platform_observation(
+        self, project_id, submission, *, platform: str, status: str, complete: bool, detail: str = ""
+    ) -> None:
+        """Foundation projects keep the platform answer as a located observation."""
+
+        if not self._foundation_project(project_id):
+            return
+        from backend.foundation import controller as foundation_controller
+        from backend.foundation import ledger
+
+        candidate = str(submission["normalized_flag"] or "").strip()
+        try:
+            with self.state.db.connect() as conn:
+                row = conn.execute(
+                    "SELECT flag FROM projects WHERE id = %s", (project_id,)
+                ).fetchone()
+                flag = str((row or {}).get("flag") or "").strip()
+                ledger.platform_receipt(
+                    conn,
+                    project_id,
+                    candidate=candidate,
+                    status=status,
+                    complete=complete,
+                    source=f"platform:{platform}",
+                    receipt_id=submission["id"],
+                )
+                if status != "correct":
+                    ledger.flag_rejected(
+                        conn,
+                        project_id,
+                        candidate=candidate,
+                        source=f"platform:{platform}",
+                        detail=detail,
+                        matches_project=bool(flag) and flag == candidate,
+                        submission_id=submission["id"],
+                    )
+                foundation_controller.recompute(conn, project_id)
+        except Exception:
+            _recovery_logger.debug("platform observation failed", exc_info=True)
 
     def _submit_to_platform(
         self, client, external_id: str, flag: str, platform: str

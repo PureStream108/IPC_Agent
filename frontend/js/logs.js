@@ -8,14 +8,17 @@ function ipcLogs() {
         }catch(error){ this.wpEnabled=!this.wpEnabled; }
       },
       async loadLog(){
-        if(!this.selectedId || this._loadingLog) return;
-        this._loadingLog=true;
+        const id=this.selectedId;
+        if(!id || this._loadingLog===id) return;
+        this._loadingLog=id;
         try{
-          const p=await this.api("GET","/logs/"+this.selectedId+"?kind=project&limit=500");
-          const l=await this.api("GET","/logs/"+this.selectedId+"?kind=llm&limit=500");
+          const p=await this.api("GET","/logs/"+id+"?kind=project&limit=80");
+          if(id!==this.selectedId) return;
+          const l=await this.api("GET","/logs/"+id+"?kind=llm&limit=80");
+          if(id!==this.selectedId) return;
           this.logEntries=p.entries||[]; this.llmEntries=l.entries||[];
         }finally{
-          this._loadingLog=false;
+          if(this._loadingLog===id) this._loadingLog=null;
         }
       },
       logSummary(e){ const k=Object.keys(e).filter(x=>!["ts","event","project_id"].includes(x)); return k.map(x=>x+"="+JSON.stringify(e[x])).join(" ").slice(0,160); },
@@ -65,15 +68,32 @@ function ipcLogs() {
       },
       async loadSelectedLogEntries(){
         const item=this.selectedLogProject();
-        if(!item){ this.globalLogEntries=[]; return; }
+        if(!item){ this.globalLogEntries=[]; this._logCursor=null; this._logCursorKey=""; return; }
         const token=++this.globalLogToken;
         this.globalLogLoading=true;
         const kind=String(this.globalLogKind).replace(/_log$/,"");
+        const key=item.project_id+"|"+kind;
+        if(this._logCursorKey!==key){ this._logCursorKey=key; this._logCursor=null; this.globalLogEntries=[]; }
         try{
-          const r=await this.api("GET","/logs/"+encodeURIComponent(item.project_id)+"?kind="+encodeURIComponent(kind)+"&limit=500");
-          if(token===this.globalLogToken) this.globalLogEntries=r?.entries||[];
+          const params=new URLSearchParams({kind, limit:"400"});
+          const cursor=this._logCursor;
+          if(cursor){ params.set("after", String(cursor.offset)); if(cursor.fileId) params.set("file_id", cursor.fileId); }
+          const r=await this.api("GET","/logs/"+encodeURIComponent(item.project_id)+"?"+params.toString());
+          if(token!==this.globalLogToken) return;
+          const incoming=r?.entries||[];
+          const offset=typeof r?.next_offset==="number" ? r.next_offset : null;
+          const fileId=r?.file_id||"";
+          const stale=Boolean(cursor) && ((fileId && cursor.fileId && fileId!==cursor.fileId) || (offset!==null && offset<cursor.offset));
+          let entries;
+          if(!cursor || stale){ entries=incoming.slice(); this._logSeq=0; }
+          else { entries=this.globalLogEntries.concat(incoming); }
+          for(const entry of entries){ if(entry._k===undefined) entry._k=++this._logSeq; }
+          if(entries.length>400) entries=entries.slice(-400);
+          this.globalLogEntries=entries;
+          this._logEpoch=(this._logEpoch||0)+1;
+          this._logCursor = offset===null ? null : {offset, fileId};
         }catch(error){
-          if(token===this.globalLogToken) this.globalLogEntries=[];
+          if(token===this.globalLogToken) this._logCursor=null;
         }finally{
           if(token===this.globalLogToken) this.globalLogLoading=false;
         }
@@ -86,7 +106,11 @@ function ipcLogs() {
       selectedLogEntries(){
         const entries=this.globalLogEntries||[];
         const query=this.logSearch.trim().toLocaleLowerCase();
-        return query ? entries.filter(entry=>[this.globalLogDetail(entry),entry.event,this.logEntryMember(entry)].join("\n").toLocaleLowerCase().includes(query)) : entries;
+        const key=(this._logEpoch||0)+"|"+this.globalLogKind+"|"+entries.length+"|"+query;
+        if(this._logViewCache && this._logViewCache.key===key) return this._logViewCache.value;
+        const value = query ? entries.filter(entry=>[this.globalLogDetail(entry),entry.event,this.logEntryMember(entry)].join("\n").toLocaleLowerCase().includes(query)) : entries;
+        this._logViewCache={key, value};
+        return value;
       },
       selectedLogFilename(){ return this.selectedProjectLogFilename(this.selectedLogProject()); },
       globalLogDetail(entry){

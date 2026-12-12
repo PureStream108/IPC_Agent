@@ -56,7 +56,6 @@ TOOL_ACTIONS: dict[str, str] = {
     "list_tools": "list_tools",
     "get_tool": "get_tool",
     "skill_read": "skill_read",
-    "report": "report",
     "declare_intent": "intent",
     "conclude": "conclude",
     "submit_flag": "flag",
@@ -180,19 +179,7 @@ MEMBER_TOOLS: tuple[dict[str, Any], ...] = (
         },
         ["name"],
     ),
-    _tool(
-        "report",
-        "Report difficulty to Diamond so it can re-plan.",
-        {
-            "progress": _STRING,
-            "difficulty": {"type": "string", "enum": ["low", "medium", "high", "ex"]},
-            "steps": {"type": "array", "items": _STRING},
-            "directions": {"type": "array", "items": _STRING},
-            "knowledge": {"type": "array", "items": _STRING},
-            "thought": _STRING,
-        },
-        ["progress", "difficulty"],
-    ),
+
     _tool(
         "declare_intent",
         "Declare a new exploration intent branching from a confirmed fact.",
@@ -261,6 +248,12 @@ MEMBER_TOOLS: tuple[dict[str, Any], ...] = (
     ),
 )
 
+# Planning is Diamond's job: the planner writes goals, work items and intents.
+# Members execute the intent they were dispatched on, so plan_work is not part
+# of the Member tool surface (the store still enforces the same rule).
+PLANNER_ONLY_OPERATIONS = frozenset({"plan_work"})
+_PLANNER_ONLY_OPERATIONS = PLANNER_ONLY_OPERATIONS
+
 PENTEST_TOOLS = (
     _tool("pentest_board", "Read this project's persistent objectives, scope, constraints, assets, findings, evidence and dependent work.", {}),
     *(_tool("pentest_" + operation, {
@@ -274,7 +267,8 @@ PENTEST_TOOLS = (
         "record_coverage": "Record a specific asset test. Mark tested only with execution evidence; failures do not count as coverage.",
         "report_blocked": "Report a hard stop (missing credential, missing tool, out-of-scope need, operator decision) with the evidence you have instead of stalling silently.",
     }[operation], model.model_json_schema()["properties"], model.model_json_schema().get("required", []))
-      for operation, model in ACTION_MODELS.items()),
+      for operation, model in ACTION_MODELS.items()
+      if operation not in _PLANNER_ONLY_OPERATIONS),
     _tool(
         "pentest_repair_tool",
         "Repair one file of the in-container toolchain overlay "

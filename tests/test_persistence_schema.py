@@ -34,12 +34,32 @@ class _RecordingDatabase(PostgresDatabase):
         yield self.connection
 
 
+class _ScalarResult:
+    def __init__(self, value) -> None:
+        self._value = value
+
+    def scalar(self):
+        return self._value
+
+
+class _RecordingBind:
+    def __init__(self, reports_present: bool) -> None:
+        self.reports_present = reports_present
+
+    def execute(self, _statement):
+        return _ScalarResult(self.reports_present)
+
+
 class _RecordingAlembicOp:
-    def __init__(self) -> None:
+    def __init__(self, reports_present: bool = True) -> None:
         self.statements: list[str] = []
+        self.reports_present = reports_present
 
     def execute(self, statement: str) -> None:
         self.statements.append(statement)
+
+    def get_bind(self):
+        return _RecordingBind(self.reports_present)
 
 
 def test_runtime_and_alembic_use_the_same_ordered_schema_contract() -> None:
@@ -50,6 +70,7 @@ def test_runtime_and_alembic_use_the_same_ordered_schema_contract() -> None:
     assert "ADD COLUMN IF NOT EXISTS lease_owner" in "\n".join(
         SCHEMA_COMPATIBILITY_STATEMENTS
     )
+    assert "reports" not in "\n".join(SCHEMA_CONTRACT_STATEMENTS)
 
     database = _RecordingDatabase().configure()
     assert database.connection.statements[0].startswith("SELECT pg_advisory_xact_lock")
@@ -80,7 +101,7 @@ def test_goal_intent_uniqueness_is_an_explicit_audited_migration() -> None:
     )
 
     assert migration.down_revision == "20260807_0001"
-    recorder = _RecordingAlembicOp()
+    recorder = _RecordingAlembicOp(reports_present=True)
     migration.op = recorder
     migration.upgrade()
 
@@ -180,3 +201,33 @@ def _load_migration_env_for_test():
             sys.modules.pop("alembic", None)
         else:
             sys.modules["alembic"] = previous
+
+
+def test_goal_intent_uniqueness_skips_removed_reports_table() -> None:
+    """A fresh install has no reports table; the migration must still apply."""
+
+    migration = _load_migration(
+        "20260807_0002_goal_intent_uniqueness.py",
+        "ipc_goal_intent_uniqueness_migration_fresh",
+    )
+    recorder = _RecordingAlembicOp(reports_present=False)
+    migration.op = recorder
+    migration.upgrade()
+
+    combined = "\n".join(recorder.statements)
+    assert "UPDATE reports" not in combined
+    assert "FROM reports" not in combined
+    assert "LOCK TABLE intents" in combined
+    assert "CREATE UNIQUE INDEX uq_intents_one_goal_per_project" in combined
+
+
+def test_reports_table_is_dropped_by_a_dedicated_migration() -> None:
+    migration = _load_migration(
+        "20261210_0022_drop_reports.py", "ipc_drop_reports_migration"
+    )
+
+    assert migration.down_revision == "20261116_0021"
+    recorder = _RecordingAlembicOp()
+    migration.op = recorder
+    migration.upgrade()
+    assert recorder.statements == ["DROP TABLE IF EXISTS reports"]

@@ -31,6 +31,17 @@ class _RecordingTarget:
         return _RecordingCursor()
 
 
+def test_legacy_import_skips_only_report_links():
+    target = _RecordingTarget()
+    link = {"project_id": "p", "src": "diamond", "dst": "member", "created_at": "2026-01-01"}
+    rows = [dict(link, id=1, kind="report"), dict(link, id=2, kind="assign")]
+
+    assert migration._import_rows(target, "agent_links", rows, {"project_ids": {"p"}}) == (1, 0)
+    inserts = [params for sql, params in target.calls if sql.startswith('INSERT INTO "agent_links"')]
+    assert len(inserts) == 1
+    assert inserts[0][:5] == (2, "p", "diamond", "member", "assign")
+
+
 def test_legacy_completed_project_requires_reverification(tmp_path):
     context = {"writeup_paths": {}, "artifact_root": tmp_path}
     migrated = migration._project_row(
@@ -230,46 +241,47 @@ def test_import_rows_reports_missing_non_nullable_legacy_fields():
         )
 
 
-def test_report_json_columns_use_server_defaults_when_absent_and_jsonb_cast_when_present():
+def test_run_json_columns_use_server_defaults_when_absent_and_jsonb_cast_when_present():
+    context = {
+        "artifact_root": Path("/tmp/artifacts"),
+        "writeup_paths": {},
+        "project_ids": set(),
+        "session_ids": {"sess_old"},
+    }
     target = _RecordingTarget()
     migration._import_rows(
         target,
-        "reports",
+        "runs",
         [
             {
-                "id": "report_old",
-                "project_id": "proj_old",
-                "member": "member",
-                "progress": "partial",
-                "difficulty": "low",
-                "created_at": "2026-01-01T00:00:00Z",
+                "id": "run_old",
+                "session_id": "sess_old",
+                "status": "cancelled",
+                "started_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
             }
         ],
-        {"artifact_root": Path("/tmp/artifacts"), "writeup_paths": {}, "project_ids": {"proj_old"}},
+        context,
     )
     statement, _ = target.calls[0]
     assert "::jsonb" not in statement
-    assert "steps_json" not in statement
+    assert "response_json" not in statement
 
     target = _RecordingTarget()
     migration._import_rows(
         target,
-        "reports",
+        "runs",
         [
             {
-                "id": "report_json",
-                "project_id": "proj_old",
-                "member": "member",
-                "progress": "partial",
-                "difficulty": "low",
-                "steps_json": '[{"step": 1}]',
-                "directions_json": "not-json",
-                "knowledge_json": "[]",
-                "created_at": "2026-01-01T00:00:00Z",
+                "id": "run_json",
+                "session_id": "sess_old",
+                "status": "cancelled",
+                "response_json": '{"ok": true}',
+                "started_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
             }
         ],
-        {"artifact_root": Path("/tmp/artifacts"), "writeup_paths": {}, "project_ids": {"proj_old"}},
+        context,
     )
-    statement, params = target.calls[0]
-    assert statement.count("::jsonb") == 3
-    assert params[-4:-1] == ('[{"step": 1}]', "[]", "[]")
+    statement, _ = target.calls[0]
+    assert statement.count("::jsonb") == 1

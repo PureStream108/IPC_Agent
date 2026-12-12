@@ -9,6 +9,8 @@ from psycopg.types.json import Jsonb
 
 from backend.blackboard import edge_store, graph_store
 from backend.core.curator import SUGILITE, is_curator_project
+from backend.foundation import controller as foundation_controller
+from backend.foundation import store as foundation_store
 from backend.core.orchestration.support import (
     ReasonCheckpoint,
     _recovery_logger,
@@ -21,6 +23,14 @@ class ProjectDispatchMixin:
 
     Uses the facade-owned state and locks; do not instantiate separately.
     """
+
+    def _foundation_project(self, project_id: str) -> bool:
+        try:
+            with self.state.db.connect() as conn:
+                return foundation_store.is_foundation(conn, project_id)
+        except Exception:
+            _recovery_logger.debug("foundation engine probe failed", exc_info=True)
+            return False
 
     def _startup_in_progress(self, project_id: str) -> bool:
         with self._lock:
@@ -182,11 +192,17 @@ class ProjectDispatchMixin:
         project is healthy".
         """
 
+        if self._foundation_project(project_id):
+            return self._dispatch_foundation(project_id)
         started = 0
         with self._lock:
             project_tasks = {k: f for k, f in self._task_index.items() if k[0] == project_id and not f.done()}
             active_members = set(self._members.get(project_id, {}).keys())
-        max_running = min(2, self.state.config.runtime.max_members_per_report)
+        if self._category(project_id) == "pentest":
+            # Pentest: Diamond plans and dispatches up to max_members_per_project.
+            max_running = max(1, min(10, int(self.state.config.runtime.max_members_per_project)))
+        else:
+            max_running = min(2, self.state.config.runtime.max_members_per_challenge)
         available_slots = max_running - len(project_tasks)
         if available_slots <= 0:
             return started
@@ -264,6 +280,94 @@ class ProjectDispatchMixin:
             running.add(intent.id)
             active_members.add(member_name)
             available_slots -= 1
+            started += 1
+        return started
+
+    def _foundation_member_candidates(self, active: set[str]) -> list[str]:
+        with self._lock:
+            reserved = set(self._reserved_members)
+        return [
+            cfg.name
+            for cfg in getattr(self.state.config, "members", [])
+            if cfg.name and cfg.name not in active and cfg.name not in reserved
+        ]
+
+    def _close_foundation(self, project_id: str) -> bool:
+        from backend.foundation.completion import close as close_project
+
+        try:
+            with self.state.db.connect() as conn:
+                result = close_project(conn, project_id)
+        except Exception:
+            _recovery_logger.debug("foundation close failed", exc_info=True)
+            self.state.logger.project("foundation_close_failed", project_id)
+            return False
+        if not result.get("closed"):
+            return False
+        self.state.logger.project(
+            "foundation_closed",
+            project_id,
+            verdict=result.get("verdict"),
+            policy=result.get("policy"),
+        )
+        self._set_runtime_phase(
+            project_id, "completed" if result.get("policy") == "goals" else "solved"
+        )
+        self.stop_project(project_id)
+        self._dispatch_postprocess()
+        return True
+
+    def _dispatch_foundation(self, project_id: str) -> int:
+        """Start Members for open work items; close when the verdict supports it."""
+
+        if self.lifecycle.status(project_id) in {
+            "solved", "completed", "stopped", "timeout", "failed", "infra_error", "parked",
+        }:
+            return 0
+        with self.state.db.connect() as conn:
+            foundation_store.expire_work(conn, project_id)
+            state = foundation_controller.settle(conn, project_id)
+        if state.get("contract") is None:
+            return 0
+        if state.get("verdict") == "supported":
+            self._close_foundation(project_id)
+            return 0
+        max_running = max(
+            1, int(getattr(self.state.config.runtime, "foundation_member_agents", 1) or 1)
+        )
+        with self._lock:
+            project_tasks = {
+                key: future
+                for key, future in self._task_index.items()
+                if key[0] == project_id and not future.done()
+            }
+            active_members = set(self._members.get(project_id, {}).keys())
+        slots = max_running - len(project_tasks)
+        if slots <= 0:
+            return 0
+        running = {str(key[1]) for key in project_tasks}
+        with self.state.db.connect() as conn:
+            work_items = foundation_store.open_work(conn, project_id)
+        category = self._category(project_id)
+        started = 0
+        for item in work_items:
+            if slots <= 0:
+                break
+            if str(item.id) in running:
+                continue
+            if item.status == "claimed" and item.member in active_members:
+                continue
+            candidates = self._foundation_member_candidates(active_members)
+            if not candidates:
+                break
+            member_name = candidates[0]
+            if not self._launch_member(
+                project_id, member_name, str(item.id), category, False
+            ):
+                continue
+            running.add(str(item.id))
+            active_members.add(member_name)
+            slots -= 1
             started += 1
         return started
 
@@ -646,7 +750,21 @@ class ProjectDispatchMixin:
                         consecutive_stalls=stalls,
                     )
                 continue
-            if result.status == "stalled":
+            if result.status == "exhausted":
+                # ARTEX semantics: the run spent its budget. Count it like a
+                # stall so a repeatedly exhausted intent is deferred and the
+                # planner gets a chance to pick a different branch.
+                stalls, deferred = self._record_member_stall(project_id, intent_id)
+                self.state.logger.project(
+                    "member_run_exhausted",
+                    project_id,
+                    intent=intent_id,
+                    steps=result.steps,
+                    error_kind=result.error_kind,
+                    consecutive_stalls=stalls,
+                    deferred=deferred,
+                )
+            elif result.status == "stalled":
                 stalls, deferred = self._record_member_stall(project_id, intent_id)
                 self.state.logger.project(
                     "member_task_stalled",

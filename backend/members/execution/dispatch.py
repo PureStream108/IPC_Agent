@@ -422,9 +422,7 @@ class MemberDispatchMixin:
             self._observe(text)
             d.logger.tool("tool_search", project_id, member=self.name, query=query)
             return DispatchResult(observation=text)
-        if kind == "report":
-            report = self._submit_report(project_id, intent_id, action)
-            return DispatchResult(graph_action="report" if report is not None else None)
+
         if kind == "fact":
             description = self._string_arg(action.args.get("description", "")).strip()
             evidence = self._string_arg(action.args.get("evidence", "")).strip()
@@ -440,6 +438,27 @@ class MemberDispatchMixin:
             text = description + "\nEvidence: " + evidence
             if artifacts:
                 text += "\nArtifacts: " + json.dumps(artifacts, ensure_ascii=False)
+            if self._foundation_project(project_id):
+                from backend.foundation import ledger as foundation_ledger
+
+                with d.db.connect() as connection:
+                    foundation_ledger.member_claim(
+                        connection,
+                        project_id,
+                        member=self.name,
+                        work_id=intent_id,
+                        text=text,
+                    )
+                d.logger.project(
+                    "evidence_note_recorded", project_id, member=self.name, work=intent_id
+                )
+                return DispatchResult(
+                    graph_action="fact",
+                    observation=(
+                        "Recorded the claim with its evidence; the verifier judges it, "
+                        "your work item stays active until then."
+                    ),
+                )
             with d.db.connect() as connection:
                 connection.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
                 owned = connection.execute(
@@ -487,6 +506,14 @@ class MemberDispatchMixin:
                 )
                 return DispatchResult()
             created = self._declare_intent(project_id, intent_id, action)
+            if created is None and self._foundation_project(project_id):
+                return DispatchResult(
+                    graph_action=None,
+                    observation=(
+                        "Recorded the proposed direction. You cannot open work yourself: "
+                        "the controller decides what the contract still needs."
+                    ),
+                )
             return DispatchResult(graph_action="intent" if created is not None else None)
         if kind == "conclude":
             return DispatchResult(result=self._conclude(project_id, intent_id, action), graph_action="conclude")

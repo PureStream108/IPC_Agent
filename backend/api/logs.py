@@ -282,7 +282,9 @@ def read_logs(project_id: str, kind: str = "project", limit: int = Query(default
             page = state.logger.read_file_since(path, after=after, limit=limit, file_id=file_id)
             page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
             return page
-        return {"entries": [redact_object(entry, secret) for entry in state.logger.read_file(path, limit)]}
+        page = state.logger.read_file_tail_page(path, limit)
+        page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
+        return page
     with state.db.connect() as conn:
         row = graph_store.get_project_row(conn, project_id)
     secret = row["flag"] if row else None
@@ -290,4 +292,6 @@ def read_logs(project_id: str, kind: str = "project", limit: int = Query(default
         page = state.logger.read_since(kind, project_id, after=after, limit=limit, file_id=file_id)
         page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
         return page
-    return {"entries": [redact_object(entry, secret) for entry in state.logger.read_log(kind, project_id, limit)]}
+    page = state.logger.read_tail_page(kind, project_id, limit)
+    page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
+    return page

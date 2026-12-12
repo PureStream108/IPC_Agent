@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -207,6 +208,39 @@ class IPCLogger:
         path = self._file(kind, project_id)
         return self._tail(path, limit)
 
+    def read_tail_page(self, kind: str, project_id: str | None, limit: int | None = 500) -> dict:
+        """Newest records plus the byte cursor a client should poll from."""
+
+        return self.read_file_tail_page(self._file(kind, project_id), limit)
+
+    @staticmethod
+    def read_file_tail_page(path: str | Path, limit: int | None = 500) -> dict:
+        """Tail a log file and return the offset that follows the records read."""
+
+        path = Path(path)
+        if not path.is_file():
+            return {"entries": [], "next_offset": 0, "file_id": "", "has_more": False}
+        if path.suffix == ".json":
+            stat = path.stat()
+            entries = IPCLogger._read_array(path)
+            if limit is not None:
+                entries = entries[-limit:]
+            return {
+                "entries": entries,
+                "next_offset": stat.st_size,
+                "file_id": IPCLogger._file_id(stat),
+                "has_more": False,
+            }
+        with path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            entries, offset = IPCLogger._tail_handle(handle, stat.st_size, limit)
+        return {
+            "entries": entries,
+            "next_offset": offset,
+            "file_id": IPCLogger._file_id(stat),
+            "has_more": False,
+        }
+
     @staticmethod
     def read_file(path: str | Path, limit: int | None = 500) -> list[dict]:
         """Read an exported IPC JSONL log without creating a live log file."""
@@ -251,6 +285,31 @@ class IPCLogger:
         return out
 
     @staticmethod
+    def _tail_handle(handle, end: int, limit: int | None) -> tuple[list[dict], int]:
+        """Return complete JSONL records and the byte offset after their last newline."""
+
+        position = end
+        chunks = []
+        newlines = 0
+        while position and (limit is None or newlines <= max(0, limit)):
+            size = min(position, 16384)
+            position -= size
+            handle.seek(position)
+            chunk = handle.read(size)
+            chunks.append(chunk)
+            newlines += chunk.count(b"\n")
+        data = b"".join(reversed(chunks))
+        complete = data.rfind(b"\n") + 1
+        offset = position + complete
+        if limit is not None and limit <= 0:
+            return [], offset
+        data = data[:complete]
+        if position:
+            data = data.partition(b"\n")[2]
+        entries = IPCLogger._read_jsonl(data.decode("utf-8", "replace"))
+        return (entries if limit is None else entries[-limit:]), offset
+
+    @staticmethod
     def _tail(path: Path, limit: int | None) -> list[dict]:
         if not path.is_file():
             return []
@@ -261,20 +320,8 @@ class IPCLogger:
             return []
         with path.open("rb") as handle:
             handle.seek(0, 2)
-            position = handle.tell()
-            chunks = []
-            newlines = 0
-            while position and newlines <= limit:
-                size = min(position, 16384)
-                position -= size
-                handle.seek(position)
-                chunk = handle.read(size)
-                chunks.append(chunk)
-                newlines += chunk.count(b"\n")
-        data = b"".join(reversed(chunks))
-        if position:
-            data = data.partition(b"\n")[2]
-        return IPCLogger._read_jsonl(data.decode("utf-8", "replace"))[-limit:]
+            entries, _ = IPCLogger._tail_handle(handle, handle.tell(), limit)
+            return entries
 
     def read_since(self, kind: str, project_id: str, *, after: int = 0,
                    limit: int = 500, file_id: str = "") -> dict:

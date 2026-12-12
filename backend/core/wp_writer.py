@@ -351,15 +351,6 @@ def _writeup_prompt(detail, evidence_logs: Mapping[str, Sequence[Mapping[str, An
             for intent in detail.intents
         ],
         "hints": [hint.content for hint in detail.hints],
-        "reports": [
-            {
-                "member": report.member,
-                "progress": report.progress,
-                "steps": report.steps,
-                "knowledge": report.knowledge,
-            }
-            for report in detail.reports
-        ],
         "attachments": [attachment.filename for attachment in detail.attachments],
         "execution_logs": _compact_logs(evidence_logs),
     }

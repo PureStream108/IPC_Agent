@@ -31,7 +31,7 @@ def progress_metadata(
     exempt: bool = False,
     task_id: str | None = None,
 ) -> dict:
-    """Reports and the end of the same task share one idle observation."""
+    """A finished task and its end-of-task observation share one idle count."""
     result = dict(metadata)
     result.setdefault("idle_plans", 0)
     seen = list(result.get("progress_task_ids") or [])

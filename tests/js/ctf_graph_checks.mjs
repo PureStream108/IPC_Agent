@@ -18,7 +18,7 @@ app.current = {
   ],
   agent_links: [
     {id: 'a', src: 'ipc', dst: 'diamond', kind: 'assign'},
-    {id: 'b', src: 'ipc', dst: 'diamond', kind: 'report'},
+    {id: 'b', src: 'ipc', dst: 'diamond', kind: 'start'},
     {id: 'c', src: 'diamond', dst: 'sugilite', kind: 'assign'},
   ],
 };

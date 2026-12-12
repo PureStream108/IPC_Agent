@@ -8,7 +8,6 @@ from backend.blackboard import edge_store, node_store
 from backend.blackboard.ids import (
     next_attachment_id,
     next_project_id,
-    next_report_id,
     utcnow,
 )
 from backend.blackboard.models import (
@@ -21,9 +20,7 @@ from backend.blackboard.models import (
     ProjectMeta,
     ProjectReason,
     ProjectSummary,
-    Report,
 )
-from backend.core.difficulty import normalize_difficulty
 from backend.filename_util import numbered_filename
 
 
@@ -36,12 +33,9 @@ def _json_list(value: Any) -> list[str]:
     return []
 
 
-
 def get_timeouts(conn: Any) -> tuple[int, int]:
     row = conn.execute("SELECT intent_timeout, reason_timeout FROM settings WHERE id = 1").fetchone()
     return row["intent_timeout"], row["reason_timeout"]
-
-
 
 
 def reason_from_row(row: Any) -> ProjectReason | None:
@@ -119,8 +113,6 @@ def expire_reason_leases(conn: Any, timeout: int, project_id: str | None = None)
     conn.execute(query, params)
 
 
-
-
 def project_meta(row: Any) -> ProjectMeta:
     return ProjectMeta(
         id=row["id"],
@@ -157,6 +149,7 @@ def create_project(
     external_id: str | None = None,
     platform: str | None = None,
     pentest_setup=None,
+    engine: str | None = None,
 ) -> str:
     pid = next_project_id(conn)
     now = utcnow()
@@ -170,8 +163,48 @@ def create_project(
         "VALUES (%s, %s, %s, %s, %s, 'created', %s, %s, %s)",
         (pid, external_id, platform, title, category, log_filename, now, now),
     )
-    node_store.insert_fact(conn, pid, "origin", origin)
-    node_store.insert_fact(conn, pid, "goal", goal)
+    setup = None
+    if category == "pentest":
+        from backend.pentest.models import Setup
+
+        setup = Setup.model_validate(pentest_setup or {})
+    policy = "platform_flags" if platform else ("goals" if category == "pentest" else "verified_flag")
+    foundation = str(engine or "legacy") == "foundation"
+    has_engine = conn.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = 'projects' "
+        "AND column_name = 'engine'"
+    ).fetchone() is not None
+    if has_engine:
+        conn.execute(
+            "UPDATE projects SET completion_policy=%s, engine=%s WHERE id=%s",
+            (policy, "foundation" if foundation else "legacy", pid),
+        )
+    else:
+        conn.execute(
+            "UPDATE projects SET completion_policy=%s WHERE id=%s", (policy, pid)
+        )
+    if foundation:
+        from backend.foundation import store as foundation_store
+        from backend.foundation.contracts import flag_items, goal_items
+
+        items = (
+            goal_items(list(setup.goals or [goal]))
+            if setup is not None
+            else flag_items(policy=policy, external_id=external_id)
+        )
+        foundation_store.create_contract(
+            conn,
+            pid,
+            objective=goal,
+            scope=origin,
+            policy=policy,
+            items=items,
+            created_by="operator",
+        )
+    else:
+        node_store.insert_fact(conn, pid, "origin", origin)
+        node_store.insert_fact(conn, pid, "goal", goal)
     if hints:
         from backend.blackboard.ids import next_hint_id
 
@@ -181,12 +214,10 @@ def create_project(
                 "INSERT INTO hints (id, project_id, content, creator, created_at) VALUES (%s, %s, %s, %s, %s)",
                 (hid, pid, content, creator, now),
             )
-    policy = "platform_flags" if platform else ("goals" if category == "pentest" else "verified_flag")
-    conn.execute("UPDATE projects SET completion_policy=%s WHERE id=%s", (policy, pid))
-    if category == "pentest":
-        from backend.pentest.models import Setup
+    if setup is not None:
         from backend.pentest.store import initialize
-        initialize(conn, pid, goal, origin, Setup.model_validate(pentest_setup or {}))
+
+        initialize(conn, pid, goal, origin, setup)
     add_agent(conn, pid, "ipc", "ipc", state="active")
     add_agent(conn, pid, "diamond", "diamond", state="idle")
     return pid
@@ -304,8 +335,6 @@ def delete_project(conn: Any, project_id: str) -> None:
     reset_project_counter_if_empty(conn)
 
 
-
-
 def create_hint(conn: Any, project_id: str, content: str, creator: str) -> Hint:
     from backend.blackboard.ids import next_hint_id
 
@@ -395,74 +424,6 @@ def link_exists(conn: Any, project_id: str, src: str, dst: str, kind: str) -> bo
     return row is not None
 
 
-
-
-def create_report(
-    conn: Any,
-    project_id: str,
-    member: str,
-    progress: str,
-    difficulty: str,
-    node_id: str | None,
-    steps: list[str],
-    directions: list[str],
-    knowledge: list[str],
-) -> Report:
-    now = utcnow()
-    rid = next_report_id(conn, project_id)
-    normalized_difficulty = normalize_difficulty(difficulty)
-    conn.execute(
-        "INSERT INTO reports (id, project_id, member, node_id, progress, difficulty, "
-        "steps_json, directions_json, knowledge_json, created_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s)",
-        (
-            rid,
-            project_id,
-            member,
-            node_id,
-            progress,
-            normalized_difficulty,
-            json.dumps(steps, ensure_ascii=False),
-            json.dumps(directions, ensure_ascii=False),
-            json.dumps(knowledge, ensure_ascii=False),
-            now,
-        ),
-    )
-    return Report(
-        id=rid,
-        member=member,
-        node_id=node_id,
-        progress=progress,
-        difficulty=normalized_difficulty,
-        steps=steps,
-        directions=directions,
-        knowledge=knowledge,
-        created_at=now,
-    )
-
-
-def list_reports(conn: Any, project_id: str) -> list[Report]:
-    rows = conn.execute(
-        "SELECT * FROM reports WHERE project_id = %s ORDER BY created_at, id", (project_id,)
-    ).fetchall()
-    return [
-        Report(
-            id=r["id"],
-            member=r["member"],
-            node_id=r["node_id"],
-            progress=r["progress"],
-            difficulty=r["difficulty"],
-            steps=_json_list(r["steps_json"]),
-            directions=_json_list(r["directions_json"]),
-            knowledge=_json_list(r["knowledge_json"]),
-            created_at=r["created_at"],
-        )
-        for r in rows
-    ]
-
-
-
-
 def create_attachment(conn: Any, project_id: str, filename: str, path: str) -> Attachment:
     now = utcnow()
     aid = next_attachment_id(conn, project_id)
@@ -481,8 +442,6 @@ def list_attachments(conn: Any, project_id: str) -> list[Attachment]:
         Attachment(id=r["id"], filename=r["filename"], path=r["path"], created_at=r["created_at"])
         for r in rows
     ]
-
-
 
 
 def add_broadcast(conn: Any, project_id: str | None, title: str, flag: str) -> Broadcast:
@@ -511,8 +470,6 @@ def list_broadcasts(conn: Any, limit: int = 50) -> list[Broadcast]:
     ]
 
 
-
-
 def project_detail(conn: Any, project_id: str) -> ProjectDetail | None:
     row = get_project_row(conn, project_id)
     if row is None:
@@ -524,7 +481,6 @@ def project_detail(conn: Any, project_id: str) -> ProjectDetail | None:
         hints=list_hints(conn, project_id),
         agents=list_agents(conn, project_id),
         agent_links=list_links(conn, project_id),
-        reports=list_reports(conn, project_id),
         attachments=list_attachments(conn, project_id),
     )
 

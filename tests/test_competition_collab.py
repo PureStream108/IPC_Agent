@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from psycopg.types.json import Jsonb
 
-from backend.blackboard import graph_store
+from backend.blackboard import graph_store, node_store
 from backend.competition.service import CompetitionService
 from backend.competition.store import CompetitionStore, new_id
 from backend.persistence.database import Database
@@ -91,7 +91,7 @@ def _live_receiver_seat(harness, run, member="jade", external_id="c1"):
     return challenge, project_id, assignment["session_id"]
 
 
-def _insert_recon(harness, run, challenge, session_id, *, report, sender="topaz", age_seconds=600):
+def _insert_recon(harness, run, challenge, session_id, *, text, sender="topaz", age_seconds=600):
     envelope = {
         "run_id": run["id"],
         "challenge_id": challenge["id"],
@@ -99,7 +99,7 @@ def _insert_recon(harness, run, challenge, session_id, *, report, sender="topaz"
         "sender_member_id": sender,
         "receiver_member_id": "jade",
         "receiver_session_id": session_id,
-        "payload": {"kind": "difficulty_report", "report": report},
+        "payload": {"kind": "confirmed_fact", "description": text, "source_member": sender},
     }
     with harness.db.connect() as connection:
         row = connection.execute(
@@ -119,18 +119,8 @@ def _events(store, run_id, kind):
 def test_undelivered_recon_degrades_to_blackboard_and_emits_event(harness):
     run = _running_run(harness.store)
     challenge, project_id, session_id = _live_receiver_seat(harness, run)
-    report = {
-        "member": "topaz",
-        "progress": "Exploit developed and verified locally; blocked on the dynamic instance.",
-        "knowledge": [
-            "sign.bin is a 64-bit PIE ELF with no canary.",
-            "Payload b'A'*0x6c + p32(0xaddaaaaa) returns a root shell locally.",
-        ],
-        "directions": [
-            "Wait for the queued instance then run solve.py.",
-        ],
-    }
-    _insert_recon(harness, run, challenge, session_id, report=report)
+    text = "Exploit developed and verified locally; blocked on the dynamic instance."
+    _insert_recon(harness, run, challenge, session_id, text=text)
 
     harness.service._check_message_delivery(run)
 
@@ -139,11 +129,8 @@ def test_undelivered_recon_degrades_to_blackboard_and_emits_event(harness):
     assert undelivered[0]["payload"]["session_id"] == session_id
 
     with harness.db.connect() as connection:
-        hints = graph_store.list_hints(connection, project_id)
-    hint_text = "\n".join(h.content for h in hints)
-    assert "no canary" in hint_text
-    assert "root shell" in hint_text
-    assert "run solve.py" in hint_text
+        facts = [fact.description for fact in node_store.list_facts(connection, project_id)]
+    assert any("blocked on the dynamic instance" in fact for fact in facts)
 
 
 def test_undelivered_injection_is_idempotent_across_ticks(harness):
@@ -151,7 +138,7 @@ def test_undelivered_injection_is_idempotent_across_ticks(harness):
     challenge, project_id, session_id = _live_receiver_seat(harness, run)
     _insert_recon(
         harness, run, challenge, session_id,
-        report={"member": "topaz", "knowledge": ["one durable finding"]},
+        text="one durable finding",
     )
 
     harness.service._check_message_delivery(run)
@@ -160,8 +147,8 @@ def test_undelivered_injection_is_idempotent_across_ticks(harness):
 
     assert len(_events(harness.store, run["id"], "competition.message_undelivered")) == 1
     with harness.db.connect() as connection:
-        hints = graph_store.list_hints(connection, project_id)
-    assert sum("one durable finding" in h.content for h in hints) == 1
+        facts = [fact.description for fact in node_store.list_facts(connection, project_id)]
+    assert sum("one durable finding" in fact for fact in facts) == 1
 
 
 def test_fresh_recon_within_window_is_not_flagged(harness):
@@ -170,7 +157,7 @@ def test_fresh_recon_within_window_is_not_flagged(harness):
     harness.service._message_delivery_window = 300
     _insert_recon(
         harness, run, challenge, session_id,
-        report={"member": "topaz", "knowledge": ["too fresh to strand"]},
+        text="too fresh to strand",
         age_seconds=5,
     )
 
@@ -178,8 +165,11 @@ def test_fresh_recon_within_window_is_not_flagged(harness):
 
     assert _events(harness.store, run["id"], "competition.message_undelivered") == []
     with harness.db.connect() as connection:
-        hints = graph_store.list_hints(connection, project_id)
-    assert hints == []
+        facts = [
+            fact for fact in node_store.list_facts(connection, project_id)
+            if fact.id not in ("origin", "goal")
+        ]
+    assert facts == []
 
 
 def test_recon_for_released_seat_is_not_flagged(harness):
@@ -192,15 +182,18 @@ def test_recon_for_released_seat_is_not_flagged(harness):
         )
     _insert_recon(
         harness, run, challenge, session_id,
-        report={"member": "topaz", "knowledge": ["stale direction"]},
+        text="stale direction",
     )
 
     harness.service._check_message_delivery(run)
 
     assert _events(harness.store, run["id"], "competition.message_undelivered") == []
     with harness.db.connect() as connection:
-        hints = graph_store.list_hints(connection, project_id)
-    assert hints == []
+        facts = [
+            fact for fact in node_store.list_facts(connection, project_id)
+            if fact.id not in ("origin", "goal")
+        ]
+    assert facts == []
 
 
 def test_cursor_advance_reports_message_consumed(harness):
@@ -208,7 +201,7 @@ def test_cursor_advance_reports_message_consumed(harness):
     challenge, _project_id, session_id = _live_receiver_seat(harness, run)
     sequence = _insert_recon(
         harness, run, challenge, session_id,
-        report={"member": "topaz", "knowledge": ["eventually consumed"]},
+        text="eventually consumed",
     )
 
     harness.service._check_message_delivery(run)

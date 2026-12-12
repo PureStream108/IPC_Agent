@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -157,7 +156,7 @@ def test_long_job_exemption_and_fact_growth(planning):
     assert service.store.challenges(run["id"])[0]["metadata"]["idle_plans"] == 0
 
 
-def test_ledger_concurrent_seq_and_report_idempotency(planning):
+def test_ledger_concurrent_seq(planning):
     service, run, challenge, seat, iid = planning
     with ThreadPoolExecutor(max_workers=4) as pool:
         plans = list(
@@ -173,19 +172,19 @@ def test_ledger_concurrent_seq_and_report_idempotency(planning):
             )
         )
     assert sorted(p["seq"] for p in plans) == list(range(1, 13))
-    report = SimpleNamespace(id="r1", progress="diagnosis", directions=["a", "b"])
-    service.store.record_member_report(seat, report, task_id="report-task")
-    service.store.record_member_report(seat, report, task_id="report-task")
-    assert service.store.recent_plans(challenge["id"])[0]["seq"] == 13
+    assert service.store.recent_plans(challenge["id"])[0]["seq"] == 12
 
 
-def test_report_then_finish_counts_once_and_next_task_sees_plan(planning):
+def test_plan_then_finish_counts_once_and_next_task_sees_plan(planning):
     service, run, challenge, seat, iid = planning
-    task = service.store.begin_plan_task(seat, "report-task", iid)
-    service.store.record_member_report(
-        seat,
-        SimpleNamespace(id="report1", progress="stuck", directions=["new direction"]),
-        task_id=task["task_id"],
+    task = service.store.begin_plan_task(seat, "plan-task", iid)
+    service.store.append_plan(
+        run["id"],
+        challenge["id"],
+        source="member",
+        member=seat["member"],
+        diagnosis="stuck",
+        directions=["new direction"],
     )
     service._process_plan_events(run)
     service.store.finish_plan_task(seat, task, steps=2)

@@ -207,7 +207,7 @@ def recall_for_project(connection, project_id: str, store, runtime) -> list[dict
         "SELECT id,description FROM facts WHERE project_id=%s ORDER BY created_at DESC,id DESC LIMIT 24",
         (project_id,),
     ).fetchall()[::-1]
-    # A concluded attempt and its report are useful negative query context, not a prohibition.
+    # A concluded attempt is useful negative query context, not a prohibition.
     attempts = connection.execute(
         "SELECT description FROM intents WHERE project_id=%s AND concluded_at IS NOT NULL AND to_fact_id IS NULL ORDER BY created_at DESC LIMIT 12",
         (project_id,),
@@ -240,23 +240,6 @@ def recall_for_project(connection, project_id: str, store, runtime) -> list[dict
                 attempts.append(signal)
             else:
                 facts.append(signal)
-    reports = connection.execute(
-        "SELECT progress,steps_json FROM reports WHERE project_id=%s ORDER BY created_at DESC LIMIT 8",
-        (project_id,),
-    ).fetchall()
-    for report in reports:
-        negative = " ".join(
-            [
-                str(report.get("progress") or ""),
-                *[str(x) for x in (report.get("steps_json") or [])[-6:]],
-            ]
-        )[:1800]
-        if re.search(
-            r"失败|否证|排除|未复现|不成立|failed|disprov|rejected|no result",
-            negative,
-            re.I,
-        ):
-            attempts.append({"description": negative})
     return recall_methods(
         {"project_id": project_id, "metadata": project},
         store=store,

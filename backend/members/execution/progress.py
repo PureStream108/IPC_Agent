@@ -6,6 +6,7 @@ import time
 
 from backend.blackboard import edge_store
 from backend.core.validation import InputValidationError
+from backend.foundation import store as foundation_store
 from backend.members.execution.support import (
     MEMBER_RESTORE_BUDGET,
     _recovery_logger,
@@ -22,6 +23,26 @@ class MemberProgressMixin:
     def _claim(self, project_id, intent_id) -> bool:
         if self.deps.lease_owner is None:
             self.deps.lease_owner = self.name
+        if self._foundation_project(project_id):
+            with self.deps.db.connect() as conn:
+                token = foundation_store.adopt_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    self.name,
+                    lease_owner=self.deps.lease_owner,
+                ) or foundation_store.claim_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    self.name,
+                    lease_owner=self.deps.lease_owner,
+                    timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
+                )
+            if token:
+                self.deps.lease_token = token
+                return True
+            return False
         with self.deps.db.connect() as conn:
             token = edge_store.claim_intent(
                 conn,
@@ -48,6 +69,17 @@ class MemberProgressMixin:
         worker may have reclaimed the intent.
         """
 
+        if self._foundation_project(project_id):
+            with self.deps.db.connect() as conn:
+                renewed = foundation_store.heartbeat_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    lease_owner=self.deps.lease_owner or self.name,
+                    lease_token=self.deps.lease_token or "",
+                    timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
+                )
+            return bool(renewed)
         try:
             with self.deps.db.connect() as conn:
                 row = edge_store.get_intent(conn, project_id, intent_id)
@@ -76,6 +108,17 @@ class MemberProgressMixin:
         return False
 
     def _release(self, project_id, intent_id):
+        if self._foundation_project(project_id):
+            with self.deps.db.connect() as conn:
+                foundation_store.release_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    lease_owner=self.deps.lease_owner or self.name,
+                    lease_token=self.deps.lease_token or "",
+                )
+            self.deps.lease_token = None
+            return
         with self.deps.db.connect() as conn:
             row = edge_store.get_intent(conn, project_id, intent_id)
             if row is not None and row["to_fact_id"] is None and row["worker"] == self.name:

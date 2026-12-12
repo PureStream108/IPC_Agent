@@ -22,12 +22,6 @@ def export_yaml(detail: ProjectDetail) -> str:
              "creator": i.creator, "worker": i.worker}
             for i in detail.intents
         ]
-    if detail.reports:
-        data["reports"] = [
-            {"member": r.member, "difficulty": r.difficulty, "progress": r.progress,
-             "directions": r.directions, "knowledge": r.knowledge}
-            for r in detail.reports
-        ]
     return yaml.dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
 
@@ -56,12 +50,6 @@ def build_timeline(detail: ProjectDetail) -> list[dict]:
             else:
                 events.append({"ts": i.concluded_at, "kind": "intent_concluded",
                                "label": i.id, "detail": facts_by_id.get(i.to, ""), "order": 3})
-
-    events.extend(
-        {"ts": r.created_at, "kind": "difficulty_report",
-         "label": r.member, "detail": f"{r.difficulty}: {r.progress}", "order": 2}
-        for r in detail.reports
-    )
 
     if p.wp_path:
         events.append({"ts": p.updated_at, "kind": "wp_written", "label": p.wp_path, "detail": "", "order": 4})

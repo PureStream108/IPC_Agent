@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.api.deps import get_state
 from backend.blackboard import graph_store
+from backend.foundation.runtime import engine_for
 from backend.core.state import AppState
 from backend.platform.adapter import PlatformAdapter
 from backend.platform.errors import PlatformError
@@ -111,6 +112,7 @@ def import_challenges(body: ImportRequest, state: AppState = _GET_STATE_DEPENDEN
                     challenge.category,
                     external_id=challenge.external_id,
                     platform=body.mapping.platform,
+                    engine=engine_for(state.config),
                 )
                 created_project_ids.append(project_id)
                 attachment_dir = state.attachments_dir(project_id)

@@ -62,7 +62,7 @@ class Orchestrator(
         member_workers = max_workers or max(
             4,
             state.config.limits.max_concurrent_tasks
-            * state.config.runtime.max_members_per_report,
+            * state.config.runtime.max_members_per_challenge,
         )
         self.executor = ThreadPoolExecutor(
             max_workers=member_workers,
@@ -99,6 +99,13 @@ class Orchestrator(
         self._legacy_block_next_log: dict[tuple[str, str, str], float] = {}
         self._legacy_block_emitted_counts: dict[tuple[str, str, str], int] = {}
         self._pentest_upgrades: dict[str, datetime] = {}
+        # LLM planning (planner + goals merged into Diamond): per-project
+        # debounce/heartbeat/failure state and the background rounds.
+        self._pentest_plan_state: dict[str, dict] = {}
+        self._pentest_plan_futures: dict[str, Any] = {}
+        self._plan_executor = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="ipc-plan"
+        )
         # Set once the hosting run has finished and the pentest side has been
         # drained; from then on the pentest tick is a no-op.
         self._pentest_finished = False
@@ -135,6 +142,12 @@ class Orchestrator(
             self._loop_thread.join()
 
         self.startup_executor.shutdown(wait=True, cancel_futures=True)
+        # A planning round is one bounded model call; do not wait for it, but
+        # never leave the pool alive after the scheduler is gone. Tests build a
+        # partial Orchestrator, so the lookup stays defensive.
+        plan_executor = getattr(self, "_plan_executor", None)
+        if plan_executor is not None:
+            plan_executor.shutdown(wait=False, cancel_futures=True)
         self._stop_members()
         self.executor.shutdown(wait=True, cancel_futures=True)
         with self._lock:

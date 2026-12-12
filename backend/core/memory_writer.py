@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 from backend.blackboard import graph_store
-from backend.blackboard.models import Fact, ProjectMeta, Report
+from backend.blackboard.models import Fact, ProjectMeta
 from backend.memory.memory_seed import FORBIDDEN_MARKERS, load_seed_entries
 from backend.memory.memory_store import MemoryStore
 
@@ -69,7 +69,7 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 # Residual identifiers are checked on raw text that was not produced by the
-# curated technique library (report directions). Anything still shaped like an
+# curated technique library (method wording). Anything still shaped like an
 # address, URL, filesystem path, task id or hash is dropped instead of stored.
 _IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b"),
@@ -549,8 +549,7 @@ def _variant_fragments(
     return fragments
 
 
-
-def _evidence_chunks(facts: list[Fact], reports: list[Report]) -> list[str]:
+def _evidence_chunks(facts: list[Fact]) -> list[str]:
     chunks: list[str] = []
     budget = MAX_EVIDENCE_CHARS
     for fact in facts:
@@ -563,37 +562,7 @@ def _evidence_chunks(facts: list[Fact], reports: list[Report]) -> list[str]:
         budget -= len(text)
         if budget <= 0:
             return chunks
-    for report in reports:
-        candidates = [getattr(report, "progress", "")]
-        candidates.extend(getattr(report, "knowledge", []) or [])
-        for raw in candidates:
-            text = " ".join(str(raw or "").split())[:MAX_FACT_CHARS]
-            if text and not _is_boilerplate(text):
-                chunks.append(text)
     return chunks
-
-
-def _directions(reports: list[Report], project: ProjectMeta) -> list[str]:
-    directions: list[str] = []
-    title = getattr(project, "title", None)
-    external_id = getattr(project, "external_id", None)
-    for report in reports:
-        for raw in getattr(report, "directions", []) or []:
-            text = " ".join(str(raw or "").split())
-            if not text or _is_boilerplate(text):
-                continue
-            # A direction that names a host, path, hash or task id is advice
-            # about one instance, not reusable knowledge: drop it entirely
-            # instead of storing a redacted-but-useless sentence.
-            if _leaks_identity(text, project=project):
-                continue
-            if _has_residual_identity(text):
-                continue
-            cleaned = generalize(text, title=title, external_id=external_id)
-            if len(cleaned) < 16 or _has_residual_identity(cleaned):
-                continue
-            directions.append(_clip(cleaned, MAX_DIRECTION_CHARS))
-    return _unique(directions)[:4]
 
 
 def _leaks_identity(*texts: str, project: ProjectMeta) -> bool:
@@ -615,7 +584,6 @@ def _short_phrase(phrase: str) -> str:
 def distil_memories(
     project: ProjectMeta,
     facts: list[Fact],
-    reports: list[Report],
 ) -> list[dict]:
     """Turn one finished project into reusable, de-identified memories.
 
@@ -626,7 +594,7 @@ def distil_memories(
     """
 
     entries: list[dict] = []
-    chunks = _evidence_chunks(facts, reports)
+    chunks = _evidence_chunks(facts)
     techniques = detect_techniques(chunks)
     if techniques:
         evidence_text = "\n".join(chunks)
@@ -686,19 +654,6 @@ def distil_memories(
                 }
             )
 
-    directions = _directions(reports, project)
-    if directions:
-        title = f"{project.category}：下次提前尝试的方向"
-        content = _clip_content("；".join(directions), MAX_CONTENT_CHARS)
-        if not _leaks_identity(title, content, project=project):
-            entries.append(
-                {
-                    "category": "lessons",
-                    "title": title,
-                    "content": content,
-                    "tags": _unique([project.category, "lessons"])[:MAX_TAGS],
-                }
-            )
     return entries
 
 
@@ -725,7 +680,7 @@ def write_memory(
     """Distil a finished project into reusable memories.
 
     The output is deliberately thin: one generic attack chain with a method
-    paragraph, and the directions worth trying earlier next time. Detailed
+    paragraph. Detailed
     transcripts, payloads and the flag stay in the project artifacts, where
     they belong. Identical content is never stored twice.
     """
@@ -741,7 +696,7 @@ def write_memory(
         raise RuntimeError(f"project {project_id} not found")
 
     written = []
-    for entry in distil_memories(detail.project, detail.facts, detail.reports):
+    for entry in distil_memories(detail.project, detail.facts):
         if _content_seen(memory, entry["category"], entry["content"]):
             continue
         written.append(

@@ -820,8 +820,13 @@ def test_platform_import_supports_ret2shell_platform(api_client, monkeypatch):
     item = imported.json()["imported"][0]
     assert item["category"] == "pwn"
     with api_client.app.state.ipc.db.connect() as conn:
-        facts = {f.id: f.description for f in graph_store.project_detail(conn, item["project_id"]).facts}
-        assert "nc target 1337" in facts.get("origin", "")
+        from backend.foundation import store as foundation_store
+
+        contract, _items = foundation_store.current_contract(conn, item["project_id"])
+        row = graph_store.get_project_row(conn, item["project_id"])
+        assert row["engine"] == "foundation"
+        assert contract is not None
+        assert "nc target 1337" in (contract.scope or "")
         graph_store.set_flag(conn, item["project_id"], "flag{r2s}")
         graph_store.set_status(conn, item["project_id"], "completed")
     flag_response = api_client.get(f"/api/flags/{item['project_id']}")

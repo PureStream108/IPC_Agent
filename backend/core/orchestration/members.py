@@ -22,7 +22,6 @@ from backend.core.orchestration.support import (
 )
 from backend.members.base_member import MemberDeps
 from backend.members.factory import create_member
-from backend.sandbox.errors import SandboxStartupError
 
 
 class MemberCoordinationMixin:
@@ -121,76 +120,6 @@ class MemberCoordinationMixin:
             except Exception:
                 _recovery_logger.debug("curator tick failed", exc_info=True)
 
-    def handle_report(self, project_id: str, report) -> None:
-        if self.lifecycle.status(project_id) != "running":
-            return
-        receipts = self._publish_competition_recon(
-            project_id,
-            report.member,
-            event_id=f"report:{report.id}",
-            payload={
-                "kind": "difficulty_report",
-                "report": report.model_dump(mode="json")
-                if hasattr(report, "model_dump") else str(report),
-            },
-        )
-        self._broadcast_bump(project_id, report, delivered={item["receiver"] for item in receipts})
-        if self._competition_project(project_id):
-            return
-        available_slots = max(
-            0,
-            self.state.config.runtime.max_members_per_report - self._project_running_future_count(project_id),
-        )
-        assignments = self.diamond.decide_reinforcements(
-            project_id,
-            report,
-            available_slots=available_slots,
-        )
-        category = self._category(project_id)
-        for a in assignments:
-            try:
-                self._launch_member(project_id, a.member, a.intent_id, category, a.is_initial)
-            except SandboxStartupError as exc:
-                self._mark_project_startup_failure(
-                    project_id,
-                    exc,
-                    event="project_sandbox_start_failed",
-                )
-                return
-
-    def _broadcast_bump(self, project_id: str, report, *, delivered=()) -> None:
-        insights = self._format_report_bump(report)
-        with self._lock:
-            members = list(self._members.get(project_id, {}).values())
-        bumped: list[str] = []
-        for member in members:
-            if member.name == report.member or member.name in delivered:
-                continue
-            member.bump(insights)
-            bumped.append(member.name)
-        if bumped:
-            self.state.logger.project(
-                "member_bump_broadcast",
-                project_id,
-                source=report.member,
-                targets=bumped,
-                difficulty=report.difficulty,
-            )
-
-    def _format_report_bump(self, report) -> str:
-        parts = [
-            f"{report.member} reports difficulty={report.difficulty}.",
-            f"Progress: {report.progress}",
-        ]
-        if report.steps:
-            parts.append("Tried:\n" + "\n".join(f"- {step}" for step in report.steps[:6]))
-        if report.directions:
-            parts.append("Suggested next directions:\n" + "\n".join(f"- {direction}" for direction in report.directions[:6]))
-        if report.knowledge:
-            parts.append("Knowledge/evidence: " + ", ".join(report.knowledge[:10]))
-        parts.append("Use this to switch angle; avoid repeating the same action signature or exploit class.")
-        return "\n\n".join(parts)
-
     def _publish_competition_recon(
         self,
         project_id: str,
@@ -200,7 +129,7 @@ class MemberCoordinationMixin:
         payload: dict[str, Any],
         receiver_member: str | None = None,
     ) -> list[dict]:
-        """Bridge durable Member reports into the same-challenge PUB/SUB path."""
+        """Bridge durable Member messages into the same-challenge PUB/SUB path."""
         from backend.competition.collaboration import publish_to_project
 
         data = dict(payload)
@@ -541,11 +470,6 @@ class MemberCoordinationMixin:
                 mcps=self.state.mcps,
                 registry=self.state.registry,
                 memory=self.state.memory,
-                eval_interval=self.state.config.runtime.eval_interval_steps,
-                max_steps=self.state.config.runtime.max_member_steps,
-                max_actions_per_task=self.state.config.runtime.max_member_actions_per_task,
-                continuous=self._competition_project(project_id),
-                on_report=self.handle_report,
                 on_fact=self._broadcast_fact,
                 evidence_dir=self.state.projects_dir / project_id / "evidence",
                 on_state=(
@@ -628,6 +552,19 @@ class MemberCoordinationMixin:
         lease_owner = (
             f"{self.state.instance_id}:{member_name}:{intent_id}:{uuid.uuid4().hex[:10]}"
         )
+        if self._foundation_project(project_id):
+            from backend.foundation import store as foundation_store
+
+            with self.state.db.connect() as conn:
+                token = foundation_store.claim_work(
+                    conn,
+                    project_id,
+                    intent_id,
+                    member_name,
+                    lease_owner=lease_owner,
+                    timeout=self.state.config.runtime.intent_timeout,
+                )
+            return (lease_owner, token) if token else None
         with self.state.db.connect() as conn:
             lease_token = edge_store.claim_intent(
                 conn,
@@ -678,6 +615,18 @@ class MemberCoordinationMixin:
             current = self._intent_leases.get((project_id, intent_id))
             if current is not None and current.token == lease_token:
                 self._intent_leases.pop((project_id, intent_id), None)
+        if self._foundation_project(project_id):
+            from backend.foundation import store as foundation_store
+
+            with self.state.db.connect() as connection:
+                foundation_store.release_work(
+                    connection,
+                    project_id,
+                    intent_id,
+                    lease_owner=lease_owner,
+                    lease_token=lease_token,
+                )
+            return
         with self.state.db.connect() as connection:
             edge_store.release_intent(
                 connection,

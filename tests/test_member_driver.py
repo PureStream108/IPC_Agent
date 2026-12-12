@@ -27,16 +27,14 @@ def deps(tmp_path):
     mcps.register(build_memory_mcp(mem))
     sb = LocalSandbox("test", tmp_path / "ws")
     sb.start()
-    reports = []
     flags = []
     d = MemberDeps(
         db=db, logger=IPCLogger(tmp_path / "logs", enabled=True), sandbox=sb,
-        mcps=mcps, registry=reg, memory=mem, eval_interval=7, max_steps=20,
-        on_report=lambda pid, r: reports.append(r),
+        mcps=mcps, registry=reg, memory=mem,
         on_flag=lambda pid: flags.append(pid),
         expected_flag="flag{test}",
     )
-    return db, d, reports, flags
+    return db, d, flags
 
 
 def _project(db, title="T"):
@@ -49,8 +47,6 @@ def _project(db, title="T"):
 EQUIVALENCE_SCRIPT = [
     {"action": "bash", "command": "echo recon"},
     {"action": "intent", "from": ["origin"], "description": "probe the login form"},
-    {"action": "report", "progress": "found a login form", "difficulty": "medium",
-     "steps": ["recon"], "directions": ["try sqli"], "knowledge": ["web"]},
     {"action": "conclude", "description": "login form confirmed present"},
 ]
 
@@ -66,16 +62,11 @@ def _graph_snapshot(db, pid):
             )
             for intent in edge_store.list_intents(conn, pid)
         ]
-        reports = [
-            (r.member, r.progress, r.difficulty, tuple(r.steps), tuple(r.directions),
-             tuple(r.knowledge))
-            for r in graph_store.list_reports(conn, pid)
-        ]
-    return sorted(facts.values()), sorted(intents), sorted(reports)
+    return sorted(facts.values()), sorted(intents)
 
 
 def test_standalone_member_runs_the_streaming_driver(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     member = create_member(
         MemberConfig(name="jade", api_format="mock"),
@@ -99,7 +90,7 @@ def test_standalone_member_runs_the_streaming_driver(deps):
 
 
 def test_streaming_and_legacy_drivers_leave_identical_graph_writes(deps, monkeypatch):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid_stream, iid_stream = _project(db, "stream")
     member = create_member(
         MemberConfig(name="jade", api_format="mock"), d, script=EQUIVALENCE_SCRIPT
@@ -120,7 +111,7 @@ def test_streaming_and_legacy_drivers_leave_identical_graph_writes(deps, monkeyp
 
 
 def test_legacy_fallback_is_observable_and_has_a_durable_mailbox(deps, monkeypatch):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     monkeypatch.setattr(base_member, "MEMBER_LEGACY_DRIVER", True)
     pid, iid = _project(db)
     member = create_member(
@@ -145,7 +136,7 @@ def test_legacy_fallback_is_observable_and_has_a_durable_mailbox(deps, monkeypat
 
 
 def test_adapter_without_turn_surface_falls_back_to_legacy(deps):
-    db, d, _reports, _flags = deps
+    db, d, flags = deps
     pid, iid = _project(db)
     member = create_member(MemberConfig(name="jade", api_format="mock"), d)
 

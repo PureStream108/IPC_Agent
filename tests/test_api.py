@@ -33,7 +33,10 @@ def test_create_and_get_project(client):
     detail = r.json()
     pid = detail["project"]["id"]
     assert detail["project"]["category"] == "web"
-    assert {f["id"] for f in detail["facts"]} == {"origin", "goal"}
+    assert detail["facts"] == [], "new projects must not write blackboard facts"
+    assert detail["foundation"]["engine"] == "foundation"
+    assert [item["key"] for item in detail["foundation"]["items"]] == ["flag"]
+    assert detail["foundation"]["policy"] == "verified_flag"
     assert {a["name"] for a in detail["agents"]} == {"ipc", "diamond"}
 
     r2 = client.get(f"/projects/{pid}")
@@ -130,8 +133,28 @@ def test_start_returns_before_slow_sandbox_bootstrap(client, monkeypatch):
     assert stopped.json()["detail"]["control"].endswith("/stop")
 
 
+def _legacy_project(client, title="Legacy", category="crypto"):
+    """Blackboard endpoints serve the legacy engine; new projects are foundation."""
+
+    state = client.app.state.ipc
+    with state.db.connect() as conn:
+        return graph_store.create_project(conn, title, "o", "g", category, engine="legacy")
+
+
+def test_foundation_projects_reject_blackboard_writes(client):
+    pid = client.post(
+        "/projects", json={"title": "F", "origin": "o", "goal": "g", "category": "web"}
+    ).json()["project"]["id"]
+    response = client.post(
+        f"/projects/{pid}/intents",
+        json={"from": ["origin"], "description": "x", "creator": "diamond"},
+    )
+    assert response.status_code == 409
+    assert "acceptance contract" in response.json()["detail"]
+
+
 def test_intent_protocol_flow(client):
-    pid = client.post("/projects", json={"title": "A", "origin": "o", "goal": "g", "category": "crypto"}).json()["project"]["id"]
+    pid = _legacy_project(client, "A")
     r = client.post(f"/projects/{pid}/intents", json={"from": ["origin"], "description": "factor n", "creator": "diamond"})
     assert r.status_code == 201
     iid = r.json()["id"]
@@ -145,10 +168,7 @@ def test_intent_protocol_flow(client):
 
 
 def test_unclaimed_intent_cannot_be_concluded_without_a_lease(client):
-    pid = client.post(
-        "/projects",
-        json={"title": "Fence", "origin": "o", "goal": "g", "category": "crypto"},
-    ).json()["project"]["id"]
+    pid = _legacy_project(client, "Fence")
     intent = client.post(
         f"/projects/{pid}/intents",
         json={"from": ["origin"], "description": "factor n", "creator": "diamond"},
@@ -300,21 +320,16 @@ def test_delete_project_preserves_derived_logs(client):
     assert export.read_text(encoding="utf-8") == exported_text
 
 
-def test_report_submission(client):
+def test_report_endpoint_is_gone(client):
     pid = client.post("/projects", json={"title": "A", "origin": "o", "goal": "g", "category": "web"}).json()["project"]["id"]
     r = client.post(f"/projects/{pid}/reports", json={
         "member": "aventurine", "progress": "found login", "difficulty": "high",
-        "steps": ["recon", "found /admin"], "directions": ["try sqli", "try ssti"],
-        "knowledge": ["sqli"],
     })
-    assert r.status_code == 201
-    assert r.json()["difficulty"] == "high"
-    detail = client.get(f"/projects/{pid}").json()
-    assert any(link["src"] == "aventurine" and link["dst"] == "diamond" for link in detail["agent_links"])
+    assert r.status_code == 404
 
 
 def test_complete_marks_flag(client):
-    pid = client.post("/projects", json={"title": "A", "origin": "o", "goal": "g", "category": "web"}).json()["project"]["id"]
+    pid = _legacy_project(client, "A", "web")
     fid = client.post(f"/projects/{pid}/intents", json={"from": ["origin"], "description": "x", "creator": "diamond"}).json()
     client.post(f"/projects/{pid}/intents/{fid['id']}/heartbeat", json={"worker": "aventurine"})
     fact = client.post(f"/projects/{pid}/intents/{fid['id']}/conclude", json={"worker": "aventurine", "description": "rce achieved"}).json()["fact"]
@@ -327,10 +342,7 @@ def test_complete_marks_flag(client):
 
 
 def test_complete_same_flag_is_idempotent(client):
-    pid = client.post(
-        "/projects",
-        json={"title": "Idempotent", "origin": "o", "goal": "g", "category": "web"},
-    ).json()["project"]["id"]
+    pid = _legacy_project(client, "Idempotent", "web")
     intent = client.post(
         f"/projects/{pid}/intents",
         json={"from": ["origin"], "description": "find flag", "creator": "diamond"},
@@ -373,10 +385,7 @@ def test_complete_same_flag_is_idempotent(client):
 
 
 def test_complete_different_flag_is_conflict(client):
-    pid = client.post(
-        "/projects",
-        json={"title": "Conflict", "origin": "o", "goal": "g", "category": "web"},
-    ).json()["project"]["id"]
+    pid = _legacy_project(client, "Conflict", "web")
     intent = client.post(
         f"/projects/{pid}/intents",
         json={"from": ["origin"], "description": "find flag", "creator": "diamond"},

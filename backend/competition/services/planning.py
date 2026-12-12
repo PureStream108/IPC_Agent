@@ -33,7 +33,7 @@ class CompetitionPlanningMixin:
             with self.state.db.connect() as conn:
                 events = conn.execute(
                     """SELECT * FROM competition_run_events WHERE run_id=%s AND event_id>%s
-                       AND kind IN ('member_task_finished','plan.reported','assignment.plan_released')
+                       AND kind IN ('member_task_finished','assignment.plan_released')
                        AND payload->>'challenge_id'=%s ORDER BY event_id LIMIT 200""",
                     (run["id"], cursor, challenge["id"]),
                 ).fetchall()

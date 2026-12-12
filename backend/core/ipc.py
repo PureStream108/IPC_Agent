@@ -74,6 +74,13 @@ def assert_flag_compatible(connection, project_id: str, flag: str) -> dict:
     return project
 
 
+def _project_engine(connection, project_id: str) -> str:
+    row = connection.execute(
+        "SELECT engine FROM projects WHERE id = %s", (project_id,)
+    ).fetchone()
+    return str((row or {}).get("engine") or "legacy")
+
+
 def verify_flag(db, project_id: str) -> dict:
     """Verify the durable solve evidence without depending on post-processing."""
 
@@ -83,6 +90,10 @@ def verify_flag(db, project_id: str) -> dict:
         if row is None:
             return {"ok": False, "reasons": ["project not found"]}
         flag = str(row["flag"] or "").strip()
+        if _project_engine(connection, project_id) == "foundation":
+            if not flag:
+                return {"ok": False, "flag": None, "reasons": ["no flag recorded"]}
+            return {"ok": True, "flag": flag, "reasons": []}
         has_goal_edge = connection.execute(
             "SELECT 1 FROM intents WHERE project_id = %s AND to_fact_id = 'goal'",
             (project_id,),
@@ -110,12 +121,14 @@ def accept_verified_flag(
     existing_flag = str(project["flag"] or "").strip()
     if project["status"] == "solved" and not existing_flag:
         raise ValueError("project is solved without a verified flag")
-    has_goal_edge = connection.execute(
-        "SELECT 1 FROM intents WHERE project_id = %s AND to_fact_id = 'goal'",
-        (project_id,),
-    ).fetchone()
-    if has_goal_edge is None:
-        raise ValueError("cannot verify flag without a completion edge")
+    foundation = _project_engine(connection, project_id) == "foundation"
+    if not foundation:
+        has_goal_edge = connection.execute(
+            "SELECT 1 FROM intents WHERE project_id = %s AND to_fact_id = 'goal'",
+            (project_id,),
+        ).fetchone()
+        if has_goal_edge is None:
+            raise ValueError("cannot verify flag without a completion edge")
     key = hashlib.sha256(f"{project_id}\0{normalized}".encode()).hexdigest()
     now = utcnow()
     connection.execute(
@@ -132,6 +145,31 @@ def accept_verified_flag(
         (project_id, flag, normalized, source, evidence_artifact, key, now, now),
     )
     supersede_pending_flags(connection, project_id)
+    if foundation:
+        from backend.foundation import ledger
+        from backend.foundation.completion import close
+
+        ledger.flag_accepted(
+            connection,
+            project_id,
+            candidate=normalized,
+            source=source,
+            evidence_artifact=evidence_artifact,
+        )
+        connection.execute(
+            "UPDATE projects SET flag = %s, flag_verified_at = COALESCE(flag_verified_at, %s), "
+            "updated_at = %s WHERE id = %s",
+            (normalized, now, now, project_id),
+        )
+        closed = close(connection, project_id)
+        return {
+            "ok": True,
+            "flag": normalized,
+            "verified_at": project["flag_verified_at"] or now,
+            "idempotency_key": key,
+            "mode": "verified" if closed.get("closed") else "pending_review",
+            "verdict": closed.get("verdict"),
+        }
     connection.execute(
         """
         UPDATE projects

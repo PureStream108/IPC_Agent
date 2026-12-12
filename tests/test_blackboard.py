@@ -95,24 +95,37 @@ def test_expire_workers_releases_stale_claims(db):
         assert row["worker"] is None
 
 
-def test_agents_links_reports_overlay(db):
+def test_agents_and_links_overlay(db):
     with db.connect() as conn:
         pid = graph_store.create_project(conn, "T", "o", "g", "web")
         graph_store.add_agent(conn, pid, "aventurine", "member", state="active", start_fact_id="origin")
         graph_store.add_link(conn, pid, "ipc", "diamond", "start")
         graph_store.add_link(conn, pid, "diamond", "aventurine", "assign")
-        graph_store.create_report(
-            conn, pid, "aventurine", "halfway", "high", "origin",
-            ["step1", "step2"], ["try sqli"], ["sql injection"],
-        )
     with db.connect() as conn:
         detail = graph_store.project_detail(conn, pid)
     assert "aventurine" in {a.name for a in detail.agents}
     assert len(detail.agent_links) == 2
-    assert detail.reports[0].difficulty == "high"
-    assert detail.reports[0].steps == ["step1", "step2"]
     with db.connect() as conn:
         assert graph_store.active_member_names(conn, pid) == ["aventurine"]
+
+
+def test_report_link_migration_preserves_project_detail(db):
+    from alembic import command
+    from alembic.config import Config
+    from psycopg.errors import CheckViolation
+
+    config = Config("alembic.ini")
+    command.downgrade(config, "20261210_0022")
+    with db.connect() as conn:
+        pid = graph_store.create_project(conn, "T", "o", "g", "web")
+        graph_store.add_link(conn, pid, "diamond", "aventurine", "assign")
+        graph_store.add_link(conn, pid, "diamond", "aventurine", "report")
+    command.upgrade(config, "head")
+    with db.connect() as conn:
+        detail = graph_store.project_detail(conn, pid)
+    assert [link.kind for link in detail.agent_links] == ["assign"]
+    with pytest.raises(CheckViolation), db.connect() as conn:
+        graph_store.add_link(conn, pid, "diamond", "aventurine", "report")
 
 
 def test_project_summary_counts(db):

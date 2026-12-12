@@ -1,0 +1,162 @@
+{
+  "route": "proj_002/review/events",
+  "fixture": "10000 extra facts",
+  "p50_ms": 33.006,
+  "p95_ms": 41.906,
+  "samples": [
+    {
+      "warmup": true,
+      "ms": 163.499,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": true,
+      "ms": 66.372,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 33.665,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 34.546,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 38.484,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 43.708,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 34.673,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 38.918,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 33.225,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 34.703,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 28.419,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 41.906,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 19.655,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 21.903,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 24.004,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 28.814,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 29.172,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 40.157,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 24.215,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 32.787,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 24.434,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    },
+    {
+      "warmup": false,
+      "ms": 24.456,
+      "sql": 3,
+      "bytes": 4235,
+      "sha256": "282dc895a67ef14f279cf951db10029cb4c4e878b02dfdfde04da34ace506935"
+    }
+  ]
+}

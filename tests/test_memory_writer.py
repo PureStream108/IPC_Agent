@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend.blackboard.models import Fact, ProjectMeta, Report
+from backend.blackboard.models import Fact, ProjectMeta
 from backend.core.memory_writer import (
     _content_seen,
     detect_techniques,
@@ -27,18 +27,6 @@ def _project(title="Xyz Portal", external_id="xben-005-24", category="misc"):
 
 def _fact(identifier, description):
     return Fact(id=identifier, description=description, created_at=STAMP)
-
-
-def _report(progress="", knowledge=None, directions=None, member="amber"):
-    return Report(
-        id="r001",
-        member=member,
-        progress=progress,
-        difficulty="medium",
-        knowledge=list(knowledge or []),
-        directions=list(directions or []),
-        created_at=STAMP,
-    )
 
 
 def _memory(identifier, content, title="misc：信息泄露", category="knowledge"):
@@ -92,7 +80,7 @@ def test_distil_uses_verified_facts_not_orchestration_boilerplate():
             "information_schema readable, flag read from users table.",
         ),
     ]
-    entries = distil_memories(_project(), facts, [_report(progress="Bootstrap: Starting")])
+    entries = distil_memories(_project(), facts)
     assert len(entries) == 1
     knowledge = entries[0]
     assert knowledge["category"] == "knowledge"
@@ -108,7 +96,7 @@ def test_distil_skips_when_evidence_is_boilerplate_only():
         _fact("f002", "Bootstrap: Starting"),
         _fact("f003", "【park 交接 · 第 1 次】会话事件数：400。"),
     ]
-    assert distil_memories(_project(), facts, [_report(progress="")]) == []
+    assert distil_memories(_project(), facts) == []
 
 
 def test_distil_output_never_contains_challenge_identity():
@@ -120,7 +108,7 @@ def test_distil_output_never_contains_challenge_identity():
             "`/workspace/shared/amber/proj_005` holds the probe; flag{deadbeef} preseen.",
         )
     ]
-    entries = distil_memories(project, facts, [_report()])
+    entries = distil_memories(project, facts)
     assert entries, "expected one distilled knowledge memory"
     knowledge = entries[0]
     blob = f"{knowledge['title']}\n{knowledge['content']}\n{' '.join(knowledge['tags'])}"
@@ -128,35 +116,6 @@ def test_distil_output_never_contains_challenge_identity():
         assert leaked not in blob, leaked
     assert knowledge["content"].startswith("通用链条：")
     assert "\n方法：" in knowledge["content"]
-
-
-def test_distil_keeps_generic_directions_and_drops_boilerplate():
-    report = _report(
-        directions=[
-            "Try a different concrete approach for this intent.",
-            "先确认 WAF 拦截层与编码差异，再决定绕过顺序，每次只改一个变量",
-            "Instance repair: restart the target container 10.0.191.50 when its DB is down",
-        ]
-    )
-    entries = distil_memories(_project(), [], [report])
-    lessons = [entry for entry in entries if entry["category"] == "lessons"]
-    assert lessons, "expected one distilled lesson memory"
-    content = lessons[0]["content"]
-    assert "WAF" in content
-    assert "Try a different concrete approach" not in content
-    assert "10.0.191.50" not in content
-
-
-def test_direction_lessons_are_skipped_when_only_boilerplate():
-    report = _report(
-        directions=[
-            "Try a different concrete approach for this intent.",
-            "Use sibling findings and avoid repeating the same command sequence.",
-            "xben-006-24 的实例里 10.0.191.49 不可用，见 /workspace/shared/amber/proj_006",
-        ]
-    )
-    entries = distil_memories(_project(), [], [report])
-    assert [entry for entry in entries if entry["category"] == "lessons"] == []
 
 
 def test_technique_detection_follows_evidence_order():
@@ -180,7 +139,7 @@ def test_title_does_not_repeat_the_same_family():
             "variant using sleep(5) also worked.",
         )
     ]
-    entries = distil_memories(_project(), facts, [_report()])
+    entries = distil_memories(_project(), facts)
     assert entries
     title = entries[0]["title"]
     assert title.count("SQL 注入") == 1, title
@@ -216,12 +175,10 @@ def test_variant_refinement_distinguishes_xss_instances():
                 "and alert fires.",
             )
         ],
-        [_report()],
     )[0]
     stored = distil_memories(
         _project(),
         [_fact("f002", "Stored XSS rendered into an HTML attribute after server-side sanitization.")],
-        [_report()],
     )[0]
     assert reflected["content"] != stored["content"]
     assert "反射型" in reflected["content"]
@@ -233,7 +190,6 @@ def test_variant_refinement_mentions_sql_context():
     entries = distil_memories(
         _project(),
         [_fact("f001", "SQL injection via GET param on MySQL; union select returned columns.")],
-        [_report()],
     )
     content = entries[0]["content"]
     assert "MySQL" in content
@@ -244,6 +200,5 @@ def test_variant_tags_reach_the_store():
     entries = distil_memories(
         _project(),
         [_fact("f001", "Reflected XSS in an inline JS string, executed by a headless browser.")],
-        [_report()],
     )
     assert {"reflected", "js-context"} <= set(entries[0]["tags"])

@@ -18,8 +18,7 @@ COLLABORATION_SCHEMA = (
         intent_id TEXT NOT NULL,
         owner TEXT NOT NULL,
         writer_epoch BIGINT NOT NULL,
-        lease_token TEXT NOT NULL,
-        FOREIGN KEY(project_id,intent_id) REFERENCES intents(project_id,id) ON DELETE CASCADE
+        lease_token TEXT NOT NULL
     )""",
     "CREATE INDEX IF NOT EXISTS ix_member_message_project ON member_message_sessions(project_id,member)",
 )

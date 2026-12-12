@@ -9,8 +9,6 @@ from backend.blackboard.models import (
     Broadcast,
     CompleteRequest,
     Intent,
-    Report,
-    ReportRequest,
 )
 from backend.competition.store import CompetitionConflict
 from backend.core.ipc import FlagConflictError, submit_flag_candidate
@@ -36,7 +34,6 @@ def _run_owned_conflict(ownership: dict, action: str, message: str) -> HTTPExcep
     )
 
 
-
 def _revive_local_run(state: AppState, ownership: dict) -> dict | None:
     """Restart the stopped one-challenge local run that owns this Project."""
 
@@ -55,7 +52,6 @@ def _competition_service(state: AppState):
     if service is None:
         raise HTTPException(503, "Competition service is not running")
     return service
-
 
 
 _GET_STATE_DEPENDENCY = Depends(get_state)
@@ -223,6 +219,11 @@ def resume_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
         raise HTTPException(400, "; ".join(errors))
     if state.orchestrator is None:
         raise HTTPException(503, "Orchestrator not running")
+    if str(row["category"]) == "pentest":
+        # Pentest projects are run by the orchestrator itself; wrapping one in a
+        # local competition run would rebuild its seats and re-plan work that is
+        # already on the board.
+        return state.orchestrator.start_project_async(project_id)
     service = _competition_service(state)
     try:
         snapshot = service.start_local(project_id, idempotency_key=f"local:{project_id}")
@@ -240,26 +241,6 @@ def resume_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
     }
 
 
-@router.post("/projects/{project_id}/reports", response_model=Report, status_code=201)
-def submit_report(project_id: str, body: ReportRequest, state: AppState = _GET_STATE_DEPENDENCY):
-    """A Member submits a difficulty report to Diamond (Seed.md 角色联动)."""
-    with state.db.connect() as conn:
-        if graph_store.get_project_row(conn, project_id) is None:
-            raise HTTPException(404, "Project not found")
-        report = graph_store.create_report(
-            conn, project_id, body.member, body.progress, body.difficulty,
-            body.node_id, body.steps, body.directions, body.knowledge,
-        )
-        graph_store.add_link(conn, project_id, body.member, "diamond", "report")
-    state.logger.project(
-        "difficulty_report", project_id, member=body.member,
-        difficulty=body.difficulty, directions=body.directions,
-    )
-    if state.orchestrator is not None:
-        state.orchestrator.handle_report(project_id, report)
-    return report
-
-
 @router.post("/projects/{project_id}/complete", response_model=Intent)
 def complete_project(project_id: str, body: CompleteRequest, state: AppState = _GET_STATE_DEPENDENCY):
     """Mark a flag found (IPC verification entry). Creates the goal edge."""
@@ -267,6 +248,12 @@ def complete_project(project_id: str, body: CompleteRequest, state: AppState = _
         row = graph_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
+        if str(row.get("engine") or "legacy") == "foundation":
+            raise HTTPException(
+                409,
+                "foundation projects accept flags through their work items and "
+                "the platform verdict; the blackboard completion entry is closed",
+            )
         for fid in body.from_:
             if not node_store.fact_exists(conn, project_id, fid):
                 raise HTTPException(404, f"Fact {fid} not found")
