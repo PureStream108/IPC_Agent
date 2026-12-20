@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F28,Q1,T86 -->
+<!-- deep-ptc:project-cards v1 next=R1,F28,Q1,T89 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=85 updated=2026-12-20T11:52:19.475Z -->
+<!-- card id=tasks kind=tasks rev=88 updated=2026-12-20T12:55:42.878Z -->
 
 - **T1** [done] 逐条回答第 4–9 问：Artex 如何组织一次针对某网站的渗透及其自动化实现；自研 agent 框架与 Artex 的 — 追问 4–9 已成稿：面试稿第六章 Q33–Q38，含结论、file:line 依据、追问口径与三条夸张提醒；ARTEX 与 IPC 两侧证据均已抽查。 (12/04)
 - **T2** [done] 判断 GitHub 仓库 Yean-Sec/StrikeAgent_AtkBrain-Flash 在 flag 提交被判 — 核实 StrikeAgent_AtkBrain-Flash：判错后有统计/展示/Supervisor 反制，但去重函数未接线，同一错误值可重复提交。 (12/04)
@@ -92,6 +92,9 @@
 - **T83** [done] 按已确认范围追加清理 tmp、.ruff_cache 和审计文件。 (12/20)
 - **T84** [done] 回答 docker-vendor 是什么，并盘点 SDK 里可删除的临时文件或没必要 push 到 GitHub 的文件 (12/20)
 - **T85** [done] 清理 sdk/ 下确认的三个生成目录（sdk/target、sdk/.venv、sdk/dist），保留 sdk/.ca — 完成 SDK 三个生成目录清理、8 条 -style 及 28 个文件的注释引用清理，并用 359 项 pytest 与 Docker worker-loop 验收复核；19 个 scripts 用途在最终答复逐项说明。 (12/20)
+- **T86** [done] 检查工作区里未被 Git 忽略的测试文件、tmp 文件、测试产出和敏感文件，并给出清楚处置结果。 (12/20)
+- **T87** [done] 说明 PR #9「网关韧性」的实际改动：基于提交 f84f1dd 与合并 0ae3f91 的 diff，讲清行为、配置和 (12/20)
+- **T88** [done] 将 PR #9「网关韧性」（f84f1dd，经 origin/main 0ae3f91）合并到当前检出的 foundat (12/20)
 
 
 ## Implemented features / 已实现功能

@@ -174,8 +174,7 @@ check(!sidebar.filteredProjects().some(p=>p.category==='pentest'), 'CTF workspac
 sidebar.workspaceMode = 'pentest';
 check(sidebar.filteredProjects().map(p=>p.id).join() === 'pentest-1', 'Pentest workspace leaked CTF task');
 check(sidebar.projectStatusGroupCount('solved') === 1, 'completed pentest not counted');
-// The log catalog is metadata-first: counts come from the summary payload and
-// the legacy entries shape is still understood.
+// Log catalog counts come from the summary payload; entry arrays are fetched separately.
 const logHelpers = loadApp(root);
 
 const summaryItem = {
@@ -187,16 +186,17 @@ const summaryItem = {
 };
 check(logHelpers.logKindCount(summaryItem, 'project_log') === 5, 'summary count not used');
 check(logHelpers.logKindCount(summaryItem, 'tool_log') === 0, 'zero kind must report zero');
-check(logHelpers.logEntryCount(summaryItem) === 7, 'entry_count must win over recomputation');
+check(logHelpers.logEntryCount(summaryItem) === 7, 'entry_count must be used for the total');
 check(logHelpers.defaultLogKind(summaryItem) === 'project_log', 'first non-empty kind must win');
 
 const llmOnly = { entry_count: 3, project_log: { count: 0 }, llm_log: { count: 3 }, tool_log: { count: 0 }, memory_log: { count: 0 } };
 check(logHelpers.defaultLogKind(llmOnly) === 'llm_log', 'selection must skip empty kinds');
 check(logHelpers.defaultLogKind({ entry_count: 0 }) === 'project_log', 'empty project falls back');
 
-const legacyItem = { project_log: { entries: [1, 2] }, llm_log: { entries: [] } };
-check(logHelpers.logKindCount(legacyItem, 'project_log') === 2, 'legacy entries shape broken');
-check(logHelpers.logEntryCount(legacyItem) === 2, 'legacy entry total broken');
+const missingCounts = { project_log: { entries: [1, 2] }, llm_log: { entries: [] } };
+check(logHelpers.logKindCount(missingCounts, 'project_log') === 0, 'missing count must default to zero');
+check(logHelpers.logEntryCount(missingCounts) === 0, 'missing entry_count must default to zero');
+check(logHelpers.defaultLogKind(missingCounts) === 'project_log', 'missing counts must select the default kind');
 
 logHelpers.competitions = [
   { id: 'workflow:w1', project_ids: ['a', 'b'] },

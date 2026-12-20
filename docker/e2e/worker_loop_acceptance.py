@@ -100,7 +100,8 @@ def _terminal(view: dict) -> bool:
     workers = view.get("workers") or []
     if len(workers) < 3:
         return False
-    if any(worker.get("display_state") != "waiting_external" for worker in workers):
+    if any(worker.get("display_state") != "waiting_external" or worker.get("turn_active") is not False
+           or worker.get("unread_briefs") != 0 for worker in workers):
         return False
     advisor = view.get("advisor") or {}
     if (advisor.get("by_status") or {}).get("delivered", 0) < 2:
