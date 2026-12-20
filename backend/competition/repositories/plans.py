@@ -8,6 +8,15 @@ from psycopg.types.json import Jsonb
 from backend.competition.repositories.support import CompetitionConflict, new_id
 
 
+SYSTEM_OBSERVATION_KINDS = (
+    "operator_hint",
+    "park_handoff",
+    "recon",
+    "work_proposal",
+    "contract_revised",
+)
+
+
 class PlanRepositoryMixin:
     """Short, serialized ledger transactions and durable task notifications."""
 
@@ -31,14 +40,15 @@ class PlanRepositoryMixin:
         with self.plan_transaction(challenge["run_id"], connection) as conn:
             pid = challenge.get("project_id")
             row = conn.execute(
-                """SELECT (SELECT count(*) FROM facts WHERE project_id=%s) AS facts,
-                   (SELECT count(*) FROM intents WHERE project_id=%s AND to_fact_id IS NOT NULL) AS intents,
+                """SELECT (SELECT count(*) FROM foundation_observations
+                            WHERE project_id=%s AND NOT (kind = ANY(%s))) AS observations,
+                   (SELECT count(*) FROM foundation_work WHERE project_id=%s AND status='done') AS work,
                    (SELECT flag IS NOT NULL AND flag<>'' FROM projects WHERE id=%s) AS flag""",
-                (pid, pid, pid),
+                (pid, list(SYSTEM_OBSERVATION_KINDS), pid, pid),
             ).fetchone()
             return {
-                "facts": int(row["facts"]),
-                "intents": int(row["intents"]),
+                "observations": int(row["observations"]),
+                "work": int(row["work"]),
                 "flags": int(bool(row["flag"])),
             }
 

@@ -1,15 +1,59 @@
 ARG IPC_TASK_BASE=kalilinux/kali-rolling:latest
+
+# The task image installs the backend package, whose internal ipc-sdk
+# dependency is not published to PyPI. Build the same wheel as the app image.
+FROM rust:1.91.1-bookworm AS ipc-sdk-wheel
+ENV RUSTUP_TOOLCHAIN=1.91.1
+WORKDIR /sdk
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv \
+    && python3 -m venv /opt/build \
+    && /opt/build/bin/pip install --no-cache-dir maturin==1.9.6
+COPY sdk/ ./
+# sdk/.cargo/config.toml is a machine-local MSVC override; do not let it reach
+# this Linux stage or cc-rs receives /MD /O2 and ring fails to compile.
+RUN rm -rf /sdk/.cargo
+COPY docker-vendor /sdk/vendor
+COPY docker-cargo-config.toml /usr/local/cargo/config.toml
+COPY docker-cargo-config.toml /root/.cargo/config.toml
+ENV CARGO_NET_OFFLINE=true
+RUN /opt/build/bin/maturin build --locked --release -m bindings/python/Cargo.toml \
+    -i /opt/build/bin/python -o /wheels
+
 FROM ${IPC_TASK_BASE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG GITHUB_MIRROR=https://github.com
 ARG GITHUB_RELEASE_PROXY=https://gh-proxy.com/
 
-# Toolset profile: full = the original all-category CTF image (default,
-# unchanged behaviour); core = pwn / web / pentest only, skipping the layers
-# that belong only to crypto / reverse / misc / ai. Layers print an
-# "IPC_TOOLSET=<profile>: skip ..." line so a build log shows what was left out.
-ARG IPC_TOOLSET=full
+# Deployment mode: ALL installs every preinstalled tool, CTF installs the
+# shared web/pwn/misc set plus crypto/reverse/AI, and Pentest installs the
+# shared set plus the scanning/enumeration/credential-audit toolchain.
+# Unset START_MODE defaults to Pentest. IPC_TOOLSET remains as a legacy alias
+# (full -> ALL, core -> Pentest) when START_MODE is not supplied.
+ARG START_MODE=
+ARG IPC_TOOLSET=
+
+RUN set -eu; \
+    mode="$(printf '%s' "$START_MODE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"; \
+    if [ -z "$mode" ] && [ -n "$IPC_TOOLSET" ]; then \
+      case "$IPC_TOOLSET" in \
+        full) mode=all ;; \
+        core) mode=pentest ;; \
+        *) echo "IPC_TOOLSET must be full or core (got $IPC_TOOLSET)" >&2; exit 2 ;; \
+      esac; \
+    fi; \
+    : "${mode:=pentest}"; \
+    case "$mode" in all|ctf|pentest) ;; *) echo "START_MODE must be ALL, CTF, or Pentest (got $START_MODE)" >&2; exit 2 ;; esac; \
+    printf '%s\n' "$mode" > /etc/ipc-start-mode; \
+    printf '%s\n' '#!/bin/sh' \
+      'mode="$(cat /etc/ipc-start-mode)"' \
+      'case "$1" in' \
+      '  ctf) [ "$mode" != pentest ] ;;' \
+      '  pentest) [ "$mode" != ctf ] ;;' \
+      '  *) echo "usage: ipc-has ctf|pentest" >&2; exit 2 ;;' \
+      'esac' > /usr/local/bin/ipc-has; \
+    chmod 0755 /usr/local/bin/ipc-has; \
+    echo "IPC_START_MODE=$mode"
 
 RUN set -eux; \
     if [ -f /etc/apt/sources.list ]; then cp /etc/apt/sources.list /etc/apt/sources.list.orig; fi; \
@@ -179,31 +223,35 @@ RUN printf '%s\n' 'wireshark-common wireshark-common/install-setuid boolean fals
         | debconf-set-selections
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry \
-        nmap netcat-openbsd binutils file \
-        gdb gdbserver sqlmap unzip zip jq openssl checksec \
+        netcat-openbsd binutils file \
+        gdb gdbserver unzip zip jq openssl checksec \
         ripgrep xxd bsdmainutils \
         tcpdump strace socat musl-tools elfutils \
         upx-ucl cmake pkg-config python3-dev \
         libjpeg-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
 
-# Camera/misc, reverse and AI packages are only installed for the full image.
-RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+# Misc and forensics are shared by CTF and Pentest (and therefore ALL).
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry \
+      binwalk steghide libimage-exiftool-perl \
+      pngcheck imagemagick ffmpeg sox \
+      tesseract-ocr tesseract-ocr-eng \
+      tshark foremost \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
+
+# Crypto / reverse / AI apt tools are CTF-only (ALL installs them too).
+RUN if ipc-has ctf; then \
       apt-install-retry \
-        binwalk steghide libimage-exiftool-perl \
-        pngcheck imagemagick ffmpeg sox \
-        tesseract-ocr tesseract-ocr-eng \
-        tshark foremost radare2 \
-        python3-onnx python3-onnxruntime \
+        radare2 python3-onnx python3-onnxruntime \
         libgmp-dev libmpfr-dev libfplll-dev \
       && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*; \
-    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip misc/reverse/ai apt tools"; fi
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip crypto/reverse/ai apt tools"; fi
 
 # Kali's upx-ucl is 4.x; the Ubuntu 22.04 package was 3.96, which is why the
 # image used to build UPX from an upstream release. Verify the distro build.
-RUN upx --version 2>&1 | head -1 | grep -Eiq 'upx 4\.' && if [ "$IPC_TOOLSET" = "full" ]; then r2 -v; fi
+RUN upx --version 2>&1 | head -1 | grep -Eiq 'upx 4\.' && if ipc-has ctf; then r2 -v; fi
 
-RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+RUN if ipc-has ctf; then set -eux; \
     mkdir -p /opt/cado-nfs; \
     curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/cado-nfs.tar.gz https://codeload.github.com/sethtroisi/cado-nfs/tar.gz/refs/heads/master; \
     tar -xzf /tmp/cado-nfs.tar.gz -C /opt/cado-nfs --strip-components=1; \
@@ -217,7 +265,7 @@ RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
     && CFLAGS="-O2 -fcommon -Wno-array-parameter -Wno-error=array-parameter -Wno-error" CXXFLAGS="-O2 -Wno-array-parameter -Wno-error=array-parameter -Wno-error" make -j2 \
     && find /opt/cado-nfs -type f -name '*.o' -delete \
     && printf '#!/bin/sh\nexec python3 /opt/cado-nfs/cado-nfs.py "$@"\n' > /usr/local/bin/cado-nfs \
-    && chmod +x /usr/local/bin/cado-nfs; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip cado-nfs (crypto)"; fi
+    && chmod +x /usr/local/bin/cado-nfs; else echo "START_MODE=$(cat /etc/ipc-start-mode): skip cado-nfs (crypto)"; fi
 
 # Official Node 22 rather than the distro's nodejs package. The checksum makes
 # the build fail closed when a mirror serves a different artifact.
@@ -248,21 +296,25 @@ RUN pip3 install --no-cache-dir --ignore-installed \
         Pillow numpy tqdm \
         capstone unicorn ropgadget
 
-# Crypto / reverse / misc / AI Python packages belong to the full image only.
-RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+# Misc Python helpers are shared by CTF and Pentest.
+RUN pip3 install --no-cache-dir --ignore-installed pytesseract volatility3
+
+# Crypto / reverse / AI Python packages are CTF-only.
+RUN if ipc-has ctf; then \
       pip3 install --no-cache-dir --ignore-installed \
-        pycryptodome sympy gmpy2 z3-solver pytesseract scipy \
-        angr fpylll volatility3; \
-    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip crypto/reverse/misc/ai pip packages"; fi
+        pycryptodome sympy gmpy2 z3-solver scipy \
+        "angr==9.3.4" "pycparser==3.11" fpylll cysignals; \
+      python3 -c "import angr, fpylll"; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip crypto/reverse/ai pip packages"; fi
 
 RUN pip3 install --no-cache-dir filelock fsspec jinja2 typing-extensions
-RUN if [ "$IPC_TOOLSET" = "full" ]; then pip3 install --no-cache-dir "networkx>=3.2,<4" sympy; fi
+RUN if ipc-has ctf; then pip3 install --no-cache-dir "networkx>=3.2,<4" sympy; fi
 
 # The CPU torch wheel is ~210 MB and this build network drops long transfers
 # (observed: IncompleteRead at 138/209 MB). pip retries a failed request but
 # not a broken body, so retry the install itself and keep the cache clean.
 ARG TORCH_CPU_INDEX=https://download.pytorch.org/whl/cpu
-RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+RUN if ipc-has ctf; then set -eux; \
     attempt=1; \
     while [ "$attempt" -le 4 ]; do \
       if pip3 install --no-cache-dir --no-deps --retries 10 --timeout 180 \
@@ -272,9 +324,9 @@ RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
       test "$attempt" -lt 4; \
       attempt=$((attempt + 1)); \
       sleep $((attempt * 10)); \
-    done; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip torch (ai)"; fi
+    done; else echo "START_MODE=$(cat /etc/ipc-start-mode): skip torch (ai)"; fi
 
-RUN if [ "$IPC_TOOLSET" = "full" ]; then pip3 install --no-cache-dir keras h5py; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip keras (ai)"; fi
+RUN if ipc-has ctf; then pip3 install --no-cache-dir keras h5py; else echo "START_MODE=$(cat /etc/ipc-start-mode): skip keras (ai)"; fi
 
 # Extra CTF tools. These are intentionally cloned here instead of copied from
 # IPC_CTFAgent/tools, so Docker builds do not upload the local tools directory.
@@ -283,7 +335,7 @@ RUN mkdir -p /opt/ipc-tools/tools \
     && github-tar frohoff/ysoserial heads/master /opt/ipc-tools/tools/ysoserial-master \
     && github-tar commixproject/commix heads/master /opt/ipc-tools/tools/commix \
     && gem install --no-document one_gadget \
-    && if [ "$IPC_TOOLSET" = "full" ]; then gem install --no-document zsteg || true; fi \
+    && (gem install --no-document zsteg || true) \
     && mkdir -p /workspace \
     && ln -s /opt/ipc-tools/tools /workspace/tools
 
@@ -293,14 +345,17 @@ RUN mkdir -p /opt/ipc-tools/tools \
 # maintained, carry the same CLIs, and remove seven download/checksum steps.
 # commix stays an upstream checkout: Kali's commix Depends: metasploit-framework,
 # which would add ~270 MB and an entire exploitation suite to this image.
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked if ipc-has pentest; then \
+      apt-install-retry \
+        nmap sqlmap \
         ncat masscan whatweb nikto smbmap onesixtyone \
         dnsmap bind9-dnsutils ldap-utils snmp nfs-common \
         dirb sslscan ffuf feroxbuster nuclei gobuster \
         hydra medusa ncrack john hashcat sshpass \
         perl smbclient enum4linux wafw00f wfuzz \
         ca-certificates curl unzip python3-pip \
-    && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*
+      && rm -rf /var/lib/apt/lists/* /usr/share/doc/* /usr/share/man/* /usr/share/locale/*; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip pentest scanning/enumeration tools"; fi
 
 ARG NUCLEI_TEMPLATES_TAG=10.1.0
 
@@ -308,14 +363,15 @@ ARG NUCLEI_TEMPLATES_TAG=10.1.0
 # templates on first run, which turns a solve into a network dependency.
 # The directory must be a real one: nuclei does not resolve a symlinked
 # $HOME/nuclei-templates (distro and upstream builds) and reports "no templates found".
-RUN set -eux; \
+RUN if ipc-has pentest; then set -eux; \
     github-tar projectdiscovery/nuclei-templates "tags/v${NUCLEI_TEMPLATES_TAG}" /root/nuclei-templates; \
     test -d /root/nuclei-templates/http; \
     test "$(find /root/nuclei-templates -name '*.yaml' | wc -l)" -gt 1000; \
     nuclei -duc -tl -t /root/nuclei-templates > /tmp/nuclei-templates.txt 2>/dev/null; \
     test "$(wc -l < /tmp/nuclei-templates.txt)" -gt 1000; \
     wc -l /tmp/nuclei-templates.txt; \
-    rm -f /tmp/nuclei-templates.txt
+    rm -f /tmp/nuclei-templates.txt; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip nuclei templates (pentest-only)"; fi
 
 # raw.githubusercontent.com drops large transfers on some build networks
 # (observed: TLS stream truncated repeatedly on the 50MB rockyou archive, which
@@ -348,7 +404,7 @@ RUN printf '%s\n' \
 # out. rockyou ships in Kali's own wordlists package: the 50MB GitHub archive
 # repeatedly truncated mid-transfer on some build networks, while the apt
 # package comes from the same mirror as the rest of the toolchain.
-RUN set -eux; \
+RUN if ipc-has pentest; then set -eux; \
     base="https://raw.githubusercontent.com/danielmiessler/SecLists/2026.1"; \
     mkdir -p /opt/ipc-tools/wordlists/SecLists; \
     for path in \
@@ -367,12 +423,13 @@ RUN set -eux; \
     fi; \
     test -s /opt/ipc-tools/wordlists/rockyou.txt; \
     test -s /opt/ipc-tools/wordlists/SecLists/Discovery/Web-Content/common.txt; \
-    ln -sfn /opt/ipc-tools/wordlists /workspace/wordlists
+    ln -sfn /opt/ipc-tools/wordlists /workspace/wordlists; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip wordlists (pentest-only)"; fi
 
-RUN if [ "$IPC_TOOLSET" = "full" ]; then sed -i 's/from fractions import gcd/from math import gcd/' /opt/cado-nfs/scripts/cadofactor/cadotask.py \
+RUN if ipc-has ctf; then sed -i 's/from fractions import gcd/from math import gcd/' /opt/cado-nfs/scripts/cadofactor/cadotask.py \
     && sed -i 's/origin is "localhost"/origin == "localhost"/' /opt/cado-nfs/scripts/cadofactor/wuserver.py \
     && printf '#!/bin/sh\nexport PYTHONPATH=/opt/cado-nfs/scripts/cadofactor${PYTHONPATH:+:$PYTHONPATH}\nexec python3 /opt/cado-nfs/cado-nfs.py "$@"\n' > /usr/local/bin/cado-nfs \
-    && chmod +x /usr/local/bin/cado-nfs; else echo "IPC_TOOLSET=$IPC_TOOLSET: skip cado-nfs patch (crypto)"; fi
+    && chmod +x /usr/local/bin/cado-nfs; else echo "START_MODE=$(cat /etc/ipc-start-mode): skip cado-nfs patch (crypto)"; fi
 
 # Temurin 21 remains for Java challenges and Maven. Ghidra/PyGhidra are gone;
 # reverse engineering uses radare2, gdb, objdump/readelf and elfutils instead.
@@ -473,7 +530,7 @@ RUN set -eux; \
 # silently produce empty UNKNOWN wheels, so use an explicit build toolchain.
 RUN pip3 install --no-cache-dir --ignore-installed --upgrade "setuptools>=68" "packaging>=24" wheel
 
-RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+RUN if ipc-has ctf; then set -eux; \
       curl -fL --retry 5 --retry-all-errors --retry-delay 5 \
         -o /tmp/r2pipe.tar.gz \
         "https://codeload.github.com/radareorg/radare2-r2pipe/tar.gz/d87a5759b1c1a522f0f7e59baa938f80415fd038" \
@@ -481,11 +538,14 @@ RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
       && tar -xzf /tmp/r2pipe.tar.gz -C /tmp/r2pipe --strip-components=1 \
       && pip3 install --no-cache-dir --no-build-isolation /tmp/r2pipe/python \
       && rm -rf /tmp/r2pipe /tmp/r2pipe.tar.gz; \
-    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip r2pipe (reverse)"; fi
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip r2pipe (reverse)"; fi
 
 COPY pyproject.toml /opt/ipc/pyproject.toml
 COPY backend /opt/ipc/backend
-RUN pip3 install --no-cache-dir --no-build-isolation /opt/ipc
+COPY --from=ipc-sdk-wheel /wheels /tmp/ipc-wheels
+RUN pip3 install --no-cache-dir --no-index --find-links=/tmp/ipc-wheels ipc-sdk==0.1.0 \
+    && pip3 install --no-cache-dir --no-build-isolation /opt/ipc \
+    && rm -rf /tmp/ipc-wheels
 
 # The tool inventory is documentation only: copying it after the heavy layers
 # keeps a wording change from invalidating the JDK/browser/image downloads.
@@ -495,10 +555,10 @@ COPY backend/tools/member_tools.txt /tools.txt
 # it does not invalidate the large CTF/JDK layers above.
 COPY docker/member/ai-requirements.txt /opt/ipc-ai-requirements.txt
 COPY scripts/ai_smoke.py /opt/ipc-ai-smoke.py
-RUN if [ "$IPC_TOOLSET" = "full" ]; then \
+RUN if ipc-has ctf; then \
       pip3 install --no-cache-dir --ignore-installed -r /opt/ipc-ai-requirements.txt \
       && python3 /opt/ipc-ai-smoke.py; \
-    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip AI compatibility packages"; fi
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip AI compatibility packages"; fi
 
 # Compatibility add-ons that must follow the app/ai installs: Keras needs
 # sympy>=1.13.3 when using the CPU torch backend, and crypto scripts use gmpy2.
@@ -523,10 +583,10 @@ RUN set -eux; \
     test "${downloaded}" = 1; \
     test -s "$dest";
 
-RUN if [ "$IPC_TOOLSET" = "full" ]; then set -eux; \
+RUN if ipc-has ctf; then set -eux; \
       pip3 install --no-cache-dir "sympy>=1.13.9" "gmpy2>=2.2"; \
       python3 -c "import keras, gmpy2; print(keras.__version__, gmpy2.version())"; \
-    else echo "IPC_TOOLSET=$IPC_TOOLSET: skip ai/crypto compatibility add-ons"; fi
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip ai/crypto compatibility add-ons"; fi
 
 # libcap2-bin (setcap/getcap) used to arrive as a dependency of the reverse /
 # forensics packages, which the core toolset skips: install it explicitly so
@@ -539,20 +599,24 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-install-retry li
 # EPERM and every nmap invocation (including a connect scan) dies before it
 # starts. Keep only capabilities a default container already holds. This stays
 # the last layer so a capability change never rebuilds the toolchain.
-RUN setcap cap_net_raw,cap_net_bind_service+ep /usr/lib/nmap/nmap \
-    && getcap /usr/lib/nmap/nmap
+RUN if ipc-has pentest; then \
+      setcap cap_net_raw,cap_net_bind_service+ep /usr/lib/nmap/nmap \
+      && getcap /usr/lib/nmap/nmap; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip nmap setcap (pentest-only)"; fi
 
 # Nuclei 3.x looks in $HOME/.local/nuclei-templates by default, while the image
 # bakes the pinned tree at /root/nuclei-templates. Point the default at the
 # baked tree so a member command does not need to remember -t (and does not
 # fetch templates at solve time).
-RUN printf '%s\n' '#!/bin/sh' \
-      'exec /usr/bin/nuclei -t /root/nuclei-templates "$@"' \
-      > /usr/local/bin/nuclei \
-    && chmod 0755 /usr/local/bin/nuclei \
-    && /usr/local/bin/nuclei -duc -tl 2>/dev/null | wc -l
+RUN if ipc-has pentest; then \
+      printf '%s\n' '#!/bin/sh' \
+        'exec /usr/bin/nuclei -t /root/nuclei-templates "$@"' \
+        > /usr/local/bin/nuclei \
+      && chmod 0755 /usr/local/bin/nuclei \
+      && /usr/local/bin/nuclei -duc -tl 2>/dev/null | wc -l; \
+    else echo "START_MODE=$(cat /etc/ipc-start-mode): skip nuclei wrapper (pentest-only)"; fi
 
-LABEL ipc.toolset="$IPC_TOOLSET"
+LABEL ipc.toolset="$IPC_TOOLSET" ipc.start_mode="$START_MODE"
 
 WORKDIR /workspace
 

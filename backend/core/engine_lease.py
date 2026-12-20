@@ -6,7 +6,7 @@ from typing import Any
 
 from backend.core.validation import InputValidationError
 
-ENGINE_KINDS = {"legacy", "competition"}
+ENGINE_KINDS = {"solo", "competition"}
 
 
 def _validate(kind: str, owner: str, seconds: int) -> None:

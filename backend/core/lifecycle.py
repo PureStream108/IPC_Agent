@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend.blackboard import graph_store
+from backend.projects import store as project_store
 
 TRANSITIONS = {
     "created": {"running", "stopped", "parked"},
@@ -32,12 +32,12 @@ class Lifecycle:
 
     def status(self, project_id: str) -> str | None:
         with self.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
             return row["status"] if row else None
 
     def transition(self, project_id: str, target: str) -> str:
         with self.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
             if row is None:
                 raise LifecycleError(f"no project {project_id}")
             current = row["status"]
@@ -45,5 +45,5 @@ class Lifecycle:
                 return target
             if target not in TRANSITIONS.get(current, set()):
                 raise LifecycleError(f"illegal transition {current} -> {target}")
-            graph_store.set_status(conn, project_id, target)
+            project_store.set_status(conn, project_id, target)
         return target

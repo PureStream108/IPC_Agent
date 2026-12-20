@@ -21,10 +21,10 @@ class MemberJobsMixin:
         """Resolve the durable session that owns this Member's jobs.
 
         Competition seats already have an assignment session. Standalone CTF
-        Members use the native runner's project session; the legacy runner gets
-        a dedicated project job session so background tools are available in
-        both modes. Jobs are keyed by project/member in agent_jobs, so the
-        session is only the durable FK, not the curator identity.
+        Members get a dedicated project job session, so background tools are
+        available without a competition seat. Jobs are keyed by project/member
+        in agent_jobs, so the session is only the durable FK, not the curator
+        identity.
         """
         assignment = self.deps.competition_assignment
         if isinstance(assignment, dict) and assignment.get("session_id"):

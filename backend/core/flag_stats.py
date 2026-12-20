@@ -1,11 +1,8 @@
 """Post-verdict flag accounting and rejection gates.
 
-Ported from the AtkBrain supervisor's post-rejection checks.  Upstream,
-``flag_submission_stats`` counted distinct accepted and rejected candidates and
-``claimed_secret_disproved`` turned that count into a verdict about whether a
-worker's "I already have the flag" claim can still be believed.  IPC keeps the
-same evidence in ``flag_submissions`` (a rejected candidate is a durable row),
-so the checks run directly on that table and need no event fallback.
+Distinct accepted and rejected candidates come from ``flag_submissions``,
+where a rejected candidate is a durable row. Rejection checks therefore run
+directly on that table and need no event fallback.
 
 Three consumers share this module:
 
@@ -24,7 +21,7 @@ PENDING = ("pending", "judging")
 UNRESOLVED = ("unknown", "error")
 
 #: Two distinct rejected candidates with nothing verified are enough to treat a
-#: "we already have it" claim as disproved; this mirrors the upstream threshold.
+#: "we already have it" claim as disproved.
 DISPROVED_AFTER_REJECTIONS = 2
 
 #: Keep injected context bounded even on a long-lived project.

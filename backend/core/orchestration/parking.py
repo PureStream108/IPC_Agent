@@ -9,9 +9,28 @@ from datetime import datetime, timezone
 from time import monotonic
 from typing import Any
 
+from backend.foundation import store as foundation_store
 from backend.core.orchestration.support import (
     _recovery_logger,
 )
+
+
+def _coerce_timestamp(value: Any) -> datetime | None:
+    """Return a timezone-aware datetime for a driver timestamp.
+
+    The cursor normalises every ``datetime`` column to ISO text, so comparing a
+    raw row value with ``datetime.now`` raises ``TypeError``; callers guard the
+    read with ``suppress`` and would silently report "no lease" while one is
+    live. Accept both shapes and normalise naive values to UTC.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return None
 
 
 class ProjectParkingMixin:
@@ -21,7 +40,7 @@ class ProjectParkingMixin:
     """
 
     # ------------------------------------------------------------------
-    # Park lifecycle (plan IV)
+    # Park lifecycle
     # ------------------------------------------------------------------
 
     def _cancel_startup_future(self, project_id: str) -> None:
@@ -129,7 +148,7 @@ class ProjectParkingMixin:
                 (project_id,),
             ).fetchone()
             if row is not None and row["engine_owner"]:
-                expires = row["engine_lease_expires_at"]
+                expires = _coerce_timestamp(row["engine_lease_expires_at"])
                 engine_live = expires is not None and expires > datetime.now(timezone.utc)
         challenge_id = None
         active_assignments = 0
@@ -175,7 +194,7 @@ class ProjectParkingMixin:
         for member in members:
             with suppress(Exception):
                 member.stop()
-        self._release_owned_intent_leases(project_id)
+        self._release_owned_work_leases(project_id)
         self._release_project_lease(project_id)
         with suppress(Exception):
             self.resources.release_project(project_id)
@@ -184,10 +203,7 @@ class ProjectParkingMixin:
         with suppress(Exception):
             self.state.pool.stop_project(project_id)
         with suppress(Exception), self.state.db.connect() as connection:
-            connection.execute(
-                "UPDATE agents SET state = 'idle' WHERE project_id = %s AND role = 'member'",
-                (project_id,),
-            )
+            foundation_store.release_all_work(connection, project_id)
         with suppress(Exception), self.state.db.connect() as connection:
             row = connection.execute(
                 """SELECT rc.run_id, c.id AS challenge_id FROM competition_challenges c
@@ -298,8 +314,8 @@ class ProjectParkingMixin:
     def park_project(self, project_id: str, reason: str = "parked") -> dict[str, Any]:
         """Move a project to the parked terminal state, keeping its workspace.
 
-        Ordering matters and is the whole point of the plan: the cooldown and
-        the status are written before resources move, so no tick can see a
+        Ordering matters: the cooldown and status are written before resources
+        move, so no tick can see a
         challenge that has neither a seat nor a parked flag and dispatch it
         again. A park epoch invalidates any startup future that was already in
         flight; the scheduler's next explicit dispatch captures the new epoch.
@@ -322,7 +338,7 @@ class ProjectParkingMixin:
             join_timeout = 30.0
         stopped = self._stop_members_for_park(project_id, timeout=join_timeout)
         # 3) Release every lease and every owned resource.
-        self._release_owned_intent_leases(project_id)
+        self._release_owned_work_leases(project_id)
         self._release_project_lease(project_id)
         with suppress(Exception):
             self.resources.release_project(project_id)
@@ -331,10 +347,7 @@ class ProjectParkingMixin:
         with suppress(Exception):
             self.state.pool.stop_project(project_id)
         with suppress(Exception), self.state.db.connect() as connection:
-            connection.execute(
-                "UPDATE agents SET state = 'idle' WHERE project_id = %s AND role = 'member'",
-                (project_id,),
-            )
+            foundation_store.release_all_work(connection, project_id)
         # 4) Publish the phase and schedule the convergence check.
         self._set_runtime_phase(project_id, "parked", error=str(reason or "parked")[:200])
         self.state.logger.project(
@@ -355,7 +368,7 @@ class ProjectParkingMixin:
         }
 
     def _reap_idle_projects(self, summaries) -> None:
-        """Reclaim a running project whose seats and turns are gone (plan IV).
+        """Reclaim a running project whose seats and turns are gone.
 
         A project that is still ``running`` after its Members disappeared holds
         a platform slot until the run ends. This scan is its owner: no active
@@ -381,13 +394,15 @@ class ProjectParkingMixin:
             rows = connection.execute(
                 """SELECT c.project_id, c.id AS challenge_id, rc.run_id,
                           GREATEST(
-                            COALESCE((SELECT max(t.started_at) FROM agent_turns t
+                            (SELECT max(t.started_at) FROM agent_turns t
                                        JOIN competition_sessions s ON s.id=t.session_id
-                                      WHERE s.challenge_id=c.id), to_timestamp(0)),
-                            COALESCE((SELECT max(f.created_at) FROM facts f
-                                      WHERE f.project_id=c.project_id), to_timestamp(0)),
-                            COALESCE((SELECT max(j.last_progress_at) FROM agent_jobs j
-                                      WHERE j.project_id=c.project_id), to_timestamp(0))
+                                      WHERE s.challenge_id=c.id),
+                            (SELECT max(o.observed_at) FROM foundation_observations o
+                                      WHERE o.project_id=c.project_id),
+                            (SELECT max(j.last_progress_at) FROM agent_jobs j
+                                      WHERE j.project_id=c.project_id),
+                            c.first_assigned_at,
+                            c.attempt_started_at
                           )::timestamptz AS last_activity,
                           (SELECT count(*) FROM competition_assignments a
                             WHERE a.challenge_id=c.id AND a.released_at IS NULL
@@ -418,11 +433,7 @@ class ProjectParkingMixin:
                 continue
             if self._startup_in_progress(project_id):
                 continue
-            last_activity = row["last_activity"] or now
-            if isinstance(last_activity, str):
-                last_activity = datetime.fromisoformat(
-                    last_activity.replace("Z", "+00:00")
-                )
+            last_activity = _coerce_timestamp(row["last_activity"]) or now
             idle_seconds = (now - last_activity).total_seconds()
             if idle_seconds < threshold:
                 continue

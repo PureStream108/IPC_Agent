@@ -25,6 +25,7 @@ from backend.api import questions as questions_router
 from backend.api import skills as skills_router
 from backend.api import solve as solve_router
 from backend.api import wp as wp_router
+from backend.api import workers as workers_router
 from backend.auth import AuthManager
 from backend.auth.middleware import AuthenticationMiddleware
 from backend.core.state import AppState
@@ -129,6 +130,7 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     app.include_router(auth_router.router)
     app.include_router(project_router.router)
     app.include_router(pentest_router.router)
+    app.include_router(workers_router.router)
     app.include_router(solve_router.router)
     app.include_router(graph_router.router)
     app.include_router(memory_router.router)

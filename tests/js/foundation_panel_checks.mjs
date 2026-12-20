@@ -10,6 +10,7 @@ const render = new Function('window', source + '\nreturn window.renderFoundation
 assert.equal(typeof render, 'function', 'the page must expose window.renderFoundationPanel');
 
 const contract = {
+  engine: 'foundation',
   verdict: 'insufficient',
   version: 2,
   policy: 'verified_flag',
@@ -26,30 +27,25 @@ const contract = {
   ],
   objective: '拿到目标权限',
   scope: '10.0.0.0/8',
+  work: [{id: 1, item: 'flag', kind: 'investigate', status: 'open'}],
+  work_counts: {open: 1, claimed: 2, done: 0, dropped: 1},
 };
 
-// Missing field (today's backend) and every non-foundation engine stay invisible.
+// Missing or empty payloads stay invisible; no engine flag is consulted.
 assert.equal(render(null), null);
-assert.equal(render({project: {engine: 'foundation'}}), null, 'a missing foundation field rendered a panel');
-assert.equal(render({engine: 'foundation'}), null, 'a missing foundation field rendered a panel');
-assert.equal(render({foundation: contract}), null, 'a missing engine rendered a panel');
-assert.equal(render({engine: 'legacy', foundation: contract}), null, 'the legacy engine rendered a panel');
-assert.equal(render({project: {engine: 'legacy'}, foundation: contract}), null, 'the legacy engine rendered a panel');
-assert.equal(render({engine: 'foundation', foundation: {}}), null, 'a bare foundation object rendered an empty card');
+assert.equal(render(undefined), null);
+assert.equal(render({}), null);
+assert.equal(render({project: {}}), null);
+assert.equal(render({foundation: {}}), null);
+assert.equal(render({foundation: []}), null);
 
-// The engine may arrive on the detail, on its project summary, or inside the payload.
-assert.equal(render({engine: 'foundation', foundation: contract}).items.length, 2);
-assert.equal(render({project: {engine: 'foundation'}, foundation: contract}).items.length, 2);
-const realPayload = {...contract, engine: 'foundation', work: {open: 0}};
-assert.equal(render({foundation: realPayload}).items.length, 2, 'the nested engine was ignored');
-assert.equal(
-  render({engine: 'legacy', foundation: realPayload}),
-  null,
-  'an explicit legacy engine must win over the nested foundation engine',
-);
+// The engine is always foundation now: the panel renders from the payload alone.
+assert.equal(render({foundation: contract}).items.length, 2);
+const withoutEngine = {...contract};
+delete withoutEngine.engine;
+assert.equal(render({foundation: withoutEngine}).items.length, 2, 'the panel must not require an engine field');
 
-// A present field on a foundation project renders the read-only view model.
-const panel = render({engine: 'foundation', foundation: contract});
+const panel = render({foundation: contract});
 assert.equal(panel.verdict, 'insufficient');
 assert.equal(panel.verdictLabel, '证据不足');
 assert.match(panel.verdictClass, /amber/);
@@ -65,15 +61,23 @@ assert.deepEqual(panel.items[0].gaps, ['missing_matching_local_confirmation']);
 assert.equal(panel.items[1].requiredLabel, '可选');
 assert.equal(panel.items[1].resultLabel, '证据支持');
 
+// Work counts are a compact summary of the queued units.
+assert.deepEqual(panel.work.map(row => [row.status, row.count]), [['open', 1], ['claimed', 2], ['dropped', 1]]);
+assert.equal(panel.work[0].label, '待领取');
+assert.equal(panel.work[0].class, 'bg-slate-100 text-slate-600');
+assert.equal(panel.work[1].label, '进行中');
+assert.deepEqual(render({foundation: {...contract, work_counts: {}}}).work, []);
+assert.deepEqual(render({foundation: {...contract, work_counts: 'nope'}}).work, []);
+
 // A contract without a verdict yet is real content: it renders as "待判定".
-const pending = render({engine: 'foundation', foundation: {version: 1, policy: 'goals', verdict: null, items: []}});
+const pending = render({foundation: {version: 1, policy: 'goals', verdict: null, items: []}});
 assert.equal(pending.verdictLabel, '待判定');
 assert.deepEqual(pending.items, []);
 assert.equal(pending.metaLabel, '契约 v1 · 策略 目标验收');
 
 // Malformed items must not throw inside the panel.
 const malformed = render({
-  foundation: {engine: 'foundation', version: 1, items: [null, {result: {}, kind: 7, gaps: 'nope'}]},
+  foundation: {version: 1, items: [null, {result: {}, kind: 7, gaps: 'nope'}]},
 });
 assert.equal(malformed.items.length, 2);
 assert.equal(malformed.items[0].key, 'item-0');
@@ -85,14 +89,19 @@ const app = loadApp(root);
 assert.equal(typeof app.foundationPanels, 'function');
 app.current = null;
 assert.deepEqual(app.foundationPanels(), []);
-app.current = {project: {engine: 'legacy'}, foundation: contract};
+app.current = {};
 assert.deepEqual(app.foundationPanels(), []);
-app.current = {project: {engine: 'foundation'}, foundation: contract};
+app.current = {foundation: contract};
 assert.equal(app.foundationPanels().length, 1);
+app.current = {foundation: contract, members: [{member: 'sugilite', work_id: 1}]};
+assert.equal(app.foundationPanels().length, 1);
+assert.equal(app.projectMembers().length, 1);
+assert.deepEqual(app.projectAttachments(), []);
 
 const page = fs.readFileSync(path.join(root, 'frontend/index.html'), 'utf8');
 assert.match(page, /<script src="\/static\/js\/foundation-panel\.js"><\/script>/);
 assert.ok(page.includes('x-for="panel in foundationPanels()"'), 'the detail tab does not render the panel');
+assert.ok(page.includes('panel.work'), 'the foundation panel does not render work counts');
 const start = page.indexOf('data-testid="foundation-panel"');
 const end = page.indexOf('</section>', start);
 assert.ok(start > 0 && end > start, 'the foundation panel markup is missing');
@@ -100,5 +109,15 @@ const markup = page.slice(start, end);
 assert.ok(markup.includes('data-testid="foundation-item"'), 'the panel does not list acceptance items');
 assert.ok(markup.includes('item.gaps'), 'the panel does not show gaps');
 assert.doesNotMatch(markup, /<button|<input|<textarea|<form|x-model|@click|@submit/, 'the foundation panel must stay read-only');
+
+assert.ok(page.includes('data-testid="project-members"'), 'the detail tab does not list members');
+assert.ok(page.includes('data-testid="project-attachments"'), 'the detail tab does not list attachments');
+assert.ok(page.includes('data-testid="project-hint-form"'), 'the detail tab does not offer hint creation');
+assert.ok(page.includes('data-testid="ctf-item-panel"'), 'the graph has no acceptance item panel');
+assert.ok(page.includes('data-testid="ctf-work-panel"'), 'the graph has no work unit panel');
+assert.ok(page.includes('data-testid="ctf-member-panel"'), 'the graph has no member panel');
+for (const legacy of ['selectedFactRecord', 'selectedIntentRecord', 'selectedAgentRecord', 'current.hints', "sideTab==='hints'", 'p.fact_count']) {
+  assert.ok(!page.includes(legacy), 'legacy blackboard-era markup remained: ' + legacy);
+}
 
 console.log('foundation panel checks passed');

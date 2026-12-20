@@ -8,6 +8,7 @@ classifiers = [
     "License :: OSI Approved :: GNU Affero General Public License v3",
 ]
 dependencies = [
+    "ipc-sdk==0.1.0",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "pydantic>=2.6",
@@ -43,9 +44,11 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["backend*"]
+include = ["backend*", "frontend"]
 
 [tool.setuptools.package-data]
+"frontend" = ["*.html", "*.png", "*.js", "css/*.css", "js/*.js", "vendor/*.js"]
+"backend.persistence" = ["migrations/*.py", "migrations/*.mako", "migrations/versions/*.py"]
 "backend" = ["config/prompts/*.md", "config/*.yaml", "competition/proto/*.proto", "tools/registry/*.yaml", "tools/member_tools.txt", "tools/catalog.yaml", "tools/catalog_docs/*.md"]
 "backend.memory" = ["seed_memories.json"]
 
@@ -53,9 +56,8 @@ include = ["backend*"]
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
-    "postgres: requires the isolated IPC_TEST_DATABASE_URL fixture",
-    "docker: requires a working Docker engine",
-    "e2e: deterministic full stack acceptance",
+    "postgres: database-backed test; needs IPC_TEST_DATABASE_URL or a local pg_ctl",
+    "e2e: opt-in end-to-end acceptance harness (skipped without its environment)",
 ]
 
 [tool.coverage.run]

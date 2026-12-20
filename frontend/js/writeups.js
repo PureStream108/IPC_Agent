@@ -26,16 +26,18 @@ function ipcWriteups() {
         this.stopProjectWPLive();
         if(this.wpSource!=="project" || this.wpProjectId!==projectId || !this.showWP) return;
         this.wpLiveStatus="connecting";
-        const source=new EventSource("/projects/"+encodeURIComponent(projectId)+"/wp/stream");
+        let source, opened=0;
+        try{ source=new EventSource("/projects/"+encodeURIComponent(projectId)+"/wp/stream"); }
+        catch{ this.startProjectWPPolling(projectId); return; }
         this.wpEventSource=source;
         const current=()=>this.wpSource==="project" && this.wpProjectId===projectId && this.showWP && this.wpEventSource===source;
-        source.onopen=()=>{ if(current()){ this.wpLiveStatus="live"; this.wpRetryCount=0; } };
+        source.onopen=()=>{ if(current()){ this.wpLiveStatus="live"; opened=Date.now(); } };
         source.addEventListener("writeup",event=>{
           if(!current()) return;
           try{
             const payload=JSON.parse(event.data);
             this.applyProjectWPUpdate(payload);
-            this.wpLiveStatus="live"; this.wpRetryCount=0;
+            this.wpLiveStatus="live";
           }catch(error){}
         });
         source.addEventListener("missing",event=>{
@@ -53,6 +55,7 @@ function ipcWriteups() {
           if(event&&event.data!==undefined){ onReadError(event); return; }
           if(!current()) return;
           source.close(); if(this.wpEventSource===source) this.wpEventSource=null;
+          if(opened && Date.now()-opened>=15000) this.wpRetryCount=0;
           this.scheduleProjectWPReconnect(projectId);
         };
       },
@@ -80,11 +83,13 @@ function ipcWriteups() {
             const response=await fetch("/projects/"+encodeURIComponent(projectId)+"/wp",{headers,cache:"no-store",credentials:"same-origin"});
             if(token!==this.wpPollToken) return;
             if(response.status===404){ this.wpError="Writeup 文件已被移除"; this.wpLiveStatus="offline"; return; }
-            if(response.ok && response.status!==304){
+            if(response.status===304){ this.wpLiveStatus="polling"; }
+            else if(response.ok){
               const content=await response.text();
+              if(token!==this.wpPollToken || this.wpProjectId!==projectId || !this.showWP) return;
               this.applyProjectWPUpdate({content,etag:response.headers.get("X-WP-ETag")||"",updated_at:response.headers.get("X-WP-Updated-At")||""});
               this.wpLiveStatus="polling";
-            }
+            }else this.wpLiveStatus="offline";
           }catch(error){ if(token===this.wpPollToken) this.wpLiveStatus="offline"; }
           if(token===this.wpPollToken && this.wpSource==="project" && this.showWP) this.wpPollTimer=setTimeout(poll,2000);
         };
@@ -137,25 +142,31 @@ function ipcWriteups() {
           this.wpViewMode="source"; this.wpNotice="预览渲染库不可用，已切换为源码。";
         }
         this.showWP=true;
+        const token=this.wpPollToken;
+        const active=()=>this.wpPollToken===token && this.showWP && this.wpSource==="project" && this.wpProjectId===id;
         try{
           const response=await fetch("/projects/"+encodeURIComponent(id)+"/wp",{cache:"no-store",credentials:"same-origin"});
-          if(!response.ok){ this.wpError=response.status===404?"Writeup 尚未生成":"Writeup 加载失败"; return; }
-          this.wpText=await response.text();
+          if(!active()) return;
+          if(!response.ok){ this.wpLiveStatus="offline"; this.wpError=response.status===404?"Writeup 尚未生成":"Writeup 加载失败"; return; }
+          const text=await response.text();
+          if(!active()) return;
+          this.wpText=text;
           this.wpEtag=response.headers.get("X-WP-ETag")||(response.headers.get("ETag")||"").replace(/^W\/|"/g,"");
           this.wpUpdatedAt=response.headers.get("X-WP-Updated-At")||"";
-        }catch(error){ this.wpError="Writeup 加载失败"; }
-        finally{ this.wpLoading=false; }
-        if(this.wpSource==="project" && this.wpProjectId===id && !this.wpError) this.connectProjectWPStream(id);
+        }catch(error){ if(active()){ this.wpLiveStatus="offline"; this.wpError="Writeup 加载失败"; } }
+        finally{ if(active()) this.wpLoading=false; }
+        if(active() && !this.wpError) this.connectProjectWPStream(id);
       },
       async openGlobalWP(){
         this.closeProjectWPLive(); this.wpSource="global"; this.wpProjectId=null; this.wpError=""; this.wpText="";
         const r=await this.api("GET","/wp/completed");
         this.completedWPs=r.writeups||[];
+        if(r.errors?.length) this.flash(r.errors.length+" 份文档读取失败");
         this.selectedCompletedWPId=this.completedWPs[0]?.project_id||null;
         this.showGlobalWP=true;
       },
       selectedCompletedWP(){ return this.completedWPs.find(x=>x.project_id===this.selectedCompletedWPId)||this.completedWPs[0]||null; },
-      async deriveWP(){ const r=await this.api("POST","/wp/derive"); this.flash("exported: "+r.dir); },
+      async deriveWP(){ const r=await this.api("POST","/wp/derive"); this.flash("exported: "+r.dir+(r.errors?.length?"，跳过 "+r.errors.length+" 份":"")); },
 
       renderMarkdown(text){
         const source=(text===null||text===undefined)?"":String(text);

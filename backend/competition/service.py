@@ -323,9 +323,9 @@ class CompetitionService(
                 return
             run = self.store.active_run()
             if run is None or not self.store.claim_run_lease(run["id"], self.owner):
-                # No live run means no instance can belong to this worker: keep
-                # sweeping would retry a stop the platform already answered with
-                # 409 forever (795 events, 3h56m after the reference run ended).
+                # No live run means no instance can belong to this worker: a
+                # stop the platform already answered with 409 must not be retried
+                # forever.
                 return
             self._retry_pending_instance_stops()
             if run["status"] == "blocked":

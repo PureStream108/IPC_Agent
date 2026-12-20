@@ -11,9 +11,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from backend.blackboard import graph_store
-from backend.blackboard.db import Database
+from backend.projects import store as project_store
+from backend.persistence.database import Database
 from backend.core.config import AppConfig, load_config, save_config
+from backend.core.log_import import migrate_logs
 from backend.core.logging_util import IPCLogger
 from backend.mcp.mcp_client import MCPRegistry
 from backend.memory.memory_mcp import build_memory_mcp
@@ -54,13 +55,14 @@ class AppState:
             f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         )
         self.config_dir = config_dir
+        self.config_lock = threading.RLock()
         if _env_flag("IPC_CLEAN_START"):
             self._clean_runtime_state()
         self.config: AppConfig = load_config(config_dir)
 
-        self.db = Database().configure()
+        self.db = Database().configure(skip_if_migrated=True)
         with self.db.connect() as conn:
-            graph_store.reset_project_counter_if_empty(conn)
+            project_store.reset_project_counter_if_empty(conn)
             self._reserve_existing_project_ids(conn)
         self.memory = MemoryStore(self.db, export_dir=None).configure()
         # The built-in method library is installed once per database and stays
@@ -88,6 +90,8 @@ class AppState:
             enabled=self.config.log_enabled,
             project_filename_resolver=self.project_log_filename,
         )
+        migrate_logs(self)
+        self.retry_project_cleanup()
 
         self.limiter = TaskSlotLimiter(
             max_concurrent_tasks=self.config.limits.max_concurrent_tasks,
@@ -96,15 +100,17 @@ class AppState:
         self.pool = ContainerPool(
             backend=self.config.runtime.sandbox_backend,
             workspace_root=self.projects_dir,
+            image=os.environ.get("IPC_TASK_IMAGE", "").strip() or "ipc-task:latest",
             limiter=self.limiter,
             network=self.config.limits.network,
             mem_limit=self.config.limits.mem_limit,
             pids_limit=self.config.limits.pids_limit,
         )
-        # One inspect proves the task image exists and warms Docker's unpacked
-        # layer before the first challenge pays for it.
-        with suppress(Exception):
-            self.pool.warm()
+        # The inspect only warms Docker's unpacked layer; keep it off the
+        # readiness path and let the first task retry any failure.
+        threading.Thread(
+            target=self._warm_task_image, name="ipc-task-image-warm", daemon=True,
+        ).start()
         self.network = NetworkManager(backend=self.config.runtime.sandbox_backend)
 
         self.mcps = MCPRegistry()
@@ -161,24 +167,38 @@ class AppState:
                 target.unlink(missing_ok=True)
 
     def reload_config(self) -> None:
-        self.config = load_config(self.config_dir)
+        with self.config_lock:
+            self._publish_config(load_config(self.config_dir))
+
+    def save_config(self, candidate: AppConfig) -> None:
+        with self.config_lock:
+            previous = self.config
+            save_config(candidate, self.config_dir)
+            try:
+                self._publish_config(candidate)
+            except Exception:
+                save_config(previous, self.config_dir)
+                self._publish_config(previous)
+                raise
+
+    def _publish_config(self, candidate: AppConfig) -> None:
+        self.config = candidate
         self.logger.set_enabled(self.config.log_enabled)
         self.limiter.update_limits(
             max_concurrent_tasks=self.config.limits.max_concurrent_tasks,
             total_cpu=self.config.limits.total_cpu,
         )
+        # The pool reads this on every container create, so a reloaded switch
+        # changes egress for new containers and leaves running ones alone.
+        pool = getattr(self, "pool", None)
+        if pool is not None:
+            pool.network = self.config.limits.network
         if self.orchestrator is not None:
             self.orchestrator.reload_config()
 
-    def save_config(self) -> None:
-        save_config(self.config, self.config_dir)
-        self.logger.set_enabled(self.config.log_enabled)
-        self.limiter.update_limits(
-            max_concurrent_tasks=self.config.limits.max_concurrent_tasks,
-            total_cpu=self.config.limits.total_cpu,
-        )
-        if self.orchestrator is not None:
-            self.orchestrator.reload_config()
+    def _warm_task_image(self) -> None:
+        with suppress(Exception):
+            self.pool.warm()
 
     def close(self) -> None:
         """Release resources owned by the application state."""
@@ -191,22 +211,45 @@ class AppState:
                 self.db.close()
 
     def project_log_filename(self, project_id: str) -> str | None:
-        try:
-            with self.db.connect() as conn:
-                return graph_store.project_log_filename(conn, project_id)
-        except Exception:
-            _recovery_logger.debug('Error handled in project_log_filename', exc_info=True)
-            return None
+        with self.db.connect() as conn:
+            return project_store.project_log_filename(conn, project_id)
 
     def attachments_dir(self, project_id: str) -> Path:
         d = self.projects_dir / project_id / "attachments"
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def delete_project_files(self, project_id: str) -> None:
+    def retry_project_cleanup(self) -> None:
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT project_id FROM project_file_cleanup").fetchall()
+        for row in rows:
+            self.finish_project_cleanup(row["project_id"])
+
+    def finish_project_cleanup(self, project_id: str) -> bool:
+        try:
+            with self.db.connect() as conn:
+                row = conn.execute(
+                    "SELECT log_filename FROM project_file_cleanup WHERE project_id = %s FOR UPDATE",
+                    (project_id,),
+                ).fetchone()
+                if row is None:
+                    return True
+                if project_store.get_project_row(conn, project_id) is not None:
+                    raise ValueError("project ID is in use")
+                self.delete_project_files(project_id, log_filename=row["log_filename"])
+                conn.execute("DELETE FROM project_file_cleanup WHERE project_id = %s", (project_id,))
+                project_store.reset_project_counter_if_empty(conn)
+                self._reserve_existing_project_ids(conn)
+            return True
+        except (OSError, ValueError):
+            _recovery_logger.exception("Project cleanup pending: %s", project_id)
+            return False
+
+    def delete_project_files(self, project_id: str, *, log_filename: str) -> None:
         target = (self.projects_dir / project_id).resolve()
         root = self.projects_dir.resolve()
-        if target == root or root not in target.parents:
+        if target.parent != root or target.name != project_id:
             raise ValueError(f"refusing to delete project path outside projects dir: {target}")
-        shutil.rmtree(target, ignore_errors=True)
-        self.logger.delete_project_logs(project_id)
+        if target.exists():
+            shutil.rmtree(target)
+        self.logger.delete_project_logs(project_id, filename=log_filename)

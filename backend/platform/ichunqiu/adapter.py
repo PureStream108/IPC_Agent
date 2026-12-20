@@ -591,7 +591,7 @@ class IchunqiuAdapter(PlatformAdapter):
     def _entry_of(info: dict[str, Any]) -> str:
         """Normalise the platform's connection string into host:port.
 
-        i春秋 answers with a shell-style hint such as "nc 39.106.53.101 34846"
+        i春秋 answers with a plain connection hint such as "nc 39.106.53.101 34846"
         for a plain TCP service, or with a full URL for a web service.
         """
 

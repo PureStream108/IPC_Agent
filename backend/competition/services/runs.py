@@ -6,6 +6,7 @@ from typing import Any
 
 from backend.competition.local import LocalPlatform
 from backend.competition.platform import CompetitionPlatform
+from backend.competition.dispatch_mode import dispatch_mode_for_start, run_dispatch_mode
 from backend.competition.services.support import (
     _recovery_logger,
     _safe_member_config,
@@ -168,7 +169,7 @@ class RunControlMixin:
 
     def _import_for_run(
         self, workflow_id: str, spec: PlatformWorkflowSpec,
-        external_ids: list[str], run_id: str,
+        external_ids: list[str], run_id: str, category_override: str | None = None,
     ) -> dict[str, Any]:
         """Import run-owned Projects while retaining deterministic test seams."""
         importer = self.ops._import
@@ -177,7 +178,13 @@ class RunControlMixin:
         except (TypeError, ValueError):
             accepts_run = True
         if accepts_run:
-            return importer(workflow_id, spec, external_ids, run_id=run_id)
+            kwargs: dict[str, Any] = {"run_id": run_id}
+            try:
+                if "category_override" in inspect.signature(importer).parameters:
+                    kwargs["category_override"] = category_override
+            except (TypeError, ValueError):
+                pass
+            return importer(workflow_id, spec, external_ids, **kwargs)
         return importer(workflow_id, spec, external_ids)
 
     def preflight(self, workflow_id: str) -> dict:
@@ -261,6 +268,15 @@ class RunControlMixin:
                 raise CompetitionConflict("idempotency key belongs to another run request")
             return self.store.run_snapshot(existing["id"])
         discovered = _select_discovered(platform.preflight(), select)
+        dispatch_mode = dispatch_mode_for_start()
+        if dispatch_mode == "pentest":
+            # START_MODE=pentest is a dispatch decision, not a per-challenge
+            # category guess: the whole benchmark enters the Pentest pipeline
+            # (goal + evidence + review) and never gets competition seats.
+            discovered = [
+                item.model_copy(update={"category": "pentest"})
+                for item in discovered
+            ]
         snapshot_limits = {
             "max_concurrent_tasks": self.state.config.limits.max_concurrent_tasks,
             "total_cpu": getattr(self.state.config.limits, "total_cpu", 0),
@@ -275,6 +291,7 @@ class RunControlMixin:
             "member_config_source": "runtime-config",
             "limits_snapshot": snapshot_limits,
             "limits": {},
+            "dispatch_mode": dispatch_mode,
         }
         if select is not None:
             snapshot["selected_external_ids"] = [
@@ -293,6 +310,7 @@ class RunControlMixin:
                 workflow["spec"],
                 [item.external_id for item in discovered],
                 run["id"],
+                category_override="pentest" if dispatch_mode == "pentest" else None,
             )["imported"]
             projects = {item["external_id"]: item["project_id"] for item in imported}
             for item in discovered:
@@ -338,6 +356,11 @@ class RunControlMixin:
             solve_count = int(solve_count) if solve_count is not None else None
         except (TypeError, ValueError):
             solve_count = None
+        flag_count = platform_data.get("flag_count")
+        try:
+            flag_count = int(flag_count) if flag_count is not None else None
+        except (TypeError, ValueError):
+            flag_count = None
         metadata: dict[str, Any] = {
             "title": item.title,
             "category": item.category,
@@ -350,6 +373,8 @@ class RunControlMixin:
         }
         if solve_count is not None:
             metadata["solve_count"] = solve_count
+        if flag_count is not None and flag_count > 0:
+            metadata["flag_count"] = flag_count
         difficulty = str(platform_data.get("difficulty") or "").strip().lower()
         if difficulty:
             metadata["difficulty"] = difficulty
@@ -468,6 +493,11 @@ class RunControlMixin:
             discovered = [
                 item for item in discovered if item.external_id in selected
             ]
+        if run_dispatch_mode(run) == "pentest":
+            discovered = [
+                item.model_copy(update={"category": "pentest"})
+                for item in discovered
+            ]
         known = {item["external_id"]: item for item in self.store.challenges(run_id)}
         new_items = [item for item in discovered if item.external_id not in known]
         projects: dict[str, str] = {}
@@ -476,6 +506,7 @@ class RunControlMixin:
                 run["workflow_id"], platform.spec,
                 [item.external_id for item in new_items],
                 run["id"],
+                category_override="pentest" if run_dispatch_mode(run) == "pentest" else None,
             )["imported"]
             projects = {item["external_id"]: item["project_id"] for item in imported}
         for item in discovered:

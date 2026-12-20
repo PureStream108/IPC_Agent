@@ -236,7 +236,7 @@ def compact_session(
     body: CompactRequest | None = None,
     service: OpsAgentService = _GET_OPS_SERVICE_DEPENDENCY,
 ):
-    """Summarize this conversation now (Codex-style manual compaction)."""
+    """Summarize this conversation now as a manual compaction."""
 
     return _call(
         service.compact_session,

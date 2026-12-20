@@ -14,6 +14,8 @@ from pathlib import Path
 import requests
 import yaml
 
+from backend.core.yaml_util import load_yaml
+
 DEFAULT_REPOSITORY = "ljagiello/ctf-skills"
 DEFAULT_REVISION = "c332c7be1b27cb64639a20124ac55ba916adef92"
 _PACKAGE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -105,7 +107,7 @@ def skill_frontmatter(text: str) -> dict[str, str]:
     if end is None:
         return {}
     try:
-        data = yaml.safe_load("\n".join(lines[1:end]))
+            data = load_yaml("\n".join(lines[1:end]))
     except yaml.YAMLError:
         return {}
     if not isinstance(data, dict):

@@ -81,7 +81,7 @@ res = d.sandbox.exec(command, timeout=_INSTALL_TIMEOUT)
 - **会话与事件**：`backend/agent/` 统一处理模型消息、工具结果、后台作业、上下文压缩与事件恢复。`agent_sessions` / `agent_events` 保存可重放历史；压缩只改变后续模型看到的上下文，不会抹掉原始事件。
 - **任务与调度**：CTF 统一由 `CompetitionRun` 调度，本地单题首次 Start 也会 adopt 为 one-challenge run；Pentest 由 Board 推进目标与证据；IPC 行动代理与比赛 Member 共用同一运行时，而不是另接一条 Agent 流水线。
 - **隔离与协作**：Member 通过沙箱接口执行命令，默认按题分配 Docker 容器，附件与产物保存在共享 workspace。长命令可交给后台作业，避免阻塞其他独立工作。primary 与 helper 先落库 `competition_messages`，再通过 ZeroMQ over UDS 通知对方；sequence 与游标 ack 支持断点重放。
-- **验证与恢复**：CTF 必须经平台判题并完成全部 Flag 才进入 `solved`；Pentest 必须取得真实文件证据、完成独立复核并证明目标才进入 `completed`。容器或席位更换后，可依据事件、黑板和游标恢复上下文。WP 与 Memory 后处理失败不会撤销已确认的结果。
+- **验证与恢复**：CTF 必须经平台判题并完成全部 Flag 才进入 `solved`；Pentest 必须取得真实文件证据、完成独立复核并证明目标才进入 `completed`。容器或席位更换后，可依据事件、观测和游标恢复上下文。WP 与 Memory 后处理失败不会撤销已确认的结果。
 - **平台与安全边界**：Workflow 必须人工确认才能执行；平台差异封装在各自 adapter 中，凭据进入 secret store，不写入运行快照或普通对话。工具与目标访问遵守任务范围及命令 guard。
 
 ---
@@ -95,6 +95,14 @@ docker compose up -d
 ```
 
 默认访问 `http://127.0.0.1:8000`
+
+选择特定模式启动：
+
+```bash
+START_MODE=CTF docker compose up -d --build
+START_MODE=Pentest docker compose up -d --build   # 默认
+START_MODE=ALL docker compose up -d --build
+```
 
 ---
 
@@ -115,33 +123,15 @@ Web 控制台提供三类工作面：
 
 - [单题调试（Project）](docs/ctf-mode.md)：Diamond–Member 单题流程、配置项、Member 能力、排错。
 - [渗透测试模式](docs/pentest.md)：多阶段渗透的 Board、目标与证据流。
+- [测试与 CI](docs/testing.md)：测试目录划分、本机运行、数据库测试与 CI job。
 
 ---
 
 ## 🏗️ 系统架构
 
-### 任务引擎：契约 / 观测 / 判断
-
-新项目默认使用 `backend/foundation/` 的三层任务引擎：**契约**固定验收项，**观测**只追加带出处、摘要和去重的原始记录，**判断**由纯函数按验收项重算；只有全部必需项 `supported` 才结案，成员声明、工作完成和观测数量都不构成完成。旧项目保留 `engine=legacy`，继续走黑板与 goal 边判定，不做数据迁移。
-
-详见 [任务引擎架构](docs/architecture/foundation.md)。
-
 ### 两条任务路径
 
 ![两条任务路径：共享 Agent 运行时分向 CTF 的 CompetitionRun、双席位协作与平台判题，以及 Pentest 的 Board、Member 和授权目标证据链](image/readme/two-task-paths.gif)
-
-| 维度 | CTF 路径（比赛） | Pentest 路径 |
-| --- | --- | --- |
-| 驱动 | Workflow 确认 → `CompetitionRun`；每 tick 同步题目、派席、判题、对账 | Diamond 的 LLM 规划轮：board 变化边沿触发 + 30s 去抖 + 600s 心跳 |
-| 调度依据 | 价值密度（分数 / 预期分钟）+ 难度 + 阶段（sweep / assault）；时间片 park 已删除，改为 `graph_idle` 判死 | Diamond 规划轮读 Board（目标 / 工作项 / 意图 / 派发）+ 每项目最多 3 席；10/25/40 阶梯降为兜底 |
-| 协作产物 | 事实、`competition_messages`（sequence + 游标）、提交记录、WP | 目标、资产、覆盖、发现、证据（含 SHA-256）|
-| 结束条件 | 平台判题 `correct` 且题目完成 → `solved`；多 flag 题继续解剩余 flag；窗口结束 → `finished` | 所有目标都有证据 → `completed` |
-| 动作集 | 派 primary / helper、park、买提示、提交、对账、WP | `add_goal` / `plan_work` / `add_intent` / `dispatch_member` / `stop_member`；兜底阶梯保留 `spawn` / `help` / `upgrade` / `park` / `reopen` / `verify` / `close` |
-| 硬约束 | 平台只读、题目授权范围；提交只走平台适配器 | `never_block` 三行禁令 + `denylist`，命中即终止该 Member |
-
-Diamond 在 CTF 里退到题内：补 Intent、生成 WP；
-
-派席由 `CompetitionService` 负责，不再由 Diamond 触发增援。
 
 ### CTF 流程
 

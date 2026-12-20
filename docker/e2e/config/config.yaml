@@ -12,6 +12,14 @@ runtime:
   sandbox_backend: local
   max_turns: 12
   member_settle_turns: 2
+  worker_stall_seconds: 3
+  worker_stall_turns: 6
+  worker_stall_cooldown_seconds: 600
+  worker_stall_episodes: 3
+  worker_advisor_retry_seconds: 1
+  worker_advisor_lease_seconds: 30
+  diamond_context_window_tokens: 14000
+  diamond_compaction_trigger_ratio: 0.60
 limits:
   max_concurrent_tasks: 2
   total_cpu: 2

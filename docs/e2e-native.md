@@ -65,14 +65,14 @@ python scripts/e2e_native.py
 
 ## Acceptance entry point
 
-`tests/test_e2e_native.py` is the repeatable pytest entry point. It skips
+`tests/e2e/test_native.py` is the repeatable pytest entry point. It skips
 unless `IPC_E2E_PG_BIN` is set, then runs the harness as a subprocess and
 requires exit code 0:
 
 ```bash
 export IPC_E2E_PG_BIN="C:/temp/ipc-pg/pgsql/bin"
 export IPC_E2E_DATABASE_URL="postgresql://postgres@127.0.0.1:15432/ipc_e2e"
-python -m pytest tests/test_e2e_native.py -q
+python -m pytest tests/e2e/test_native.py -q
 ```
 
 ## What is asserted

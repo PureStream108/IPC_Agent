@@ -6,8 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from backend.core.yaml_util import load_yaml
 from backend.memory.memory_store import _tokenize
 from backend.tools.tool_registry import ToolRegistry
 
@@ -88,7 +87,7 @@ class ToolCatalog:
         *,
         validate_documents: bool = True,
     ) -> ToolCatalog:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        data = load_yaml(Path(path).read_text(encoding="utf-8")) or {}
         groups = {str(k): str(v) for k, v in (data.get("groups") or {}).items()}
         entries = [CatalogEntry(**item) for item in data.get("entries", [])]
 

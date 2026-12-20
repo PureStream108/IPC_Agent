@@ -281,12 +281,18 @@ class InstanceCleanupMixin:
             return False
         stop_ms = int((time.monotonic() - started) * 1000)
         with self.state.db.connect() as connection:
-            connection.execute(
+            updated = connection.execute(
                 """UPDATE competition_instances SET state='stopped',updated_at=now()
-                   WHERE challenge_id=%s""",
+                   WHERE challenge_id=%s AND state <> 'stop_abandoned'""",
                 (challenge["id"],),
-            )
+            ).rowcount
         self._slot_free_at[challenge["id"]] = time.monotonic()
+        if not updated:
+            self._append_run_event_live(
+                run["id"], "instance.stopped_after_abandon",
+                {"challenge_id": challenge["id"], "stop_ms": stop_ms},
+            )
+            return True
         self._append_run_event_live(
             run["id"], "instance.stopped",
             {"challenge_id": challenge["id"], "stop_ms": stop_ms},

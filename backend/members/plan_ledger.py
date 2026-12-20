@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.members.facts import preview_text
+from backend.sandbox.output import clip
 
 HEADER = "## 已给过的方案（不是步骤清单；写下一份须对照全部，不只看最近一份）"
 OUTCOMES = {
@@ -47,7 +47,5 @@ def render_ledger(
     while len(lines) > 1 and len(HEADER + "\n" + "\n".join(lines)) > budget_chars:
         lines.pop(0)  # retain newest decisions
     room = budget_chars - len(HEADER) - 1
-    text, _ = (
-        preview_text(lines[0], room) if len(lines) == 1 else ("\n".join(lines), False)
-    )
+    text = clip(lines[0], room) if len(lines) == 1 else "\n".join(lines)
     return HEADER + "\n" + text

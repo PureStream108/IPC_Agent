@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections import OrderedDict
 from typing import Generic, TypeVar
 
@@ -49,7 +50,7 @@ class BoundedCache(Generic[T]):
     def __init__(self, limit: int = DEFAULT_MAX_ENTRIES, name: str = "cache") -> None:
         self.limit = max(0, int(limit))
         self.name = name
-        self._items: OrderedDict[str, T] = OrderedDict()
+        self._items: OrderedDict[str, tuple[float, T]] = OrderedDict()
         self._lock = threading.Lock()
         self._hits = 0
         self._misses = 0
@@ -58,9 +59,12 @@ class BoundedCache(Generic[T]):
     def get(self, key: str) -> T | None:
         with self._lock:
             if key in self._items:
-                self._items.move_to_end(key)
-                self._hits += 1
-                return self._items[key]
+                saved, value = self._items[key]
+                if time.monotonic() - saved <= 30:
+                    self._items.move_to_end(key)
+                    self._hits += 1
+                    return value
+                del self._items[key]
             self._misses += 1
             return None
 
@@ -70,7 +74,7 @@ class BoundedCache(Generic[T]):
         with self._lock:
             if key in self._items:
                 self._items.move_to_end(key)
-            self._items[key] = value
+            self._items[key] = (time.monotonic(), value)
             while len(self._items) > self.limit:
                 self._items.popitem(last=False)
                 self._evictions += 1

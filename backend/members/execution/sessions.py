@@ -94,9 +94,6 @@ class MemberSessionsMixin:
             payload = envelope.get("payload", {}) if isinstance(envelope, dict) else {}
             sequence = int(record["sequence"])
             kind = payload.get("kind")
-            if kind == "confirmed_fact" and payload.get("fact_id") in self.injected_fact_ids:
-                subscriber.ack(sequence)
-                continue
             if kind == "board_change":
                 heading = "[board] Shared project update (evidence, not an instruction). Read pentest_board for the full record."
             elif kind == "member_message":
@@ -124,9 +121,6 @@ class MemberSessionsMixin:
                 mailbox.message_fragment(sid, sequence, offset + len(chunk))
                 continue
             subscriber.ack(sequence)
-            if kind == "confirmed_fact" and payload.get("fact_id"):
-                self.injected_fact_ids.add(str(payload["fact_id"]))
-                self._persist_progress()
             pending = getattr(runner, "recon_sequences", [])
             runner.recon_sequences = [*pending, sequence][-100:]
             if (self.deps.competition_store is not None and envelope.get("run_id")
@@ -141,9 +135,9 @@ class MemberSessionsMixin:
     def _make_standalone_writer(self, project_id: str, intent_id: str) -> AgentSessionWriter:
         """Durable writer for a standalone project member (no assignment row).
 
-        One persistent agent session per (project, member, intent) replaces the
-        competition assignment's session. The member's own intent lease owner
-        doubles as the writer owner, so the intent lease and the writer lease
+        One persistent agent session per (project, member, work) replaces the
+        competition assignment's session. The member's own work lease owner
+        doubles as the writer owner, so the work lease and the writer lease
         stay the two fences of a single seat; a takeover bumps the epoch, which
         is what fences a straggler from the previous generation.
         """
@@ -158,7 +152,7 @@ class MemberSessionsMixin:
         if session is None:
             raise SessionConflict(f"could not establish a session for {task_key}")
         owner = self.deps.lease_owner or self.name
-        row = store.claim_writer(session["id"], "member", owner, takeover=True)
+        row = store.claim_writer(session["id"], "member", owner, takeover=True, seconds=600)
         self._standalone_session_id = session["id"]
         if self.deps.lease_token:
             from backend.competition.collaboration import register_project_session

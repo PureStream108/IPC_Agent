@@ -121,9 +121,9 @@ check(app.opsNextCalls.length === 0, '/compact was queued instead of running on 
 const sidebar = loadApp(root);
 
 const groupKeys = sidebar.projectStatusGroups.map((group) => group.key);
-check(groupKeys.join() === 'solved,running,created,stopped', 'unexpected groups: ' + groupKeys);
+check(groupKeys.join() === 'solved,running,created,pending,stopped', 'unexpected groups: ' + groupKeys);
 for (const [status, expected] of [
-  ['solved', 'solved'], ['completed', 'solved'], ['flag_found', 'solved'], ['running', 'running'],
+  ['solved', 'solved'], ['completed', 'solved'], ['flag_found', 'pending'], ['running', 'running'],
   ['created', 'created'], ['stopped', 'stopped'], ['timeout', 'stopped'],
   ['infra_error', 'stopped'], ['failed', 'stopped'],
 ]) {
@@ -146,15 +146,15 @@ const ordered = [...sidebar.projects].sort(
     || (a.id < b.id ? 1 : -1)
 );
 check(
-  ordered.map((p) => p.id).join() === 'proj_005,proj_004,proj_003,proj_002,proj_006,proj_001',
+  ordered.map((p) => p.id).join() === 'proj_004,proj_003,proj_002,proj_005,proj_006,proj_001',
   'wrong project order: ' + ordered.map((p) => p.id + ':' + p.status).join()
 );
 
 check(sidebar.filteredProjects().length === 6, 'no filter must show every project');
 sidebar.toggleProjectStatusFilter('solved');
-check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_004,proj_005', 'solved filter wrong');
+check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_004', 'solved filter wrong');
 sidebar.toggleProjectStatusFilter('running');
-check(sidebar.filteredProjects().length === 3, 'two selected groups should show three projects');
+check(sidebar.filteredProjects().length === 2, 'two selected groups should show two projects');
 sidebar.toggleProjectStatusFilter('solved');
 check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_003', 'deselecting a group failed');
 check(sidebar.projectStatusGroupCount('stopped') === 2, 'stopped count should include failed');

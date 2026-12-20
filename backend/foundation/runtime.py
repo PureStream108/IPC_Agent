@@ -4,25 +4,6 @@ from __future__ import annotations
 
 from backend.foundation import controller, ledger, store
 from backend.foundation.context import member_view
-from backend.foundation.models import ENGINE_FOUNDATION, ENGINE_LEGACY
-
-
-def engine_for(config) -> str:
-    runtime = getattr(config, "runtime", None)
-    enabled = bool(getattr(runtime, "foundation_enabled", True))
-    return ENGINE_FOUNDATION if enabled else ENGINE_LEGACY
-
-
-def project_engine(db, project_id: str) -> str:
-    try:
-        with db.connect() as conn:
-            return store.engine(conn, project_id)
-    except Exception:
-        return ENGINE_LEGACY
-
-
-def project_is_foundation(db, project_id: str) -> bool:
-    return project_engine(db, project_id) == ENGINE_FOUNDATION
 
 
 def bootstrap(db, project_id: str) -> dict:

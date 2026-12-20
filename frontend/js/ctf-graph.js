@@ -9,91 +9,46 @@ function ipcCtfGraph() {
           const size=this.nodeSize(data.label,data.ntype);
           nodes.push({data:{id,...data,width:size.width,height:size.height}});
         };
-        for(const a of d.agents){
-          add(a.name,{label:a.name.toUpperCase(),ntype:a.role,kind:"agent",agent:a.name,state:a.state});
+        for(const item of this.foundationItems()){
+          const key=String(item?.key||""); if(!key) continue;
+          const result=this.resultKey(item.result);
+          add(this.itemNodeId(key),{label:this.itemGraphLabel(item),ntype:"item",kind:"item",itemKey:key,itemKind:String(item.kind||"item"),result,required:item.required!==false,description:String(item.description||"")});
         }
-        for(const f of d.facts){
-          const t=f.id==="origin"?"origin":(f.id==="goal"?"goal":"fact");
-          const prefix=f.id==="origin"?"ORIGIN":f.id==="goal"?"GOAL":f.id;
-          add("fact:"+f.id,{label:prefix+": "+this.truncate(f.description,42),ntype:t,kind:"fact",factId:f.id,description:f.description});
-        }
-        if(have.has("fact:origin")&&have.has("ipc")){
-          edges.push({data:{id:"origin_ipc",source:"fact:origin",target:"ipc",etype:"orch",label:"start"}});
-        }
-        for(const a of d.agents){
-          const contextSource=this.memberContextSource(a.name);
-          const contextEdge=this.memberContextEdgeId(a.name);
-          if(a.role==="member"&&contextSource&&contextEdge&&have.has(contextSource)&&have.has(a.name)){
-            edges.push({data:{id:contextEdge,source:contextSource,target:a.name,etype:"context",label:"context"}});
+        for(const unit of this.foundationWork()){
+          if(unit?.id===null||unit?.id===undefined) continue;
+          const status=this.workStatus(unit.status);
+          const itemKey=String(unit.item||"");
+          add(this.workNodeId(unit.id),{label:this.workGraphLabel(unit,status),ntype:"work_"+status,kind:"work",workId:unit.id,itemKey,workStatus:status,member:unit.member||null,question:String(unit.question||"")});
+          if(itemKey&&have.has(this.itemNodeId(itemKey))){
+            edges.push({data:{id:this.workEdgeId(unit.id,itemKey),source:this.workNodeId(unit.id),target:this.itemNodeId(itemKey),etype:"work",label:""}});
           }
         }
-        const addDerivation=(intent, target, kind, label="")=>{
-          for(const source of this.intentDisplaySources(intent)){
-            if(have.has(source)){
-              edges.push({data:{id:this.derivationEdgeId(intent,source),source,target,etype:kind,intentId:intent.id,label}});
-            }
-          }
-        };
-        for(const i of d.intents){
-          const intentNode=this.intentNodeId(i);
-          const ntype=i.to ? "intent_done" : (i.worker ? "in_progress" : "unclaimed");
-          const label=this.intentGraphLabel(i);
-          add(intentNode,{label,ntype,kind:"intent",intentId:i.id,description:i.description,creator:i.creator,worker:i.worker});
-          addDerivation(i,intentNode,i.to ? "derive" : "explore",i.to ? "" : (i.description||"explore"));
-          if(i.to&&have.has("fact:"+i.to)){
-            edges.push({data:{id:this.intentResultEdgeId(i),source:intentNode,target:"fact:"+i.to,etype:"create",intentId:i.id,label:""}});
+        for(const seat of this.projectMembers()){
+          const name=String(seat?.member||""); if(!name) continue;
+          add(this.memberNodeId(name),{label:name.toUpperCase(),ntype:"member",kind:"member",member:name,workId:seat.work_id??null,itemKey:String(seat.item_key||"")});
+          if(seat.work_id!==null&&seat.work_id!==undefined&&have.has(this.workNodeId(seat.work_id))){
+            edges.push({data:{id:this.memberEdgeId(name,seat.work_id),source:this.memberNodeId(name),target:this.workNodeId(seat.work_id),etype:"context",label:""}});
           }
         }
-        const resolve=(ref)=>{ if(ref.startsWith("fact:"))return ref; if(ref.startsWith("intent:"))return ref;
-          if(ref==="flag"){add("flag",{label:"FLAG",ntype:"flag",kind:"special",specialId:"flag"});return "flag";}
-          if(ref==="wp"){add("wp",{label:"WP",ntype:"wp",kind:"special",specialId:"wp"});return "wp";}
-          return ref; };
-        for(const l of d.agent_links){ if(!["start","assign","flag","wp","return","curate"].includes(l.kind)) continue; const s=resolve(l.src),t=resolve(l.dst); if(!have.has(s)||!have.has(t)) continue;
-          edges.push({data:{id:"L"+l.id,source:s,target:t,etype:l.kind==="curate"?"curate":"orch",label:l.kind==="curate"?"审阅":l.kind}}); }
         return {nodes,edges:this.decorateCtfEdges(edges)};
       },
       truncate(text,n){ text=(text||"").trim(); return text.length>n ? text.slice(0,n-1)+"..." : text; },
-      agentRecord(name){ return this.current ? this.current.agents.find(a=>a.name===name) || null : null; },
-      agentRole(name){ return this.agentRecord(name)?.role || ""; },
-      originDisplaySource(owner=null){ return owner || (this.agentRecord("aventurine") ? "aventurine" : null); },
-      intentNodeId(intent){ const id=typeof intent==="string" ? intent : intent?.id; return "intent:"+id; },
-      derivationEdgeId(intent,source){ return `P${intent.id}_${source.replace(/[^A-Za-z0-9_-]/g,"_")}`; },
-      intentResultEdgeId(intent){ return `R${intent.id}_${String(intent.to||"open").replace(/[^A-Za-z0-9_-]/g,"_")}`; },
-      intentGraphLabel(intent){
-        const desc=this.truncate(intent?.description || "explore", intent?.to ? 34 : 28);
-        const creator=intent?.creator || "-";
-        const worker=intent?.worker || "-";
-        return `${intent?.id || "intent"}: ${desc}\nC: ${creator}\nW: ${worker}`;
-      },
-      memberContextSource(name){
-        const agent=this.agentRecord(name);
-        if(!agent||agent.role!=="member"||!agent.start_fact_id||agent.start_fact_id==="origin") return null;
-        return "fact:"+agent.start_fact_id;
-      },
-      memberContextEdgeId(name){
-        const source=this.memberContextSource(name);
-        return source ? `C${name}_${source.replace(/[^A-Za-z0-9_-]/g,"_")}` : null;
-      },
-      memberForIntent(intent){
-        if(!this.current||!intent) return null;
-        if(intent.creator && this.agentRole(intent.creator)==="member") return intent.creator;
-        const linked=this.current.agent_links.find(l=>l.kind==="explore" && l.dst===`intent:${intent.id}` && this.agentRole(l.src)==="member");
-        if(linked) return linked.src;
-        if(intent.worker && this.agentRole(intent.worker)==="member") return intent.worker;
-        return null;
-      },
-      intentDisplayOwner(intent){ return this.memberForIntent(intent); },
-      intentDisplaySources(intent){
-        const owner=this.memberForIntent(intent);
-        const from=Array.isArray(intent?.from) ? intent.from : [];
-        const facts=from.filter(fid=>fid&&fid!=="origin").map(fid=>"fact:"+fid);
-        if(facts.length) return facts;
-        if(from.includes("origin")){
-          const originSource=this.originDisplaySource(owner);
-          return originSource ? [originSource] : [];
-        }
-        return owner ? [owner] : [];
-      },
+      foundationPayload(){ const foundation=this.current?.foundation; return foundation&&typeof foundation==="object"&&!Array.isArray(foundation) ? foundation : {}; },
+      foundationItems(){ const items=this.foundationPayload().items; return Array.isArray(items) ? items : []; },
+      foundationWork(){ const work=this.foundationPayload().work; return Array.isArray(work) ? work : []; },
+      itemNodeId(key){ return "item:"+key; },
+      workNodeId(id){ return "work:"+id; },
+      memberNodeId(name){ return "member:"+name; },
+      workEdgeId(id,itemKey){ return `E${id}_${String(itemKey).replace(/[^A-Za-z0-9_-]/g,"_")}`; },
+      memberEdgeId(name,workId){ return `C${String(name).replace(/[^A-Za-z0-9_-]/g,"_")}_${workId}`; },
+      resultKey(result){ return CTF_RESULT_LABELS[result] ? result : ""; },
+      resultLabel(result){ return CTF_RESULT_LABELS[this.resultKey(result)] || "待判定"; },
+      resultClass(result){ return CTF_RESULT_CLASSES[this.resultKey(result)] || "bg-slate-100 text-slate-500"; },
+      workStatus(status){ return CTF_WORK_LABELS[status] ? status : "open"; },
+      workStatusLabel(status){ return CTF_WORK_LABELS[this.workStatus(status)]; },
+      itemGraphLabel(item){ return `${this.truncate(item?.description||item?.key||"item",40)}\n${this.resultLabel(item?.result)}`; },
+      workGraphLabel(unit,status){ return `w${unit.id} · ${this.truncate(unit?.item||unit?.kind||"work",18)}\n${this.workStatusLabel(status)}${unit.member?" · "+unit.member:""}`; },
+      itemWorkCount(key){ return this.foundationWork().filter(unit=>String(unit?.item||"")===String(key)).length; },
       decorateCtfEdges(edges){
         const groups=new Map();
         for(const edge of edges){
@@ -102,11 +57,11 @@ function ipcCtfGraph() {
           if(!groups.has(key)) groups.set(key,[]);
           groups.get(key).push(data);
         }
-        const colors={create:"#059669",derive:"#8b5cf6",explore:"#d97706",context:"#7ca6c5",orch:"#6366f1",curate:"#7c3aed"};
+        const colors={work:"#8b5cf6",context:"#7ca6c5"};
         for(const group of groups.values()){
           group.forEach((data,index)=>{
             const offset=group.length===1 ? 32 : (index-(group.length-1)/2)*48;
-            data.curveStyle=data.etype==="context" ? "taxi" : data.etype==="create" ? "bezier" : "unbundled-bezier";
+            data.curveStyle=data.etype==="context" ? "taxi" : "unbundled-bezier";
             data.curveDistances=[data.source>data.target ? -offset : offset];
             data.curveWeights=[0.5];
             data.lineColor=colors[data.etype]||"#94a3b8";
@@ -119,26 +74,21 @@ function ipcCtfGraph() {
         const common={"text-valign":"center","text-halign":"center","font-family":fontFamily};
         return [
           {selector:"node",style:{...common,"label":"data(label)","color":"#1e293b","font-size":"11px","font-weight":600,"line-height":1.38,"text-wrap":"wrap","text-max-width":"156px","text-overflow-wrap":"anywhere","width":"data(width)","height":"data(height)","shape":"round-rectangle","background-color":"#fff","border-width":1.5,"border-color":"#818cf8","overlay-opacity":0}},
-          {selector:'node[ntype="origin"]',style:{"background-color":"#ecfeff","border-color":"#0891b2","color":"#155e75","text-max-width":"122px"}},
-          {selector:'node[ntype="goal"]',style:{"background-color":"#fff1f2","border-color":"#e11d48","color":"#9f1239","text-max-width":"122px"}},
-          {selector:'node[ntype="ipc"]',style:{"background-color":"#312e81","border-color":"#312e81","border-width":2,"color":"#fff","text-max-width":"120px"}},
-          {selector:'node[ntype="diamond"]',style:{"background-color":"#fff7ed","border-color":"#ea580c","color":"#9a3412","shape":"cut-rectangle","text-max-width":"100px"}},
+          {selector:'node[ntype="item"]',style:{"background-color":"#f8fafc","border-color":"#94a3b8","text-max-width":"150px"}},
+          {selector:'node[ntype="item"][result="supported"]',style:{"background-color":"#ecfdf5","border-color":"#059669","color":"#065f46"}},
+          {selector:'node[ntype="item"][result="contradicted"]',style:{"background-color":"#fff1f2","border-color":"#e11d48","color":"#9f1239"}},
+          {selector:'node[ntype="item"][result="insufficient"]',style:{"background-color":"#fffbeb","border-color":"#d97706","color":"#92400e"}},
+          {selector:'node[ntype="item"][result="not_applicable"]',style:{"background-color":"#f1f5f9","border-color":"#94a3b8","border-style":"dashed","color":"#64748b"}},
+          {selector:'node[ntype="work_open"]',style:{"background-color":"#f1f5f9","border-color":"#94a3b8","border-style":"dashed","color":"#64748b","font-size":"10px","text-max-width":"140px"}},
+          {selector:'node[ntype="work_claimed"]',style:{"background-color":"#fffbeb","border-color":"#d97706","color":"#92400e","font-size":"10px","text-max-width":"140px"}},
+          {selector:'node[ntype="work_done"]',style:{"background-color":"#f5f3ff","border-color":"#8b5cf6","color":"#5b21b6","font-size":"10px","text-max-width":"140px"}},
+          {selector:'node[ntype="work_dropped"]',style:{"background-color":"#fff1f2","border-color":"#fb7185","border-style":"dashed","color":"#9f1239","font-size":"10px","text-max-width":"140px"}},
           {selector:'node[ntype="member"]',style:{"background-color":"#f0f9ff","border-color":"#0284c7","color":"#075985","shape":"hexagon","text-max-width":"100px"}},
-          {selector:'node[ntype="curator"]',style:{"background-color":"#f5f3ff","border-color":"#7c3aed","color":"#5b21b6","shape":"hexagon","text-max-width":"116px"}},
-          {selector:'node[ntype="flag"]',style:{"background-color":"#059669","border-color":"#059669","shape":"diamond","color":"#fff","width":64,"height":64}},
-          {selector:'node[ntype="wp"]',style:{"background-color":"#eff6ff","border-color":"#3b82f6","color":"#1d4ed8","shape":"round-tag","text-max-width":"96px"}},
-          {selector:'node[ntype="intent_done"]',style:{"background-color":"#f5f3ff","border-color":"#8b5cf6","color":"#5b21b6","font-size":"10px","text-max-width":"148px"}},
-          {selector:'node[ntype="in_progress"]',style:{"background-color":"#fffbeb","border-color":"#d97706","color":"#92400e","font-size":"10px","text-max-width":"148px"}},
-          {selector:'node[ntype="unclaimed"]',style:{"background-color":"#f1f5f9","border-color":"#94a3b8","border-style":"dashed","color":"#64748b","font-size":"10px","text-max-width":"148px"}},
           {selector:"node.manual",style:{"underlay-color":"#6366f1","underlay-opacity":0.12,"underlay-padding":5}},
           {selector:"node.is-dragging",style:{"border-color":"#4338ca","border-width":2.5,"underlay-opacity":0.2,"z-index":1000,"opacity":1}},
           {selector:"edge",style:{"width":1.8,"curve-style":"data(curveStyle)","control-point-step-size":44,"control-point-distances":"data(curveDistances)","control-point-weights":"data(curveWeights)","taxi-direction":"vertical","taxi-turn":36,"taxi-turn-min-distance":16,"line-color":"data(lineColor)","target-arrow-color":"data(lineColor)","target-arrow-shape":"triangle","target-arrow-fill":"filled","arrow-scale":0.8,"line-cap":"round","opacity":0.82,"label":"data(label)","font-size":"9px","color":"#64748b","min-zoomed-font-size":10,"text-rotation":"autorotate","text-margin-y":-8,"text-max-width":"180px","text-wrap":"ellipsis","text-background-color":"#f8fafc","text-background-opacity":0.95,"text-background-padding":3,"text-border-width":1,"text-border-color":"#e2e8f0","text-border-opacity":0.65}},
-          {selector:'edge[etype="create"]',style:{"width":2.1,"color":"#047857","text-background-color":"#ecfdf5"}},
-          {selector:'edge[etype="derive"]',style:{"color":"#6d28d9","text-background-color":"#f5f3ff"}},
-          {selector:'edge[etype="explore"]',style:{"line-style":"dashed","line-dash-pattern":[10,7],"color":"#b45309","text-background-color":"#fffbeb"}},
+          {selector:'edge[etype="work"]',style:{"color":"#6d28d9","text-background-color":"#f5f3ff"}},
           {selector:'edge[etype="context"]',style:{"line-style":"dashed","line-dash-pattern":[3,5],"width":1.6}},
-          {selector:'edge[etype="orch"]',style:{"line-style":"dashed","line-dash-pattern":[2,5],"width":2.2,"color":"#4f46e5","line-gradient-stop-colors":"#6366f1 #06b6d4","line-gradient-stop-positions":"0% 100%"}},
-          {selector:'edge[etype="curate"]',style:{"line-style":"dashed","line-dash-pattern":[6,5],"color":"#7c3aed","text-background-color":"#f5f3ff"}},
           {selector:"node.focus",style:{"border-width":2.8,"border-color":"#4338ca","z-index":1000,"underlay-color":"#6366f1","underlay-opacity":0.14,"underlay-padding":6,"overlay-color":"#c7d2fe","overlay-opacity":0.12,"overlay-padding":7}},
           {selector:"edge.focus",style:{"width":2.8,"opacity":1,"z-index":1000,"overlay-color":"#93c5fd","overlay-opacity":0.18,"overlay-padding":5}},
           {selector:".highlight",style:{"z-index":999}},
@@ -148,18 +98,13 @@ function ipcCtfGraph() {
         ]; },
       layoutOpts(fit=true, animate=true){ return {name:"dagre",rankDir:"TB",ranker:"longest-path",nodeSep:88,rankSep:116,edgeSep:36,padding:64,fit,animate,animationDuration:520,animationEasing:"ease-in-out-cubic"}; },
       nodeSize(label,ntype){
-        if(ntype==="flag") return {width:64,height:64};
         const presets={
-          origin:{fontSize:11,maxTextWidth:122,minWidth:106,minHeight:54,paddingX:16,paddingY:12},
-          goal:{fontSize:11,maxTextWidth:122,minWidth:106,minHeight:54,paddingX:16,paddingY:12},
-          ipc:{fontSize:11,maxTextWidth:120,minWidth:106,minHeight:58,paddingX:18,paddingY:14},
-          diamond:{fontSize:11,maxTextWidth:100,minWidth:110,minHeight:58,paddingX:18,paddingY:14},
+          item:{fontSize:11,maxTextWidth:150,minWidth:108,minHeight:56,paddingX:16,paddingY:12},
+          work_open:{fontSize:10,maxTextWidth:140,minWidth:100,minHeight:58,paddingX:16,paddingY:13},
+          work_claimed:{fontSize:10,maxTextWidth:140,minWidth:100,minHeight:58,paddingX:16,paddingY:13},
+          work_done:{fontSize:10,maxTextWidth:140,minWidth:100,minHeight:58,paddingX:16,paddingY:13},
+          work_dropped:{fontSize:10,maxTextWidth:140,minWidth:100,minHeight:58,paddingX:16,paddingY:13},
           member:{fontSize:11,maxTextWidth:100,minWidth:112,minHeight:64,paddingX:18,paddingY:14},
-          curator:{fontSize:11,maxTextWidth:116,minWidth:116,minHeight:64,paddingX:18,paddingY:14},
-          wp:{fontSize:11,maxTextWidth:96,minWidth:84,minHeight:48,paddingX:16,paddingY:12},
-          in_progress:{fontSize:10,maxTextWidth:148,minWidth:108,minHeight:72,paddingX:16,paddingY:13},
-          intent_done:{fontSize:10,maxTextWidth:148,minWidth:108,minHeight:72,paddingX:16,paddingY:13},
-          unclaimed:{fontSize:10,maxTextWidth:148,minWidth:108,minHeight:72,paddingX:16,paddingY:13},
         };
         const preset=presets[ntype]||{fontSize:11,maxTextWidth:156,minWidth:92,minHeight:54,paddingX:18,paddingY:12};
         const measured=this.measureWrappedText(label,preset.maxTextWidth,preset.fontSize);
@@ -196,12 +141,10 @@ function ipcCtfGraph() {
       anchorPositionFromIds(nodeIds,previousPositions,offset=36){
         const anchors=[];
         for(const nodeId of nodeIds){
+          if(!nodeId) continue;
           const direct=this.cy?.getElementById(nodeId);
           if(direct?.length){ anchors.push({x:direct.position("x"),y:direct.position("y")}); continue; }
-          const cyId=nodeId.startsWith("fact:")?nodeId:"fact:"+nodeId;
-          const existing=this.cy?.getElementById(cyId);
-          if(existing?.length){ anchors.push({x:existing.position("x"),y:existing.position("y")}); continue; }
-          const previous=previousPositions.get(nodeId)||previousPositions.get(cyId);
+          const previous=previousPositions.get(nodeId);
           if(previous) anchors.push(previous);
         }
         if(!anchors.length) return null;
@@ -210,19 +153,15 @@ function ipcCtfGraph() {
       },
       initialPositionForNode(nodeData,previousPositions){
         if(!this.current) return null;
-        if(nodeData.kind==="intent"){
-          const previous=previousPositions.get(nodeData.id);
-          if(previous) return previous;
-          const intent=this.current.intents.find(i=>i.id===nodeData.intentId);
-          return intent ? this.anchorPositionFromIds(this.intentDisplaySources(intent),previousPositions,32) : null;
+        const previous=previousPositions.get(nodeData.id);
+        if(previous) return previous;
+        if(nodeData.kind==="work"){
+          return nodeData.itemKey ? this.anchorPositionFromIds([this.itemNodeId(nodeData.itemKey)],previousPositions,32) : null;
         }
-        if(nodeData.kind==="fact"){
-          const intent=this.current.intents.find(i=>i.to===nodeData.factId);
-          if(!intent) return null;
-          const intentPosition=previousPositions.get(this.intentNodeId(intent))||previousPositions.get("ph:"+intent.id);
-          if(intentPosition) return intentPosition;
-          return this.anchorPositionFromIds([this.intentNodeId(intent)],previousPositions,44)
-            || this.anchorPositionFromIds(this.intentDisplaySources(intent),previousPositions,44);
+        if(nodeData.kind==="member"){
+          const workId=nodeData.workId;
+          if(workId===null||workId===undefined) return null;
+          return this.anchorPositionFromIds([this.workNodeId(workId)],previousPositions,44);
         }
         return null;
       },
@@ -332,7 +271,7 @@ function ipcCtfGraph() {
               this.fadeInFreshElement(added);
               changed=true;
             } else {
-              const keys=["ntype","label","description","width","height","state"];
+              const keys=["ntype","label","itemKey","workId","workStatus","member","result","width","height"];
               if(keys.some(key=>existing.data(key)!==data.data[key])){ existing.data(data.data); changed=true; }
             }
           }
@@ -369,18 +308,58 @@ function ipcCtfGraph() {
       clearSelection(){ this.selectedNode=null; this.ctfInspectorOpen=false; if(this.cy)this.cy.elements().removeClass('highlight focus faded'); },
       onNodeTap(e){
         const n=e.target, kind=n.data('kind');
-        if(kind==="fact") this.selectFact(n.data('factId'));
-        else if(kind==="intent") this.selectIntent(n.data('intentId'));
-        else if(kind==="agent") this.selectAgent(n.data('agent'));
-        else if(kind==="special") this.selectSpecial(n.data('specialId'));
+        if(kind==="item") this.selectItem(n.data('itemKey'));
+        else if(kind==="work") this.selectWork(n.data('workId'));
+        else if(kind==="member") this.selectMember(n.data('member'));
         this.sideTab="detail"; this.ctfInspectorOpen=true;
       },
-      onEdgeTap(e){ const iid=e.target.data('intentId'); if(iid) this.selectIntent(iid); this.sideTab="detail"; this.ctfInspectorOpen=true; },
-      selectFact(id){ this.selectedNode={type:"fact",id}; this.applyLineageHighlightForFact(id); },
-      selectIntent(id){ this.selectedNode={type:"intent",id}; this.applyLineageHighlightForIntent(id); },
-      selectAgent(id){ this.selectedNode={type:"agent",id}; this.applyFocus([id],[]); },
-      selectSpecial(id){ this.selectedNode={type:"special",id}; this.applyFocus([id],[]); },
-      refreshGraphDecorations(){ if(!this.selectedNode||!this.cy)return; if(this.selectedNode.type==="fact")this.applyLineageHighlightForFact(this.selectedNode.id); if(this.selectedNode.type==="intent")this.applyLineageHighlightForIntent(this.selectedNode.id); if(this.selectedNode.type==="agent")this.applyFocus([this.selectedNode.id],[]); if(this.selectedNode.type==="special")this.applyFocus([this.selectedNode.id],[]); },
+      onEdgeTap(e){
+        const edge=e.target;
+        this.selectedNode=null;
+        this.applyFocus([edge.data("source"),edge.data("target")],[edge.id()]);
+        this.sideTab="detail"; this.ctfInspectorOpen=true;
+      },
+      selectItem(key){ this.selectedNode={type:"item",key}; this.applyGraphFocus(); },
+      selectWork(id){ this.selectedNode={type:"work",id}; this.applyGraphFocus(); },
+      selectMember(name){ this.selectedNode={type:"member",name}; this.applyGraphFocus(); },
+      selectedNodeElement(){
+        const node=this.selectedNode;
+        if(!node||!this.cy) return null;
+        const id=node.type==="item" ? this.itemNodeId(node.key) : node.type==="work" ? this.workNodeId(node.id) : node.type==="member" ? this.memberNodeId(node.name) : null;
+        if(!id) return null;
+        const element=this.cy.getElementById(id);
+        return element&&element.length ? element : null;
+      },
+      selectedItemRecord(){ return this.selectedNode?.type==="item" ? this.foundationItems().find(item=>String(item?.key)===String(this.selectedNode.key))||null : null; },
+      selectedWorkRecord(){ return this.selectedNode?.type==="work" ? this.foundationWork().find(unit=>String(unit?.id)===String(this.selectedNode.id))||null : null; },
+      selectedMemberRecord(){ return this.selectedNode?.type==="member" ? this.projectMembers().find(seat=>String(seat?.member)===String(this.selectedNode.name))||null : null; },
+      applyGraphFocus(){
+        if(!this.cy||!this.selectedNode) return;
+        const node=this.selectedNodeElement(); if(!node) return;
+        const ids=new Set([node.id()]);
+        const kind=node.data("kind");
+        if(kind==="item"){
+          this.cy.nodes('[kind="work"]').forEach(unit=>{
+            if(unit.data("itemKey")!==node.data("itemKey")) return;
+            ids.add(unit.id());
+            const member=unit.data("member");
+            if(member) ids.add(this.memberNodeId(member));
+          });
+        } else if(kind==="work"){
+          if(node.data("itemKey")) ids.add(this.itemNodeId(node.data("itemKey")));
+          if(node.data("member")) ids.add(this.memberNodeId(node.data("member")));
+        } else if(kind==="member"){
+          const workId=node.data("workId");
+          if(workId!==null&&workId!==undefined){
+            ids.add(this.workNodeId(workId));
+            const unit=this.cy.getElementById(this.workNodeId(workId));
+            if(unit&&unit.length&&unit.data("itemKey")) ids.add(this.itemNodeId(unit.data("itemKey")));
+          }
+        }
+        const edges=this.cy.edges().filter(edge=>ids.has(edge.data("source"))&&ids.has(edge.data("target")));
+        this.applyFocus([...ids],[...edges.map(edge=>edge.id())]);
+      },
+      refreshGraphDecorations(){ if(!this.selectedNode||!this.cy)return; this.applyGraphFocus(); },
       startEdgeFlow(){
         if(!this.cy || this.workspaceMode!=="ctf" || this._flowFrame || !this.edgeFlowEnabled || this.ctfReducedMotion) return;
         if(typeof document!=="undefined" && document.hidden) return;
@@ -388,7 +367,7 @@ function ipcCtfGraph() {
           this._flowFrame=null;
           if(!this.cy || this.workspaceMode!=="ctf" || !this.edgeFlowEnabled || this.ctfReducedMotion || document.hidden) return;
           if(!this._lastFlowAt || now-this._lastFlowAt>=40){
-            this.cy.edges('[etype = "explore"], [etype = "orch"]').style("line-dash-offset",-(now/48)%64);
+            this.cy.edges('[etype = "work"], [etype = "context"]').style("line-dash-offset",-(now/48)%64);
             this._lastFlowAt=now;
           }
           this._flowFrame=window.requestAnimationFrame(tick);
@@ -412,82 +391,52 @@ function ipcCtfGraph() {
         const visible=nodes.add(edges); if(visible.length===0) return;
         this.cy.elements().not(visible).addClass('faded');
       },
-      collectIntentElements(intent,nodeIds,edgeIds){
-        const intentNode=this.intentNodeId(intent);
-        nodeIds.add(intentNode);
-        if(intent.to){
-          nodeIds.add("fact:"+intent.to);
-          edgeIds.add(this.intentResultEdgeId(intent));
-        }
-        for(const source of this.intentDisplaySources(intent)){
-          nodeIds.add(source); edgeIds.add(this.derivationEdgeId(intent,source));
-          if(this.agentRole(source)==="member"){
-            const contextSource=this.memberContextSource(source);
-            const contextEdge=this.memberContextEdgeId(source);
-            if(contextSource) nodeIds.add(contextSource);
-            if(contextEdge) edgeIds.add(contextEdge);
-          }
-        }
-      },
-      collectFactLineage(fid){
-        const facts=new Set(), intents=new Set();
-        const walkFact=(id)=>{ if(facts.has(id)||!this.current)return; facts.add(id); for(const i of this.current.intents){ if(i.to===id) walkIntent(i.id); } };
-        const walkIntent=(id)=>{ if(intents.has(id)||!this.current)return; intents.add(id); const i=this.current.intents.find(x=>x.id===id); if(!i)return; for(const s of i.from){ if(s!=="origin") walkFact(s); } };
-        walkFact(fid); return {facts,intents};
-      },
-      applyLineageHighlightForIntent(iid){
-        if(!this.cy||!this.current)return; const i=this.current.intents.find(x=>x.id===iid); if(!i)return;
-        const nodeIds=new Set(), edgeIds=new Set(); this.collectIntentElements(i,nodeIds,edgeIds);
-        this.applyFocus([...nodeIds],[...edgeIds]);
-      },
-      applyLineageHighlightForFact(fid){
-        if(!this.cy||!this.current)return; const {facts,intents}=this.collectFactLineage(fid);
-        const nodeIds=new Set([...facts].map(x=>"fact:"+x)), edgeIds=new Set();
-        for(const iid of intents){ const i=this.current.intents.find(x=>x.id===iid); if(i)this.collectIntentElements(i,nodeIds,edgeIds); }
-        nodeIds.add("fact:"+fid); this.applyFocus([...nodeIds],[...edgeIds]);
-      },
-      getFactRecord(fid){ return this.current ? this.current.facts.find(f=>f.id===fid) || null : null; },
-      selectedFactId(){ return this.selectedNode?.type==="fact" ? this.selectedNode.id : null; },
-      selectedFactRecord(){ const id=this.selectedFactId(); return id ? this.getFactRecord(id) : null; },
-      selectedFactProducingIntent(){ const id=this.selectedFactId(); return id&&this.current ? this.current.intents.find(i=>i.to===id) || null : null; },
-      selectedIntentId(){ return this.selectedNode?.type==="intent" ? this.selectedNode.id : null; },
-      selectedIntentRecord(){ const id=this.selectedIntentId(); return id&&this.current ? this.current.intents.find(i=>i.id===id) || null : null; },
-      selectedAgentRecord(){ const id=this.selectedNode?.type==="agent" ? this.selectedNode.id : null; return id&&this.current ? this.current.agents.find(a=>a.name===id) || null : null; },
-      selectedSpecialId(){ return this.selectedNode?.type==="special" ? this.selectedNode.id : null; },
-      selectedSpecialLabel(){ return this.selectedSpecialId()==="flag" ? "Flag Captured" : this.selectedSpecialId()==="wp" ? "Writeup" : "Stage"; },
-      intentStatusClass(i){ if(i.to) return "text-teal-600"; return i.worker ? "text-amber-600" : "text-slate-400"; },
-      intentStatusLabel(i){ if(i.to) return "Concluded"; return i.worker ? "In Progress" : "Unclaimed"; },
       nodeThoughts(){
-        const node=this.selectedNode; if(!node) return [];
+        const node=this.selectedNode; if(!node||node.type!=="member") return [];
         const entries=[...this.llmEntries,...this.logEntries];
-        if(node.type==="agent") return entries.filter(e=>e.member===node.id || e.worker===node.id).slice(-12).reverse();
-        if(node.type==="intent"){
-          const intent=this.selectedIntentRecord();
-          const worker=intent?.worker;
-          return entries.filter(e=>e.intent===node.id || e.intent_id===node.id || (worker && (e.member===worker || e.worker===worker))).slice(-12).reverse();
-        }
-        if(node.type==="fact"){
-          const intent=this.selectedFactProducingIntent();
-          const worker=intent?.worker;
-          return entries.filter(e=>e.fact===node.id || e.fact_id===node.id || (intent && (e.intent===intent.id || e.intent_id===intent.id)) || (worker && (e.member===worker || e.worker===worker))).slice(-12).reverse();
-        }
-        return [];
+        return entries.filter(e=>e.member===node.name||e.worker===node.name).slice(-12).reverse();
       },
       timelineEvents(){
-        if(!this.current) return [];
-        const events=[]; let order=0;
-        const origin=this.getFactRecord("origin"), goal=this.getFactRecord("goal");
-        events.push({id:"created-"+this.current.project.id,type:"project_created",timestamp:this.current.project.created_at,actor:"system",title:this.current.project.title,meta:[origin?.description, goal ? "goal: "+goal.description : null].filter(Boolean),targetType:"fact",targetId:"origin",order:order++});
-        for(const h of this.current.hints){ events.push({id:"hint-"+h.id,type:"hint_added",timestamp:h.created_at,actor:h.creator,title:h.content,meta:[],targetType:"hints",targetId:h.id,order:order++}); }
-        for(const i of this.current.intents){
-          events.push({id:"intent-"+i.id,type:"intent_declared",timestamp:i.created_at,actor:i.creator,title:i.description,meta:[i.id, Array.isArray(i.from) && i.from.length ? "from "+i.from.join(", ") : null],targetType:"intent",targetId:i.id,order:order++});
-          if(i.concluded_at&&i.to){ const f=this.getFactRecord(i.to); events.push({id:"done-"+i.id,type:i.to==="goal"?"project_completed":"intent_concluded",timestamp:i.concluded_at,actor:i.worker||i.creator,title:f?.description||i.description,meta:[i.id,"produced "+i.to],targetType:"fact",targetId:i.to,order:order++}); }
-        }
-        return events.sort((a,b)=>(a.timestamp||"").localeCompare(b.timestamp||"")||a.order-b.order).map((e,i,a)=>({...e,isLast:i===a.length-1}));
+        const events=Array.isArray(this.replayEvents)?this.replayEvents:[];
+        return events.map((event,index)=>({
+          id:"replay-"+index+"-"+(event.kind||"event"),
+          type:String(event.kind||"event"),
+          timestamp:event.ts,
+          actor:"",
+          title:String(event.label||""),
+          meta:[event.detail].filter(Boolean),
+          isLast:index===events.length-1,
+        }));
       },
-      timelineEventBadge(e){ return {project_created:"Project",hint_added:"Hint",intent_declared:"Intent",intent_concluded:"Conclude",project_completed:"Complete"}[e.type]||"Event"; },
-      timelineEventBadgeClass(e){ return {project_created:"bg-slate-100 text-slate-600",hint_added:"bg-amber-50 text-amber-700",intent_declared:"bg-violet-50 text-violet-700",intent_concluded:"bg-teal-50 text-teal-700",project_completed:"bg-rose-50 text-rose-700"}[e.type]||"bg-slate-100 text-slate-600"; },
-      timelineEventDotClass(e){ return {project_created:"bg-slate-400",hint_added:"bg-amber-400",intent_declared:"bg-violet-400",intent_concluded:"bg-teal-400",project_completed:"bg-rose-400"}[e.type]||"bg-slate-300"; },
-      openTimelineEntry(e){ if(e.targetType==="fact")this.selectFact(e.targetId); if(e.targetType==="intent")this.selectIntent(e.targetId); if(e.targetType==="agent")this.selectAgent(e.targetId); if(e.targetType!=="hints")this.sideTab="detail"; },
+      timelineEventBadge(event){
+        const labels={project_created:"Project",contract_declared:"Contract",work_opened:"Work",work_closed:"Work",wp_written:"WP",solved:"Complete",completed:"Complete",
+          operator_hint:"Hint",flag_accepted:"Flag",flag_rejected:"Reject",platform_receipt:"Receipt",member_claim:"Claim",work_proposal:"Proposal",
+          goal_proven:"Proof",evidence_recorded:"Evidence",finding_recorded:"Finding",finding_rejected:"Reject"};
+        return labels[event.type] || String(event.type||"event").replace(/_/g," ").toUpperCase();
+      },
+      timelineEventBadgeClass(event){
+        const classes={project_created:"bg-slate-100 text-slate-600",contract_declared:"bg-brand-50 text-brand-700",work_opened:"bg-violet-50 text-violet-700",work_closed:"bg-violet-50 text-violet-700",wp_written:"bg-blue-50 text-blue-700",solved:"bg-emerald-50 text-emerald-700",completed:"bg-emerald-50 text-emerald-700",operator_hint:"bg-amber-50 text-amber-700",flag_accepted:"bg-emerald-50 text-emerald-700",flag_rejected:"bg-rose-50 text-rose-700",platform_receipt:"bg-sky-50 text-sky-700"};
+        return classes[event.type] || "bg-slate-100 text-slate-600";
+      },
+      timelineEventDotClass(event){
+        const dots={project_created:"bg-slate-400",contract_declared:"bg-brand-400",work_opened:"bg-violet-300",work_closed:"bg-violet-400",wp_written:"bg-blue-400",solved:"bg-emerald-500",completed:"bg-emerald-500",operator_hint:"bg-amber-400",flag_accepted:"bg-emerald-400",flag_rejected:"bg-rose-400",platform_receipt:"bg-sky-400"};
+        return dots[event.type] || "bg-slate-300";
+      },
   };
 }
+
+const CTF_RESULT_LABELS = {
+  supported:'证据支持',
+  contradicted:'存在反证',
+  insufficient:'证据不足',
+  not_applicable:'不适用',
+};
+
+const CTF_RESULT_CLASSES = {
+  supported:'bg-emerald-50 text-emerald-700',
+  contradicted:'bg-rose-50 text-rose-700',
+  insufficient:'bg-amber-50 text-amber-700',
+  not_applicable:'bg-slate-100 text-slate-600',
+};
+
+const CTF_WORK_LABELS = {open:'待领取', claimed:'进行中', done:'已完成', dropped:'已放弃'};

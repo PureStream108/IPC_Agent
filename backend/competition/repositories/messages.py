@@ -189,7 +189,7 @@ class MessageRepositoryMixin:
         A receiver session consumes recon by calling ``advance_message_cursor``;
         until it does, the message sits in ``competition_messages`` ahead of the
         cursor.  This surfaces every such message older than the grace period so
-        the coordinator can degrade it into durable blackboard facts rather than
+        the coordinator can record it as a durable observation rather than
         leaving a teammate's finding stranded in a queue no live session drains.
 
         The receiver must still be a live seat: a message addressed to a session

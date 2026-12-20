@@ -178,10 +178,24 @@ function ipcSettings() {
         return out;
       },
       toggleCatalog(path){ this.catalogOpen[path]=!this.catalogOpen[path]; },
-      async openCatalogDoc(id){ this.selectedCatalog=await this.api("GET","/memory/catalog/"+encodeURIComponent(id)); },
-      async addMemory(){ await this.api("POST","/memory",{category:this.nm.category,title:this.nm.title,
-        content:this.nm.content,tags:this.nm.tags.split(",").map(t=>t.trim()).filter(Boolean)});
-        this.nm={category:"knowledge",title:"",content:"",tags:""}; this.showAddMem=false; this.memories=await this.api("GET","/memory"); },
+      catalogRequest:0, savingMemory:false,
+      async openCatalogDoc(id){
+        const request=++this.catalogRequest;
+        const value=await this.api("GET","/memory/catalog/"+encodeURIComponent(id));
+        if(request===this.catalogRequest) this.selectedCatalog=value;
+      },
+      async addMemory(){
+        if(this.savingMemory) return;
+        const draft={...this.nm};
+        this.savingMemory=true;
+        try{
+          await this.api("POST","/memory",{...draft,tags:draft.tags.split(",").map(t=>t.trim()).filter(Boolean)});
+          if(Object.keys(draft).every(k=>this.nm[k]===draft[k])){
+            this.nm={category:"knowledge",title:"",content:"",tags:""}; this.showAddMem=false;
+          }
+          this.memories=await this.api("GET","/memory");
+        }finally{ this.savingMemory=false; }
+      },
       async deriveMemory(){ const r=await this.api("POST","/memory/derive"); this.flash("exported: "+r.vault); },
   };
 }

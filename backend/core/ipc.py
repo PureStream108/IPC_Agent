@@ -3,8 +3,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from backend.blackboard import graph_store
-from backend.blackboard.ids import utcnow
+from backend.projects import store as project_store
+from backend.projects.ids import utcnow
 from backend.core.flag_stats import flag_was_rejected
 from backend.core.wp_writer import validate_writeup
 
@@ -53,7 +53,24 @@ def assert_flag_compatible(connection, project_id: str, flag: str) -> dict:
         raise ValueError("project not found")
     policy = str(project.get("completion_policy") or "verified_flag")
     if policy == "goals":
-        raise FlagConflictError("independent pentest projects complete through evidence-backed goal proofs")
+        # Standalone Pentest projects have no platform flag judgement.  A
+        # START_MODE=pentest TSecBench challenge shares the same goal/evidence
+        # contract (the Pentest pipeline) but is ALSO scored by the platform
+        # flag verdict, so submit_flag must keep working for it.
+        platform_judged = False
+        try:
+            platform_judged = connection.execute(
+                """SELECT 1 FROM competition_challenges c
+                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
+                   JOIN competition_runs r ON r.id=rc.run_id
+                   WHERE c.project_id=%s AND r.status NOT IN ('finished','stopped')
+                     AND r.config_snapshot->>'dispatch_mode'='pentest' LIMIT 1""",
+                (project_id,),
+            ).fetchone() is not None
+        except Exception:
+            platform_judged = False
+        if not platform_judged:
+            raise FlagConflictError("independent pentest projects complete through evidence-backed goal proofs")
     platform_flags = policy == "platform_flags"
     settled = str(project.get("status") or "") in {"solved", "completed"}
     existing_flag = str(project["flag"] or "").strip()
@@ -74,38 +91,6 @@ def assert_flag_compatible(connection, project_id: str, flag: str) -> dict:
     return project
 
 
-def _project_engine(connection, project_id: str) -> str:
-    row = connection.execute(
-        "SELECT engine FROM projects WHERE id = %s", (project_id,)
-    ).fetchone()
-    return str((row or {}).get("engine") or "legacy")
-
-
-def verify_flag(db, project_id: str) -> dict:
-    """Verify the durable solve evidence without depending on post-processing."""
-
-    reasons: list[str] = []
-    with db.connect() as connection:
-        row = graph_store.get_project_row(connection, project_id)
-        if row is None:
-            return {"ok": False, "reasons": ["project not found"]}
-        flag = str(row["flag"] or "").strip()
-        if _project_engine(connection, project_id) == "foundation":
-            if not flag:
-                return {"ok": False, "flag": None, "reasons": ["no flag recorded"]}
-            return {"ok": True, "flag": flag, "reasons": []}
-        has_goal_edge = connection.execute(
-            "SELECT 1 FROM intents WHERE project_id = %s AND to_fact_id = 'goal'",
-            (project_id,),
-        ).fetchone() is not None
-
-    if not flag:
-        reasons.append("no flag recorded")
-    if not has_goal_edge:
-        reasons.append("no completion (goal) edge in graph")
-    return {"ok": not reasons, "flag": flag or None, "reasons": reasons}
-
-
 def accept_verified_flag(
     connection,
     project_id: str,
@@ -121,14 +106,6 @@ def accept_verified_flag(
     existing_flag = str(project["flag"] or "").strip()
     if project["status"] == "solved" and not existing_flag:
         raise ValueError("project is solved without a verified flag")
-    foundation = _project_engine(connection, project_id) == "foundation"
-    if not foundation:
-        has_goal_edge = connection.execute(
-            "SELECT 1 FROM intents WHERE project_id = %s AND to_fact_id = 'goal'",
-            (project_id,),
-        ).fetchone()
-        if has_goal_edge is None:
-            raise ValueError("cannot verify flag without a completion edge")
     key = hashlib.sha256(f"{project_id}\0{normalized}".encode()).hexdigest()
     now = utcnow()
     connection.execute(
@@ -145,47 +122,29 @@ def accept_verified_flag(
         (project_id, flag, normalized, source, evidence_artifact, key, now, now),
     )
     supersede_pending_flags(connection, project_id)
-    if foundation:
-        from backend.foundation import ledger
-        from backend.foundation.completion import close
+    from backend.foundation import ledger
+    from backend.foundation.completion import close
 
-        ledger.flag_accepted(
-            connection,
-            project_id,
-            candidate=normalized,
-            source=source,
-            evidence_artifact=evidence_artifact,
-        )
-        connection.execute(
-            "UPDATE projects SET flag = %s, flag_verified_at = COALESCE(flag_verified_at, %s), "
-            "updated_at = %s WHERE id = %s",
-            (normalized, now, now, project_id),
-        )
-        closed = close(connection, project_id)
-        return {
-            "ok": True,
-            "flag": normalized,
-            "verified_at": project["flag_verified_at"] or now,
-            "idempotency_key": key,
-            "mode": "verified" if closed.get("closed") else "pending_review",
-            "verdict": closed.get("verdict"),
-        }
+    ledger.flag_accepted(
+        connection,
+        project_id,
+        candidate=normalized,
+        source=source,
+        evidence_artifact=evidence_artifact,
+    )
     connection.execute(
-        """
-        UPDATE projects
-        SET flag = %s, status = 'solved', flag_verified_at = COALESCE(flag_verified_at, %s),
-            postprocess_status = CASE
-                WHEN postprocess_status = 'completed' THEN postprocess_status ELSE 'pending' END,
-            terminal_reason = NULL, updated_at = %s
-        WHERE id = %s AND status <> 'solved'
-        """,
+        "UPDATE projects SET flag = %s, flag_verified_at = COALESCE(flag_verified_at, %s), "
+        "updated_at = %s WHERE id = %s",
         (normalized, now, now, project_id),
     )
+    closed = close(connection, project_id)
     return {
         "ok": True,
         "flag": normalized,
         "verified_at": project["flag_verified_at"] or now,
         "idempotency_key": key,
+        "mode": "verified" if closed.get("closed") else "pending_review",
+        "verdict": closed.get("verdict"),
     }
 
 
@@ -311,7 +270,7 @@ def supersede_pending_flags(connection, project_id: str) -> None:
 def verify_postprocess(db, project_id: str, wp_dir: Path) -> dict:
     reasons: list[str] = []
     with db.connect() as connection:
-        row = graph_store.get_project_row(connection, project_id)
+        row = project_store.get_project_row(connection, project_id)
         if row is None:
             return {"ok": False, "reasons": ["project not found"]}
         flag = row["flag"]

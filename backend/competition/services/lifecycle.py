@@ -250,9 +250,6 @@ class RunLifecycleMixin:
         challenge, and gates its tick from then on.
         """
 
-        runtime = getattr(getattr(self.state, "config", None), "runtime", None)
-        if not getattr(runtime, "diamond_pentest_mode", False):
-            return
         orchestrator = self.state.orchestrator
         drain = getattr(orchestrator, "drain_pentest_projects", None)
         if not callable(drain):

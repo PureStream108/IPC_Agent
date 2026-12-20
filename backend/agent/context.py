@@ -3,14 +3,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ipc_sdk import estimate_text_tokens as estimate_text_tokens
+
 _SUMMARY_PREFACE = (
     "[compacted context summary] Earlier turns of this session were "
     "compacted. Treat the following as established evidence and do not redo "
     "the work it describes:\n"
 )
 
-_CJK_CHARS_PER_TOKEN = 2.2
-_ASCII_CHARS_PER_TOKEN = 3.8
 _PER_MESSAGE_TOKENS = 4
 _MIN_CALIBRATION = 0.5
 _MAX_CALIBRATION = 2.0
@@ -71,24 +71,6 @@ def _model_name(model_snapshot: Any) -> str:
     else:
         candidate = str(getattr(model_snapshot, "model", "") or "")
     return candidate.strip().lower().rsplit("/", 1)[-1]
-
-
-def _is_cjk(character: str) -> bool:
-    code = ord(character)
-    return (
-        0x3000 <= code <= 0x9FFF
-        or 0xAC00 <= code <= 0xD7AF
-        or 0xF900 <= code <= 0xFAFF
-        or 0xFF00 <= code <= 0xFFEF
-    )
-
-
-def estimate_text_tokens(text: str) -> int:
-    if not text:
-        return 0
-    cjk = sum(1 for character in text if _is_cjk(character))
-    other = len(text) - cjk
-    return int(cjk / _CJK_CHARS_PER_TOKEN + other / _ASCII_CHARS_PER_TOKEN) + 1
 
 
 def estimate_tokens(messages: list[dict[str, Any]], *, calibration: float = 1.0) -> int:

@@ -98,11 +98,9 @@ def value_density(
 ) -> float:
     """Points per expected minute, with an aging bonus and an attempt penalty.
 
-    This is the reason a 24-point-per-minute medium target outranks a
-    five-hour hard one: the queue is spending a scarce remote slot, and what
-    that slot returns is points divided by the time it holds.  The aging term
-    keeps a low-value target from being starved forever, which is what
-    happened to the last five medium challenges of the reference run.
+    The queue spends a scarce remote slot, so points are divided by the time
+    a target is expected to hold it. The aging term keeps low-value targets
+    from being starved in the queue.
     """
 
     difficulty = (challenge.difficulty or "").strip().lower()

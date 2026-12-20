@@ -10,6 +10,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from backend.competition.policy import phase_for, plan_assignments
+from backend.competition.dispatch_mode import run_dispatch_mode
 from backend.competition.services.support import (
     _recovery_logger,
     _timestamp,
@@ -239,11 +240,42 @@ class InstanceAllocationMixin:
                         )
         return now + timedelta(seconds=default_seconds)
 
+    def _publish_pentest_target(self, challenge_id: str, entry: str, generation: int) -> None:
+        """Expose the live TSecBench instance address to Pentest-dispatched members.
+
+        The competition seat path publishes the entry as a recon message to
+        the seat session.  Pentest dispatch has no seat/session; its members
+        read the challenge from the foundation contract scope, so the same
+        entry is appended there once per address.
+        """
+        marker = f"[TSecBench instance] target: {entry} (generation {generation})"
+        with self.state.db.connect() as connection:
+            row = connection.execute(
+                "SELECT project_id FROM competition_challenges WHERE id=%s", (challenge_id,)
+            ).fetchone()
+            if not row or not row["project_id"]:
+                return
+            contract = connection.execute(
+                """SELECT version, scope FROM foundation_contracts
+                   WHERE project_id=%s ORDER BY version DESC LIMIT 1""",
+                (row["project_id"],),
+            ).fetchone()
+            if contract is None:
+                return
+            scope = str(contract["scope"] or "")
+            if marker in scope:
+                return
+            connection.execute(
+                """UPDATE foundation_contracts SET scope=%s
+                   WHERE project_id=%s AND version=%s""",
+                (scope + ("\n\n" if scope.strip() else "") + marker, row["project_id"], contract["version"]),
+            )
+
     def _publish_instance_entries(self, run: dict) -> None:
         """Push each live instance entry to its seated Members over recon.
 
-        The project facts only carry the platform list URL, so without this a
-        container challenge leaves the Member guessing its target — observed
+        The project context only carries the platform list URL, so without this
+        a container challenge leaves the Member guessing its target — observed
         behaviour was Members probing the platform host itself.  Entries change
         on every rebuild, so the notice is republished whenever the stored
         entry differs from what this session last heard.
@@ -263,6 +295,10 @@ class InstanceAllocationMixin:
             entry = metadata.get("entry") or metadata.get("url")
             if not entry:
                 continue
+            if run_dispatch_mode(run) == "pentest":
+                self._publish_pentest_target(
+                    instance["challenge_id"], str(entry), int(instance["instance_generation"])
+                )
             for assignment in self.store.assignments(run["id"], active_only=True):
                 if assignment["challenge_id"] != instance["challenge_id"]:
                     continue

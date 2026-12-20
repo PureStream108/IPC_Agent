@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+from contextlib import closing, contextmanager, nullcontext
 import sqlite3
 import sys
 from collections.abc import Callable, Iterable, Mapping
@@ -25,17 +26,12 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from backend.core.log_import import convert_log, log_name  # noqa: E402
 from backend.persistence.database import Database  # noqa: E402 - repository bootstrap above
 
 GRAPH_TABLES = (
     "settings",
     "projects",
-    "facts",
-    "intents",
-    "intent_sources",
-    "hints",
-    "agents",
-    "agent_links",
     "attachments",
     "broadcasts",
     "counters",
@@ -49,7 +45,7 @@ OPS_TABLES = (
     "session_projects",
     "workflows",
 )
-SERIAL_TABLES = ("agent_links", "broadcasts", "messages", "events")
+SERIAL_TABLES = ("broadcasts", "messages", "events")
 LEGACY_PROJECT_STATUS = {
     "created": "created",
     "running": "created",
@@ -78,9 +74,6 @@ SERVER_DEFAULT_COLUMNS = {
         "runtime_phase",
         "lease_version",
     },
-    "intents": {"lease_version", "retry_count"},
-    "agents": {"state"},
-    "agent_links": {"id"},
     "broadcasts": {"id"},
     "counters": {"value"},
     "scoped_counters": {"value"},
@@ -94,12 +87,6 @@ SERVER_DEFAULT_COLUMNS = {
 
 REQUIRED_COLUMNS = {
     "projects": {"id", "title", "created_at", "updated_at"},
-    "facts": {"id", "project_id", "description", "created_at"},
-    "intents": {"id", "project_id", "description", "creator", "created_at"},
-    "intent_sources": {"intent_id", "project_id", "fact_id"},
-    "hints": {"id", "project_id", "content", "creator", "created_at"},
-    "agents": {"project_id", "name", "role", "created_at"},
-    "agent_links": {"project_id", "src", "dst", "kind", "created_at"},
     "attachments": {"id", "project_id", "filename", "path", "created_at"},
     "broadcasts": {"title", "flag", "created_at"},
     "counters": {"name"},
@@ -123,11 +110,6 @@ REQUIRED_COLUMNS = {
 }
 
 PROJECT_CHILD_TABLES = {
-    "facts",
-    "intents",
-    "hints",
-    "agents",
-    "agent_links",
     "attachments",
     "scoped_counters",
 }
@@ -138,6 +120,7 @@ SESSION_CHILD_TABLES = {"messages", "runs", "events", "session_projects"}
 class ImportStats:
     imported: dict[str, int] = field(default_factory=dict)
     conflicts: dict[str, int] = field(default_factory=dict)
+    created_files: list[Path] = field(default_factory=list)
 
     def add(self, name: str, *, imported: int = 0, conflicts: int = 0) -> None:
         self.imported[name] = self.imported.get(name, 0) + imported
@@ -302,11 +285,23 @@ def _project_row(row: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]
     row["lease_expires_at"] = None
     row["last_heartbeat_at"] = None
     wp_path = str(row.get("wp_path") or "").strip()
-    copied = (
-        context.get("writeup_paths", {}).get(Path(wp_path).name) if wp_path else None
-    )
+    copied = None
+    if wp_path:
+        paths = context.get("writeup_paths", {})
+        source = wp_path.replace("\\", "/")
+        matches = [key for key in paths if source == key or source.endswith("/" + key)]
+        if not matches:
+            matches = [key for key in paths if Path(key).name == Path(source).name]
+            if len(matches) > 1:
+                raise LegacyRowError(f"Ambiguous writeup for {row['id']}: {wp_path}")
+        if matches:
+            copied = paths[max(matches, key=len)]
+        elif "writeup_paths" in context and not Path(wp_path).is_file():
+            raise LegacyRowError(f"Missing writeup for {row['id']}: {wp_path}")
     if copied:
         row["wp_path"] = str(copied)
+    if row.get("log_filename"):
+        row["log_filename"] = log_name(row["log_filename"])
     return row
 
 
@@ -315,33 +310,18 @@ def _created_row(row: dict[str, Any], _context: dict[str, Any]) -> dict[str, Any
     return row
 
 
-def _intent_row(row: dict[str, Any], _context: dict[str, Any]) -> dict[str, Any]:
-    _set_if_blank(
-        row, "description", row.get("content") or row.get("text") or row.get("id")
-    )
-    _set_if_blank(row, "creator", row.get("worker") or "legacy")
-    row["created_at"] = _clean_timestamp(row.get("created_at")) or _utcnow()
-    row["worker"] = None
-    row["last_heartbeat_at"] = None
-    row["lease_owner"] = None
-    row["lease_token"] = None
-    row["lease_version"] = 0
-    row["lease_expires_at"] = None
-    row["retry_count"] = 0
-    return row
-
-
 def _attachment_row(row: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
     project_id = str(row.get("project_id") or "")
-    filename = Path(str(row.get("filename") or row.get("path") or "")).name
+    filename = Path(str(row.get("filename") or row.get("path") or "").replace("\\", "/")).name
     row["filename"] = filename
-    candidate = (
-        context["artifact_root"] / "projects" / project_id / "attachments" / filename
-    )
-    if candidate.is_file():
-        row["path"] = str(candidate)
-    elif not str(row.get("path") or "").strip():
-        row["path"] = None
+    relative = Path(project_id) / "attachments" / filename
+    candidate = context.get("project_paths", {}).get(relative.as_posix())
+    if candidate is None and "project_paths" not in context:
+        candidate = context["artifact_root"] / "projects" / relative
+    if candidate is None or not candidate.is_file():
+        raise LegacyRowError(f"Missing source attachment: {relative}")
+    row["path"] = str(candidate)
+    row["filename"] = candidate.name
     row["created_at"] = _clean_timestamp(row.get("created_at")) or _utcnow()
     return row
 
@@ -474,10 +454,6 @@ def _refresh_context(target, context: dict[str, Any]) -> None:
     context["project_ids"] = {
         str(row["id"]) for row in target.execute('SELECT id FROM "projects"').fetchall()
     }
-    context["intent_keys"] = {
-        (str(row["id"]), str(row["project_id"]))
-        for row in target.execute('SELECT id, project_id FROM "intents"').fetchall()
-    }
     context["session_ids"] = {
         str(row["id"]) for row in target.execute('SELECT id FROM "sessions"').fetchall()
     }
@@ -490,14 +466,12 @@ def _orphaned_parent(
     table: str, row: Mapping[str, Any], context: Mapping[str, Any]
 ) -> bool:
     project_id = str(row.get("project_id") or "")
+    if project_id and project_id in context.get("blocked_projects", set()):
+        return True
     if table in PROJECT_CHILD_TABLES and project_id not in context.get(
         "project_ids", set()
     ):
         return True
-    if table == "intent_sources":
-        return (str(row.get("intent_id") or ""), project_id) not in context.get(
-            "intent_keys", set()
-        )
     if table in SESSION_CHILD_TABLES:
         return str(row.get("session_id") or "") not in context.get("session_ids", set())
     return False
@@ -505,11 +479,6 @@ def _orphaned_parent(
 
 TRANSFORMS: dict[str, Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]]] = {
     "projects": _project_row,
-    "facts": _created_row,
-    "intents": _intent_row,
-    "hints": _created_row,
-    "agents": _created_row,
-    "agent_links": _created_row,
     "attachments": _attachment_row,
     "broadcasts": _broadcast_row,
     "memories": _memory_row,
@@ -556,27 +525,6 @@ TARGET_COLUMNS: dict[str, tuple[str, ...]] = {
         "lease_expires_at",
         "last_heartbeat_at",
     ),
-    "facts": ("id", "project_id", "description", "created_at"),
-    "intents": (
-        "id",
-        "project_id",
-        "to_fact_id",
-        "description",
-        "creator",
-        "worker",
-        "last_heartbeat_at",
-        "created_at",
-        "concluded_at",
-        "lease_owner",
-        "lease_token",
-        "lease_version",
-        "lease_expires_at",
-        "retry_count",
-    ),
-    "intent_sources": ("intent_id", "project_id", "fact_id"),
-    "hints": ("id", "project_id", "content", "creator", "created_at"),
-    "agents": ("project_id", "name", "role", "state", "start_fact_id", "created_at"),
-    "agent_links": ("id", "project_id", "src", "dst", "kind", "created_at"),
     "attachments": ("id", "project_id", "filename", "path", "created_at"),
     "broadcasts": ("id", "project_id", "title", "flag", "created_at"),
     "counters": ("name", "value"),
@@ -626,12 +574,6 @@ TARGET_COLUMNS: dict[str, tuple[str, ...]] = {
 CONFLICT_COLUMNS: dict[str, tuple[str, ...]] = {
     "settings": ("id",),
     "projects": ("id",),
-    "facts": ("id", "project_id"),
-    "intents": ("id", "project_id"),
-    "intent_sources": ("intent_id", "project_id", "fact_id"),
-    "hints": ("id", "project_id"),
-    "agents": ("project_id", "name"),
-    "agent_links": ("id",),
     "attachments": ("id", "project_id"),
     "broadcasts": ("id",),
     "counters": ("name",),
@@ -659,9 +601,13 @@ def _import_rows(
     if table in SERIAL_TABLES:
         source_rows.sort(key=lambda source: not _valid_serial_id(source.get("id")))
     for source in source_rows:
-        if table == "agent_links" and source.get("kind") == "report":
-            continue
         row = dict(source)
+        if table == "projects" and str(row.get("id") or row.get("external_id") or "").strip() in context.get("blocked_projects", set()):
+            conflicts += 1
+            continue
+        if row.get("project_id") in context.get("blocked_projects", set()):
+            conflicts += 1
+            continue
         source_columns = set(row)
         if table == "settings":
             row.setdefault("id", 1)
@@ -712,10 +658,19 @@ def _import_rows(
             f"ON CONFLICT ({', '.join(conflict)}) DO NOTHING"
         )
         values = [row[column] for column in insert_columns]
+        if table == "settings" and {"reason_timeout", "intent_timeout"}.intersection(insert_columns):
+            updates = ", ".join(f"{key} = EXCLUDED.{key}" for key in insert_columns if key != "id")
+            sql = sql.removesuffix("DO NOTHING") + f"DO UPDATE SET {updates} WHERE settings.intent_timeout = 30 AND settings.reason_timeout = 30"
+        if table in {"counters", "scoped_counters", "mem_counter"} and "value" in insert_columns:
+            sql = sql.removesuffix("DO NOTHING") + (
+                f'DO UPDATE SET value = GREATEST("{table}".value, EXCLUDED.value)'
+            )
         cursor = target.execute(sql, values)
         if cursor.rowcount:
             imported += 1
         else:
+            if table == "projects":
+                context.setdefault("blocked_projects", set()).add(str(row["id"]))
             conflicts += 1
     if table in SERIAL_TABLES:
         _sync_serial_sequence(target, table)
@@ -723,7 +678,7 @@ def _import_rows(
 
 
 def _open_legacy(path: Path) -> sqlite3.Connection:
-    uri = f"file:{path.resolve().as_posix()}?mode=ro"
+    uri = path.resolve().as_uri() + "?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     return connection
@@ -738,7 +693,7 @@ def _import_sqlite(
 ) -> None:
     if path is None or not path.is_file():
         return
-    with _open_legacy(path) as source, database.connect() as target:
+    with closing(_open_legacy(path)) as source, database.connect() as target:
         for table in tables:
             _refresh_context(target, context)
             values = _rows(source, table)
@@ -758,8 +713,17 @@ def _copy_file(source: Path, destination: Path) -> tuple[Path, bool]:
             f"{destination.stem}.legacy-{_sha256(source)[:10]}{destination.suffix}"
         )
         if destination.is_file():
+            if _sha256(source) != _sha256(destination):
+                raise LegacyRowError(f"Conflict copy differs from source: {destination}")
             return destination, False
-    shutil.copy2(source, destination)
+    with source.open("rb") as incoming:
+        output = destination.open("xb")
+        try:
+            with output:
+                shutil.copyfileobj(incoming, output)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
     return destination, True
 
 
@@ -769,6 +733,9 @@ def _copy_tree(
     stats: ImportStats,
     key: str,
     suffixes: set[str] | None = None,
+    *,
+    skip_roots: set[str] | None = None,
+    skip_logs: set[str] | None = None,
 ) -> dict[str, Path]:
     copied: dict[str, Path] = {}
     if source is None or not source.is_dir():
@@ -776,13 +743,29 @@ def _copy_tree(
     for item in sorted(path for path in source.rglob("*") if path.is_file()):
         if suffixes is not None and item.suffix.lower() not in suffixes:
             continue
-        target, created = _copy_file(item, destination / item.relative_to(source))
-        copied[item.name] = target
+        relative = item.relative_to(source)
+        if skip_roots and relative.parts[0] in skip_roots:
+            stats.add(key, conflicts=1)
+            continue
+        if skip_logs and log_name(item.name).casefold() in skip_logs:
+            stats.add(key, conflicts=1)
+            continue
+        target = destination / relative
+        if key in {"log_artifacts", "log_exports"} and ".ipc-archives" not in item.relative_to(source).parts:
+            target = target.with_name(log_name(item.name))
+            created = convert_log(item, target)
+        else:
+            target, created = _copy_file(item, target)
+        if created:
+            stats.created_files.append(target)
+        copied[item.relative_to(source).as_posix()] = target
         stats.add(key, imported=int(created), conflicts=int(not created))
     return copied
 
 
 def _parse_memory_markdown(path: Path) -> dict[str, Any] | None:
+    if path.name == "_index.md":
+        return None
     text = path.read_text(encoding="utf-8", errors="replace")
     metadata: dict[str, Any] = {}
     body = text
@@ -801,6 +784,9 @@ def _parse_memory_markdown(path: Path) -> dict[str, Any] | None:
         content = "\n".join(lines[1:]).lstrip()
     else:
         content = body.strip()
+    if metadata.get("ipc_note") == 1 and "title" in metadata:
+        title = str(metadata["title"])
+        content = body.removeprefix(f"# {title}\n\n").rsplit("\n<!-- ipc:footer -->\n", 1)[0].removesuffix("\n")
     memory_id = str(metadata.get("id") or path.stem).strip()
     if not memory_id or not content:
         return None
@@ -840,6 +826,12 @@ def _import_memory_markdown(
 
 def _reset_sequences(database: Database) -> None:
     with database.connect() as connection:
+        connection.execute("SELECT value FROM counters WHERE name = 'project' FOR UPDATE")
+        connection.execute(
+            "UPDATE counters SET value = GREATEST(value, COALESCE("
+            "(SELECT MAX(substring(id FROM 6)::bigint) FROM projects WHERE id ~ '^proj_[0-9]+$'), 0)) "
+            "WHERE name = 'project'"
+        )
         for table in SERIAL_TABLES:
             _sync_serial_sequence(connection, table)
 
@@ -921,6 +913,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _Batch:
+    def __init__(self, connection):
+        self.connection = connection
+
+    def connect(self):
+        return nullcontext(self.connection)
+
+
+@contextmanager
+def _import_batch(database: Database, pending: ImportStats):
+    try:
+        with database.connect() as connection:
+            yield _Batch(connection)
+    except BaseException:
+        for path in reversed(pending.created_files):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                _recovery_logger.exception("Cannot roll back imported file %s", path)
+        raise
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     sources = _paths(args)
     artifact_root = args.artifact_root.resolve()
@@ -938,84 +952,120 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         result["status"] = "dry_run"
         return result
 
+    legacy = sources["graph_db"]
+    source_projects = []
+    if legacy and legacy.is_file():
+        with closing(_open_legacy(legacy)) as source:
+            for table in ("facts", "intents", "intent_sources", "agents", "agent_links", "hints"):
+                if _table_exists(source, table) and source.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
+                    raise LegacyRowError(f"Cannot import obsolete table {table}; no files or rows changed")
+            source_projects = _rows(source, "projects")
     database = Database(args.database_url or None)
-    _upgrade_database(database.dsn, "20260807_0001")
+    _upgrade_database(database.dsn, "head")
     database.open()
     stats = ImportStats()
     run_id = _start_run(database, manifest)
     result["migration_run_id"] = run_id
-    error: str | None = None
+    error: str | None = "Import interrupted before commit"
     try:
-        _copy_tree(
-            sources["projects"], artifact_root / "projects", stats, "project_artifacts"
-        )
-        writeup_paths = _copy_tree(
-            sources["writeups"],
-            artifact_root / "writeups",
-            stats,
-            "writeup_artifacts",
-            {".md"},
-        )
-        _copy_tree(
-            sources["writeup_exports"],
-            artifact_root / "exports" / "writeups",
-            stats,
-            "writeup_exports",
-            {".md"},
-        )
-        _copy_tree(
-            sources["logs"],
-            artifact_root / "logs",
-            stats,
-            "log_artifacts",
-            {".jsonl", ".json", ".log"},
-        )
-        _copy_tree(
-            sources["log_exports"],
-            artifact_root / "exports" / "logs",
-            stats,
-            "log_exports",
-            {".jsonl", ".json", ".log"},
-        )
-        _copy_tree(
-            sources["memory_markdown"],
-            artifact_root / "exports" / "memory",
-            stats,
-            "memory_artifacts",
-            {".md"},
-        )
-        _copy_tree(
-            sources["memory_exports"],
-            artifact_root / "exports" / "memory",
-            stats,
-            "memory_exports",
-            {".md"},
-        )
-        with database.connect() as connection:
-            project_ids = {
-                row["id"]
-                for row in connection.execute("SELECT id FROM projects").fetchall()
+        pending = ImportStats()
+        with _import_batch(database, pending) as batch:
+            with batch.connect() as connection:
+                connection.execute("SELECT value FROM counters WHERE name = 'project' FOR UPDATE")
+                owners = connection.execute(
+                    "SELECT id, log_filename FROM projects UNION ALL "
+                    "SELECT project_id AS id, log_filename FROM project_file_cleanup"
+                ).fetchall()
+            existing_ids = {row["id"] for row in owners}
+            reserved_logs = {log_name(row["log_filename"] or f"{row['id']}.jsonl").casefold() for row in owners}
+            blocked = set()
+            incoming_logs = set()
+            for row in source_projects:
+                pid = str(row.get("id") or row.get("external_id") or "").strip()
+                name = log_name(row.get("log_filename") or f"{pid}.jsonl").casefold()
+                if pid in existing_ids:
+                    blocked.add(pid)
+                    reserved_logs.add(name)
+                elif name in reserved_logs or name in incoming_logs:
+                    raise LegacyRowError(f"Log filename already assigned: {name}")
+                else:
+                    incoming_logs.add(name)
+            if incoming_logs & reserved_logs:
+                raise LegacyRowError("Incoming log filename conflicts with a skipped project")
+            project_paths = _copy_tree(
+                sources["projects"], artifact_root / "projects", pending, "project_artifacts",
+                skip_roots=existing_ids,
+            )
+            writeup_paths = _copy_tree(
+                sources["writeups"],
+                artifact_root / "writeups",
+                pending,
+                "writeup_artifacts",
+                {".md"},
+            )
+            _copy_tree(
+                sources["writeup_exports"],
+                artifact_root / "exports" / "writeups",
+                pending,
+                "writeup_exports",
+                {".md"},
+            )
+            _copy_tree(
+                sources["logs"],
+                artifact_root / "logs",
+                pending,
+                "log_artifacts",
+                {".jsonl", ".json", ".log"},
+                skip_logs=reserved_logs,
+            )
+            _copy_tree(
+                sources["log_exports"],
+                artifact_root / "exports" / "logs",
+                pending,
+                "log_exports",
+                {".jsonl", ".json", ".log"},
+            )
+            _copy_tree(
+                sources["memory_markdown"],
+                artifact_root / "exports" / "memory",
+                pending,
+                "memory_artifacts",
+                {".md"},
+            )
+            _copy_tree(
+                sources["memory_exports"],
+                artifact_root / "exports" / "memory",
+                pending,
+                "memory_exports",
+                {".md"},
+            )
+            with batch.connect() as connection:
+                project_ids = {
+                    row["id"]
+                    for row in connection.execute("SELECT id FROM projects").fetchall()
+                }
+            context = {
+                "artifact_root": artifact_root,
+                "writeup_paths": writeup_paths,
+                "project_paths": project_paths,
+                "blocked_projects": blocked,
+                "project_ids": project_ids,
             }
-        context = {
-            "artifact_root": artifact_root,
-            "writeup_paths": writeup_paths,
-            "project_ids": project_ids,
-        }
-        _import_sqlite(database, sources["graph_db"], GRAPH_TABLES, context, stats)
-        with database.connect() as connection:
-            context["project_ids"] = {
-                row["id"]
-                for row in connection.execute("SELECT id FROM projects").fetchall()
-            }
-        _import_sqlite(
-            database, sources["memory_db"], ("memories", "mem_counter"), context, stats
-        )
-        _import_memory_markdown(database, sources["memory_markdown"], context, stats)
-        _import_memory_markdown(database, sources["memory_exports"], context, stats)
-        _import_sqlite(database, sources["ops_db"], OPS_TABLES, context, stats)
-        _reset_sequences(database)
-        database.close()
-        _upgrade_database(database.dsn, "head")
+            _import_sqlite(batch, sources["graph_db"], GRAPH_TABLES, context, pending)
+            with batch.connect() as connection:
+                context["project_ids"] = {
+                    row["id"]
+                    for row in connection.execute("SELECT id FROM projects").fetchall()
+                }
+            _import_sqlite(
+                batch, sources["memory_db"], ("memories", "mem_counter"), context, pending
+            )
+            _import_memory_markdown(batch, sources["memory_markdown"], context, pending)
+            _import_memory_markdown(batch, sources["memory_exports"], context, pending)
+            _import_sqlite(batch, sources["ops_db"], OPS_TABLES, context, pending)
+            _reset_sequences(batch)
+        stats = pending
+        error = None
         result.update(
             {
                 "status": "completed",
@@ -1024,8 +1074,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
         return result
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"[:4000]
+    except BaseException as exc:
+        if error is not None:
+            error = f"{type(exc).__name__}: {exc}"[:4000]
         result.update({"status": "failed", "error": error})
         raise
     finally:

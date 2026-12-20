@@ -9,8 +9,7 @@ from typing import Any
 from mcp.server.fastmcp import Context
 from mcp.server.transport_security import TransportSecuritySettings
 
-from backend.blackboard import edge_store, graph_store
-from backend.foundation.runtime import engine_for
+from backend.projects import store as project_store
 from backend.core.config import CATEGORIES
 from backend.core.ipc import (
     FlagConflictError,
@@ -24,6 +23,10 @@ from backend.core.postprocess_store import (
 )
 from backend.core.state import AppState
 from backend.core.wp_writer import persist_validated_writeup, write_wp_content
+from backend.foundation import store as foundation_store
+from backend.foundation.context import item_description
+from backend.foundation.evaluator import aggregate
+from backend.foundation.models import WORK_CLAIMED
 from backend.mcp.mcp_server import MCPServer, create_mcp_server
 from backend.ops.store import OpsStore
 from backend.ops.tools import OpsToolError, OpsToolExecutor
@@ -228,6 +231,40 @@ operator request.""",
         return tools.project_activity(project_id, event, summary)
 
     @server.tool(
+        name="ipc_project_contract",
+        description=(
+            "Read the project's current acceptance contract: objective, scope, policy, every "
+            "contract item, its judgment and the aggregate verdict. Report the gaps it lists "
+            "instead of inventing acceptance criteria."
+        ),
+    )
+    def project_contract(project_id: str) -> dict[str, Any]:
+        return tools.project_contract(project_id)
+
+    @server.tool(
+        name="ipc_project_observations",
+        description=(
+            "Read the observations recorded for a project, oldest first. Pass after=the id "
+            "from the last observation to page; every entry carries its ref, kind, source, "
+            "digest and payload."
+        ),
+    )
+    def project_observations(
+        project_id: str, after: int = 0, limit: int = 50
+    ) -> dict[str, Any]:
+        return tools.project_observations(project_id, after, limit)
+
+    @server.tool(
+        name="ipc_project_work",
+        description=(
+            "Read the open and claimed work units of a project: which contract item each one "
+            "proves, the question, the holder and the attempt count."
+        ),
+    )
+    def project_work(project_id: str) -> dict[str, Any]:
+        return tools.project_work(project_id)
+
+    @server.tool(
         name="ipc_write_writeup",
         description=(
             "Save a Markdown writeup for an IPC project without marking the challenge complete. "
@@ -236,6 +273,21 @@ operator request.""",
     )
     def write_writeup(project_id: str, markdown: str) -> dict[str, Any]:
         return tools.write_writeup(project_id, markdown)
+
+    @server.tool(
+        name="ipc_submit_flag_candidate",
+        description=(
+            "Submit one flag candidate. A platform-linked or competition-run project queues it "
+            "for the platform verdict; any other project accepts it on local evidence. Use "
+            "ipc_finalize_challenge once the flag is confirmed."
+        ),
+    )
+    def submit_flag(
+        project_id: str,
+        candidate: str,
+        evidence_artifact: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.submit_flag(project_id, candidate, evidence_artifact)
 
     @server.tool(
         name="ipc_finalize_challenge",
@@ -398,7 +450,7 @@ class _Tools:
             if setup_error:
                 return {"ok": False, "error": setup_error}
         with self.state.db.connect() as conn:
-            project_id = graph_store.create_project(
+            project_id = project_store.create_project(
                 conn,
                 title,
                 origin,
@@ -406,7 +458,6 @@ class _Tools:
                 normalized_category,
                 external_id=ext,
                 pentest_setup=pentest_setup,
-                engine=engine_for(self.state.config),
             )
         self.state.logger.project(
             "ops_agent_project_started",
@@ -481,7 +532,7 @@ class _Tools:
             status = self.state.orchestrator.runtime_status(project_id)
         else:
             with self.state.db.connect() as conn:
-                row = graph_store.get_project_row(conn, project_id)
+                row = project_store.get_project_row(conn, project_id)
             status = {
                 "project_id": project_id,
                 "status": str(row["status"]),
@@ -489,13 +540,11 @@ class _Tools:
                 "error": row["runtime_error"],
             }
         with self.state.db.connect() as conn:
-            active_members = [
-                row["name"]
-                for row in conn.execute(
-                    "SELECT name FROM agents WHERE project_id = %s AND role = 'member' AND state = 'active' ORDER BY name",
-                    (project_id,),
-                ).fetchall()
-            ]
+            active_members = sorted(
+                seat.member
+                for seat in project_store.list_members(conn, project_id)
+                if seat.work_status == WORK_CLAIMED
+            )
         return {
             "ok": True,
             **status,
@@ -509,22 +558,148 @@ class _Tools:
         if ownership["ownership"] == "competition":
             return self._run_owned_error(project_id, ownership, "stop")
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
             if row["status"] == "solved":
                 return {"ok": False, "project_id": project_id, "error": "solved projects cannot be stopped"}
-            graph_store.set_status(conn, project_id, "stopped")
-            graph_store.set_runtime_phase(conn, project_id, "stopped")
-            conn.execute(
-                "UPDATE intents SET worker = NULL, lease_owner = NULL, lease_token = NULL, "
-                "lease_expires_at = NULL, last_heartbeat_at = NULL "
-                "WHERE project_id = %s AND concluded_at IS NULL",
-                (project_id,),
-            )
-            graph_store.clear_reason(conn, project_id)
+            project_store.set_status(conn, project_id, "stopped")
+            project_store.set_runtime_phase(conn, project_id, "stopped")
+            foundation_store.release_all_work(conn, project_id)
+            project_store.clear_reason(conn, project_id)
         if self.state.orchestrator is not None:
             self.state.orchestrator.stop_project(project_id)
         self.state.logger.project("ops_agent_project_stopped", project_id, source="claude-code-mcp")
         return {"ok": True, "project_id": project_id, "status": "stopped", "phase": "stopped"}
+
+    def project_contract(self, project_id: str) -> dict[str, Any]:
+        self._require_project(project_id)
+        with self.state.db.connect() as conn:
+            contract, items = foundation_store.current_contract(conn, project_id)
+            judgments = foundation_store.judgments(conn, project_id)
+        by_key = {judgment.item_key: judgment for judgment in judgments}
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "contract": (
+                {
+                    "version": contract.version,
+                    "objective": contract.objective,
+                    "scope": contract.scope,
+                    "policy": contract.policy,
+                    "permissions": contract.permissions,
+                    "budget": contract.budget,
+                    "stop_conditions": contract.stop_conditions,
+                }
+                if contract is not None
+                else None
+            ),
+            "verdict": aggregate(items, judgments) if items else None,
+            "items": [
+                {
+                    "key": item.key,
+                    "kind": item.kind,
+                    "required": item.required,
+                    "description": item_description(item),
+                    "result": (
+                        by_key[item.key].result if item.key in by_key else "insufficient"
+                    ),
+                    "gaps": (
+                        list(by_key[item.key].gaps)
+                        if item.key in by_key
+                        else ["not_evaluated"]
+                    ),
+                }
+                for item in items
+            ],
+        }
+
+    def project_observations(
+        self, project_id: str, after: int = 0, limit: int = 50
+    ) -> dict[str, Any]:
+        self._require_project(project_id)
+        after = max(0, int(after))
+        limit = min(200, max(1, int(limit)))
+        with self.state.db.connect() as conn:
+            rows = foundation_store.observations(
+                conn, project_id, after=after, limit=limit
+            )
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "observations": [
+                {
+                    "id": observation.id,
+                    "ref": observation.ref,
+                    "kind": observation.kind,
+                    "item": observation.item_key,
+                    "source": f"{observation.source_kind}:{observation.source_ref}"[:80],
+                    "digest": observation.digest,
+                    "artifact": observation.artifact_ref,
+                    "payload": observation.payload,
+                    "at": str(observation.observed_at or ""),
+                }
+                for observation in rows
+            ],
+        }
+
+    def project_work(self, project_id: str) -> dict[str, Any]:
+        self._require_project(project_id)
+        with self.state.db.connect() as conn:
+            rows = foundation_store.open_work(conn, project_id)
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "work": [
+                {
+                    "id": work.id,
+                    "item": work.item_key,
+                    "kind": work.kind,
+                    "status": work.status,
+                    "question": work.question,
+                    "member": work.member,
+                    "attempts": work.attempts,
+                    "delivery": work.delivery,
+                }
+                for work in rows
+            ],
+        }
+
+    def submit_flag(
+        self,
+        project_id: str,
+        candidate: str,
+        evidence_artifact: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_project(project_id)
+        try:
+            candidate = _required_text(candidate, "candidate", 2048)
+        except ValueError as exc:
+            return {"ok": False, "project_id": project_id, "error": str(exc)}
+        try:
+            with self.state.db.connect() as conn:
+                result = submit_flag_candidate(
+                    conn,
+                    project_id,
+                    candidate,
+                    source="ops-agent",
+                    evidence_artifact=evidence_artifact or None,
+                )
+        except FlagConflictError as exc:
+            return {
+                "ok": False,
+                "project_id": project_id,
+                "conflict": True,
+                "error": str(exc),
+            }
+        except (RuntimeError, ValueError) as exc:
+            return {"ok": False, "project_id": project_id, "error": str(exc)}
+        self.state.logger.project(
+            "ops_agent_flag_candidate",
+            project_id,
+            source="claude-code-mcp",
+            mode=result.get("mode"),
+            submission_status=result.get("submission_status"),
+        )
+        return {"ok": True, "project_id": project_id, **result}
 
     def project_activity(self, project_id: str, event: str, summary: str) -> dict[str, Any]:
         self._require_project(project_id)
@@ -566,20 +741,6 @@ class _Tools:
                     markdown,
                     expected_flag=flag,
                 )
-                source = conn.execute(
-                    "SELECT id FROM facts WHERE project_id = %s AND id <> 'goal' "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1",
-                    (project_id,),
-                ).fetchone()
-                source_id = source["id"] if source else "origin"
-                edge_store.complete_goal_intent(
-                    conn,
-                    project_id,
-                    [source_id],
-                    "flag captured by IPC action agent",
-                    "ops-agent",
-                    "ops-agent",
-                )
                 if run_owned:
                     submit_flag_candidate(conn, project_id, flag, source="ops-agent")
                 else:
@@ -591,7 +752,7 @@ class _Tools:
                     )
                 enqueue_postprocess(conn, project_id)
                 complete_existing_job(conn, project_id, "writeup")
-                graph_store.set_runtime_phase(conn, project_id, "solved")
+                project_store.set_runtime_phase(conn, project_id, "solved")
         except FlagConflictError as exc:
             return {"ok": False, "project_id": project_id, "conflict": True, "error": str(exc)}
         except (RuntimeError, ValueError) as exc:
@@ -605,7 +766,7 @@ class _Tools:
         if self.state.orchestrator is not None:
             self.state.orchestrator.on_flag_found(project_id)
         with self.state.db.connect() as conn:
-            project = graph_store.get_project_row(conn, project_id)
+            project = project_store.get_project_row(conn, project_id)
         postprocess_status = project["postprocess_status"] if project is not None else "pending"
         self.state.logger.project(
             "ops_agent_challenge_finalized",
@@ -665,7 +826,7 @@ class _Tools:
 
     def _require_project(self, project_id: str) -> None:
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise ValueError(f"project not found: {project_id}")
 

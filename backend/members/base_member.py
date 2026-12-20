@@ -15,7 +15,6 @@ from backend.members.execution.context import MemberContextMixin
 from backend.members.execution.dispatch import MemberDispatchMixin
 from backend.members.execution.environment import MemberEnvironmentMixin
 from backend.members.execution.jobs import MemberJobsMixin
-from backend.members.execution.legacy import LegacyExecutionMixin
 from backend.members.execution.native import NativeExecutionMixin
 from backend.members.execution.progress import MemberProgressMixin
 from backend.members.execution.graph_actions import MemberActionMixin
@@ -33,7 +32,6 @@ from backend.members.execution.support import (
     LIST_TOOLS_MAX_PAGE as LIST_TOOLS_MAX_PAGE,
     LIST_TOOLS_PAGE_SIZE as LIST_TOOLS_PAGE_SIZE,
     MCP_OUTPUT_BUDGET as MCP_OUTPUT_BUDGET,
-    MEMBER_LEGACY_DRIVER as MEMBER_LEGACY_DRIVER,
     MEMBER_OBSERVE_BUDGET as MEMBER_OBSERVE_BUDGET,
     MEMBER_RESTORE_BUDGET as MEMBER_RESTORE_BUDGET,
     MEMORY_GET_BUDGET as MEMORY_GET_BUDGET,
@@ -45,7 +43,6 @@ from backend.members.execution.support import (
     DispatchResult as DispatchResult,
     MemberDeps as MemberDeps,
     SolveResult as SolveResult,
-    _IntentLeaseLost as _IntentLeaseLost,
     _recovery_logger as _recovery_logger,
     build_native_system_prompt as build_native_system_prompt,
     markdown_headings as markdown_headings,
@@ -55,19 +52,7 @@ from backend.members.execution.tools import MemberKnowledgeToolsMixin
 from backend.tools.tool_mcp import build_category_tools_mcp, build_tool_search_mcp
 
 
-class _FoundationOwner:
-    def _foundation_project(self, project_id: str) -> bool:
-        from backend.foundation import store as foundation_store
-
-        try:
-            with self.deps.db.connect() as conn:
-                return foundation_store.is_foundation(conn, project_id)
-        except Exception:
-            return False
-
-
-class BaseMember(_FoundationOwner, 
-    LegacyExecutionMixin,
+class BaseMember(
     NativeExecutionMixin,
     MemberSessionsMixin,
     MemberDispatchMixin,
@@ -90,12 +75,6 @@ class BaseMember(_FoundationOwner,
         self.observations: list[str] = []
         self._recent_action_sigs: deque[str] = deque(maxlen=12)
         self._pending_bumps: list[str] = []
-        # Plan VI: facts are pushed to this member at turn boundaries.  The
-        # queue only holds not-yet-injected facts; the injected set mirrors
-        # the checkpoint so a re-dispatch does not repeat old facts.
-        self.pending_facts: list[dict[str, str]] = []
-        self.injected_fact_ids: set[str] = set()
-        self._facts_snapshot_done = False
         self._plans_injected_seq = 0
         self._plans_injected_version = ()
         self._plan_task = None
@@ -223,28 +202,6 @@ class BaseMember(_FoundationOwner,
             and config is not None
             and getattr(config, "api_format", "mock") != "mock"
         )
-
-    def _streaming_enabled(self) -> tuple[bool, str]:
-        """Choose the driving loop: provider-native streaming or legacy fallback.
-
-        The streaming loop is the default everywhere it can run: competition
-        seats (unchanged P3 gate), standalone projects with a real provider,
-        and mock adapters that expose the streaming ``turn`` surface. The
-        legacy ``decide()`` loop remains only for adapters without that surface
-        or when :data:`MEMBER_LEGACY_DRIVER` pins the rollback path; the reason
-        is returned so the caller can log which path was taken and why.
-        """
-        if self._native_competition_enabled():
-            return True, "competition_native"
-        if MEMBER_LEGACY_DRIVER:
-            return False, "feature_flag"
-        config = getattr(self.adapter, "config", None)
-        api_format = getattr(config, "api_format", "mock") if config is not None else "mock"
-        if api_format == "mock":
-            if callable(getattr(self.adapter, "turn", None)):
-                return True, "mock_stream"
-            return False, "adapter_without_turn_surface"
-        return True, "provider_native"
 
     TOOL_RESULT_KEYS = (
         "ok", "exit_code", "timed_out", "truncated", "artifact", "error_code", "hint",

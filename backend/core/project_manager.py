@@ -12,7 +12,7 @@ class ProjectManager:
 
     def ensure_dirs(self, project_id: str) -> Path:
         base = self.projects_dir / project_id
-        for sub in ("attachments", "artifacts", "exploit", "evidence", "wp", "graph_snapshot"):
+        for sub in ("attachments", "artifacts", "exploit", "evidence", "wp"):
             (base / sub).mkdir(parents=True, exist_ok=True)
         return base
 

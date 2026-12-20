@@ -8,7 +8,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
+from backend.core.yaml_util import load_yaml
 
 REGISTRY_DIR = Path(__file__).resolve().parent / "registry"
 
@@ -73,7 +73,7 @@ class ToolRegistry:
             return self
         self._tools = []
         for path in sorted(self.registry_dir.glob("*.yaml")):
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            data = load_yaml(path.read_text(encoding="utf-8")) or {}
             category = data.get("category", path.stem)
             for entry in data.get("tools", []):
                 self._tools.append(

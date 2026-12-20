@@ -87,7 +87,7 @@ FOUNDATION_SCHEMA = (
 )
 
 FOUNDATION_COMPATIBILITY_STATEMENTS = (
-    "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS engine TEXT NOT NULL DEFAULT 'legacy'",
+    "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS task_engine TEXT NOT NULL DEFAULT 'foundation'",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS verdict TEXT",
     "ALTER TABLE IF EXISTS member_message_sessions "
     "DROP CONSTRAINT IF EXISTS member_message_sessions_project_id_intent_id_fkey",

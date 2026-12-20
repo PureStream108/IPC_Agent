@@ -4,13 +4,12 @@ import sys
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from time import monotonic
 from typing import Any
 
 from psycopg.errors import UndefinedColumn, UndefinedTable
 
-from backend.blackboard import edge_store, graph_store
+from backend.projects import store as project_store
 from backend.core.curator import SugiliteCurator
 from backend.core.diamond import Diamond
 from backend.core.lifecycle import Lifecycle
@@ -22,14 +21,14 @@ from backend.core.orchestration.parking import ProjectParkingMixin
 from backend.core.orchestration.pentest import PentestOrchestrationMixin
 from backend.core.orchestration.projects import ProjectLifecycleMixin
 from backend.core.orchestration.support import (
-    IntentLease as IntentLease,
     PostprocessLeaseLost as PostprocessLeaseLost,
-    ReasonCheckpoint as ReasonCheckpoint,
+    WorkLease as WorkLease,
     _recovery_logger as _recovery_logger,
 )
 from backend.core.postprocess_store import recover_expired_jobs
 from backend.core.project_manager import ProjectManager
 from backend.core.resource_manager import ResourceManager
+from backend.workers.runtime import WorkerRuntime
 
 
 class Orchestrator(
@@ -73,11 +72,12 @@ class Orchestrator(
             thread_name_prefix="ipc-startup",
         )
         self._members: dict[str, dict[str, Any]] = {}
-        self._reserved_members: set[str] = set()
+        # (project_id, member_name): member names are a PER-PROJECT namespace,
+        # so the same name may be active in several projects at once.
+        self._reserved_members: set[tuple[str, str]] = set()
         self._futures: dict[str, list] = {}
         self._task_index: dict[tuple[str, str], Any] = {}
         self._completing: set[str] = set()
-        self._reason_checkpoints: dict[str, ReasonCheckpoint] = {}
         self._pending_projects: deque[str] = deque()
         self._pending_project_ids: set[str] = set()
         self._startup_project_ids: set[str] = set()
@@ -85,10 +85,11 @@ class Orchestrator(
         self._member_failure_counts: dict[tuple[str, str], int] = {}
         self._member_retry_not_before: dict[tuple[str, str], float] = {}
         self._member_stall_counts: dict[tuple[str, str], int] = {}
+        self._member_empty_streaks: dict[tuple[str, str], int] = {}
         self._project_leases: dict[str, str] = {}
+        self._work_leases: dict[tuple[str, str], WorkLease] = {}
         self._engine_leases: dict[str, tuple[str, str, int]] = {}
-        self._engine_owner = f"{state.instance_id}:legacy"
-        self._intent_leases: dict[tuple[str, str], IntentLease] = {}
+        self._engine_owner = f"{state.instance_id}:solo"
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._loop_thread: threading.Thread | None = None
@@ -98,39 +99,33 @@ class Orchestrator(
         self._legacy_block_counts: dict[tuple[str, str, str], int] = {}
         self._legacy_block_next_log: dict[tuple[str, str, str], float] = {}
         self._legacy_block_emitted_counts: dict[tuple[str, str, str], int] = {}
-        self._pentest_upgrades: dict[str, datetime] = {}
-        # LLM planning (planner + goals merged into Diamond): per-project
-        # debounce/heartbeat/failure state and the background rounds.
-        self._pentest_plan_state: dict[str, dict] = {}
-        self._pentest_plan_futures: dict[str, Any] = {}
-        self._plan_executor = ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="ipc-plan"
-        )
         # Set once the hosting run has finished and the pentest side has been
-        # drained; from then on the pentest tick is a no-op.
+        # drained; from then on the worker tick is a no-op.
         self._pentest_finished = False
-        self._pentest_state_seq = 0
         self._curators: dict[str, SugiliteCurator] = {}
         self._throttle_counts: dict[tuple[str, str], int] = {}
         self._throttle_next_log: dict[tuple[str, str], float] = {}
         self._throttle_emitted: dict[tuple[str, str], int] = {}
-        # Park lifecycle (plan IV). A park bumps the project epoch so a startup
+        # A park bumps the project epoch so a startup
         # future submitted before the park cannot resurrect the project; the
         # settle checks are tick-driven so park never sleeps inside a caller.
         self._park_epochs: dict[str, int] = {}
         self._park_settle_checks: dict[str, dict[str, Any]] = {}
         self._reap_last_scan = 0.0
         self.scripts = scripts or {}
+        self.worker_runtime = WorkerRuntime(self)
 
     def start(self) -> None:
         if self._loop_thread and self._loop_thread.is_alive():
             return
         self._stop.clear()
+        self.worker_runtime.recover()
         self._loop_thread = threading.Thread(target=self._run_loop, name="ipc-orchestrator", daemon=True)
         self._loop_thread.start()
 
     def shutdown(self) -> None:
         self._stop.set()
+        self.worker_runtime.close()
         self._stop_members()
         with self._lock:
             curators = list(getattr(self, "_curators", {}).values())
@@ -142,12 +137,6 @@ class Orchestrator(
             self._loop_thread.join()
 
         self.startup_executor.shutdown(wait=True, cancel_futures=True)
-        # A planning round is one bounded model call; do not wait for it, but
-        # never leave the pool alive after the scheduler is gone. Tests build a
-        # partial Orchestrator, so the lookup stays defensive.
-        plan_executor = getattr(self, "_plan_executor", None)
-        if plan_executor is not None:
-            plan_executor.shutdown(wait=False, cancel_futures=True)
         self._stop_members()
         self.executor.shutdown(wait=True, cancel_futures=True)
         with self._lock:
@@ -177,21 +166,23 @@ class Orchestrator(
 
     def _tick(self) -> None:
         self._heartbeat_project_leases()
-        self._heartbeat_intent_leases()
         self._reconcile_resources()
         self._drain_pending_projects()
         self._process_park_settle_checks()
         with self.state.db.connect() as conn:
-            graph_store.expire_reason_leases(conn, self.state.config.runtime.reason_timeout)
-            edge_store.expire_workers(conn, self.state.config.runtime.intent_timeout)
+            project_store.expire_reason_leases(conn, self.state.config.runtime.reason_timeout)
             recover_expired_jobs(conn)
         self._dispatch_postprocess()
         self._reap_finished_futures()
         with self.state.db.connect() as conn:
-            summaries = graph_store.project_summaries(conn)
+            summaries = project_store.project_summaries(conn)
             competition_projects, competition_terminal_projects = (
                 self._competition_project_ownership(conn)
             )
+        pentest_dispatch_projects = (
+            self._competition_pentest_dispatch_projects(competition_projects)
+            if competition_projects else set()
+        )
         if monotonic() - self._reap_last_scan >= 15:
             self._reap_last_scan = monotonic()
             try:
@@ -200,8 +191,9 @@ class Orchestrator(
                 _recovery_logger.debug("Error handled in _reap_idle_projects", exc_info=True)
                 self.state.logger.project("scheduler_error", "system", error=str(exc))
         self._tick_curators(summaries)
-        self._initialize_reason_checkpoints(summaries)
-        pentest_mode = self._pentest_mode()
+        pentest_mode = bool(pentest_dispatch_projects) or any(
+            summary.category == "pentest" for summary in summaries
+        )
         platform_linked: set[str] = set()
         if pentest_mode:
             pentest_ids = [s.id for s in summaries if s.category == "pentest"]
@@ -221,18 +213,23 @@ class Orchestrator(
         for summary in summaries:
             if self._is_parked(summary):
                 continue
+            if summary.status == "completed":
+                with self._lock:
+                    needs_cleanup = summary.runtime_phase != "completed" or summary.id in self._project_leases or any(not member._stop.is_set() for member in self._members.get(summary.id, {}).values())
+                if needs_cleanup:
+                    self.stop_project(summary.id)
+                continue
+            if summary.id in pentest_dispatch_projects:
+                # START_MODE=pentest competition challenge: the Pentest/Diamond
+                # pipeline (_tick_pentest) owns its dispatch, never the
+                # competition foundation branch.
+                continue
             if (
                 pentest_mode
                 and summary.category == "pentest"
                 and summary.id not in competition_projects
                 and summary.id not in platform_linked
             ):
-                continue
-            if summary.status == "completed":
-                with self._lock:
-                    needs_cleanup = summary.runtime_phase != "completed" or summary.id in self._project_leases or any(not member._stop.is_set() for member in self._members.get(summary.id, {}).values())
-                if needs_cleanup:
-                    self.stop_project(summary.id)
                 continue
             if summary.id in competition_projects:
                 if summary.status == "running" and not self._startup_in_progress(summary.id):
@@ -278,7 +275,7 @@ class Orchestrator(
                 )
         if pentest_mode:
             try:
-                self._tick_pentest(summaries)
+                self.worker_runtime.tick(summaries)
             except Exception as exc:
                 _recovery_logger.debug("Error handled in _tick_pentest", exc_info=True)
                 self.state.logger.project("scheduler_error", "system", error=str(exc))

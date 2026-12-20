@@ -4,7 +4,7 @@ import hashlib
 import threading
 from pathlib import Path
 
-from backend.persistence.database import Database, PostgresDatabase
+from backend.persistence.database import Database
 
 
 class ActiveSessionStore:
@@ -13,7 +13,7 @@ class ActiveSessionStore:
     def __init__(
         self,
         legacy_path: str | Path | None = None,
-        database: PostgresDatabase | None = None,
+        database: Database | None = None,
     ) -> None:
         del legacy_path
         self.db = database or Database()

@@ -6,8 +6,12 @@ from backend.competition.schema import COMPETITION_SCHEMA
 from backend.competition.collaboration_schema import COLLABORATION_SCHEMA
 from backend.foundation.schema import FOUNDATION_COMPATIBILITY_STATEMENTS, FOUNDATION_SCHEMA
 from backend.pentest.schema import PENTEST_SCHEMA
+from backend.workers.schema import WORKER_SCHEMA
 
 SCHEMA_COMPATIBILITY_STATEMENTS = (
+    "CREATE TABLE IF NOT EXISTS project_file_cleanup ("
+    "project_id TEXT PRIMARY KEY, log_filename TEXT NOT NULL, "
+    "queued_at TIMESTAMPTZ NOT NULL DEFAULT now())",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS external_id TEXT",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'misc'",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'created'",
@@ -32,14 +36,6 @@ SCHEMA_COMPATIBILITY_STATEMENTS = (
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS engine_owner TEXT",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS engine_epoch BIGINT NOT NULL DEFAULT 0",
     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS engine_lease_expires_at TIMESTAMPTZ",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS worker TEXT",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS concluded_at TIMESTAMPTZ",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_owner TEXT",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_token TEXT",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_version BIGINT NOT NULL DEFAULT 0",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
-    "ALTER TABLE IF EXISTS intents ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE IF EXISTS memories ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'diamond'",
     "ALTER TABLE IF EXISTS sessions ADD COLUMN IF NOT EXISTS agent_session_id TEXT",
     "ALTER TABLE IF EXISTS agent_jobs ADD COLUMN IF NOT EXISTS project_id TEXT",
@@ -107,75 +103,6 @@ SCHEMA_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_projects_lease ON projects(lease_expires_at) WHERE lease_owner IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_projects_engine_lease ON projects(engine_lease_expires_at) WHERE engine_owner IS NOT NULL",
     "ALTER TABLE projects ADD COLUMN IF NOT EXISTS platform TEXT",
-    """
-    CREATE TABLE IF NOT EXISTS facts (
-        id TEXT NOT NULL,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        description TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL,
-        PRIMARY KEY (id, project_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS intents (
-        id TEXT NOT NULL,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        to_fact_id TEXT,
-        description TEXT NOT NULL,
-        creator TEXT NOT NULL,
-        worker TEXT,
-        last_heartbeat_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL,
-        concluded_at TIMESTAMPTZ,
-        lease_owner TEXT,
-        lease_token TEXT,
-        lease_version BIGINT NOT NULL DEFAULT 0,
-        lease_expires_at TIMESTAMPTZ,
-        retry_count INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (id, project_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_intents_claim ON intents(project_id, concluded_at, lease_expires_at, created_at)",
-    """
-    CREATE TABLE IF NOT EXISTS intent_sources (
-        intent_id TEXT NOT NULL,
-        project_id TEXT NOT NULL,
-        fact_id TEXT NOT NULL,
-        PRIMARY KEY (intent_id, project_id, fact_id),
-        FOREIGN KEY (intent_id, project_id) REFERENCES intents(id, project_id) ON DELETE CASCADE
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS hints (
-        id TEXT NOT NULL,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        content TEXT NOT NULL,
-        creator TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL,
-        PRIMARY KEY (id, project_id)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS agents (
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        role TEXT NOT NULL,
-        state TEXT NOT NULL DEFAULT 'idle',
-        start_fact_id TEXT,
-        created_at TIMESTAMPTZ NOT NULL,
-        PRIMARY KEY (project_id, name)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS agent_links (
-        id BIGSERIAL PRIMARY KEY,
-        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-        src TEXT NOT NULL,
-        dst TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL
-    )
-    """,
     """
     CREATE TABLE IF NOT EXISTS attachments (
         id TEXT NOT NULL,
@@ -365,6 +292,7 @@ SCHEMA_STATEMENTS = (
     *COLLABORATION_SCHEMA,
     *FOUNDATION_COMPATIBILITY_STATEMENTS,
     *FOUNDATION_SCHEMA,
+    *WORKER_SCHEMA,
 )
 
 SCHEMA_CONTRACT_STATEMENTS = (*SCHEMA_COMPATIBILITY_STATEMENTS, *SCHEMA_STATEMENTS)

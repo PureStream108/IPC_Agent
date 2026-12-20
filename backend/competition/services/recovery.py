@@ -154,21 +154,19 @@ class SeatRecoveryMixin:
     def _check_message_delivery(self, run: dict) -> None:
         """Fallback for recon that a live receiver session never consumed.
 
-        建議3 (附属保险): the trunk fix is giving every seat an intent so its
-        session actually runs and drains recon.  This is the safety net for the
-        residual case where a session is live yet its message cursor stays put:
-        a teammate's finding would otherwise sit in ``competition_messages``
-        forever, invisible to the model.
+        This is the safety net for the residual case where a session is live
+        yet its message cursor stays put: a teammate's finding would otherwise
+        sit in ``competition_messages`` forever, invisible to the model.
 
         When a message addressed to a live seat is older than the grace window
-        and still ahead of that seat's cursor, its payload is degraded into
-        durable blackboard facts/hints on the receiver's project -- the same
-        surface the model reads at the start of every turn -- and a
-        ``competition.message_undelivered`` run event is written.  When a
-        receiver's cursor later advances past a message we worried about, a
-        ``competition.message_consumed`` metric event records that recovery.
+        and still ahead of that seat's cursor, its payload is recorded as an
+        observation on the receiver's project -- the surface the model reads at
+        the start of every turn -- and a ``competition.message_undelivered``
+        run event is written.  When a receiver's cursor later advances past a
+        message we worried about, a ``competition.message_consumed`` metric
+        event records that recovery.
 
-        Best-effort throughout: a probe or injection failure is logged and the
+        Best-effort throughout: a probe or recording failure is logged and the
         next tick retries; it must never interrupt judging or seat leases.
         """
         try:
@@ -189,7 +187,7 @@ class SeatRecoveryMixin:
                 self._receiver_cursors[session_id] = self._cursor_or_zero(session_id)
             if sequence in self._undelivered_injected:
                 continue
-            if self._degrade_recon_to_blackboard(run, message):
+            if self._degrade_recon_to_observation(run, message):
                 self._undelivered_injected.add(sequence)
         live_sequences = {int(message["sequence"]) for message in stranded}
         for session_id in list(self._receiver_cursors):
@@ -218,14 +216,15 @@ class SeatRecoveryMixin:
             )
         self._receiver_cursors[session_id] = current
 
-    def _degrade_recon_to_blackboard(self, run: dict, message: dict) -> bool:
-        """Inject a stranded recon payload into the receiver's blackboard.
+    def _degrade_recon_to_observation(self, run: dict, message: dict) -> bool:
+        """Record a stranded recon payload as an observation on its project.
 
         Returns True once the payload is durably recorded (or there is nothing
         actionable to record) so the caller stops retrying it; returns False on
         a transient failure so the next tick tries again.
         """
-        from backend.blackboard import node_store
+        from backend.foundation import store as foundation_store
+        from backend.foundation.models import SOURCE_MEMBER
 
         envelope = message.get("envelope") or {}
         payload = envelope.get("payload") if isinstance(envelope, dict) else None
@@ -254,15 +253,24 @@ class SeatRecoveryMixin:
                     return True
                 recorded = False
                 if text:
-                    node_store.create_fact(
-                        connection, project_id,
-                        f"Undelivered teammate recon from {sender}: {text}"[:4000],
+                    foundation_store.record(
+                        connection,
+                        project_id,
+                        kind="recon",
+                        source_kind=SOURCE_MEMBER,
+                        source_ref=str(sender),
+                        payload={
+                            "content": f"Undelivered teammate recon from {sender}: {text}"[:4000],
+                            "receiver": receiver,
+                            "sequence": int(message["sequence"]),
+                        },
+                        dedupe_key=f"recon:{message['sequence']}",
                     )
                     recorded = True
                 if not recorded:
                     return True
         except Exception as exc:
-            _recovery_logger.debug('Error handled in _degrade_recon_to_blackboard', exc_info=True)
+            _recovery_logger.debug('Error handled in _degrade_recon_to_observation', exc_info=True)
             self.state.logger.project(
                 "competition_message_degrade_failed", run["id"],
                 error=f"{type(exc).__name__}: {exc}", challenge_id=str(challenge_id),
@@ -277,7 +285,7 @@ class SeatRecoveryMixin:
                 "sender": sender,
                 "session_id": message.get("receiver_session_id"),
                 "age_seconds": self._message_delivery_window,
-                "injected_hints": True,
+                "recorded_observation": True,
             },
         )
         return True
@@ -299,6 +307,13 @@ class SeatRecoveryMixin:
             if row.get("role") == "wp":
                 continue
             verdict = classify(row)
+            if verdict.level == "ok":
+                # A recovered seat must be able to trip the next quiet spell.
+                self._watchdog_actions = {
+                    item for item in self._watchdog_actions
+                    if item[0] != row["assignment_id"]
+                }
+                continue
             if not verdict.actionable:
                 continue
             key = (row["assignment_id"], verdict.level)
@@ -316,6 +331,41 @@ class SeatRecoveryMixin:
                 },
             )
             if verdict.level == "cancel":
+                streak = self._bump_hang_streak(run, row)
+                limit = int(
+                    getattr(self.state.config.runtime, "hang_streak_limit", 2) or 0
+                )
+                if limit and streak >= limit:
+                    self.store.append_run_event(
+                        run["id"], "session.hang_streak_limit",
+                        {
+                            "assignment_id": row["assignment_id"],
+                            "challenge_id": row.get("challenge_id"),
+                            "member": row.get("member"),
+                            "consecutive_hangs": streak,
+                            "limit": limit,
+                        },
+                    )
+                    try:
+                        rotated = bool(
+                            self.rotate_stalled_seat(
+                                run["id"], row["challenge_id"],
+                                row["assignment_id"], reason="hang_streak",
+                            )
+                        )
+                    except Exception:
+                        rotated = False
+                    self.store.append_run_event(
+                        run["id"], "session.hang_streak_rotated",
+                        {
+                            "assignment_id": row["assignment_id"],
+                            "challenge_id": row.get("challenge_id"),
+                            "rotated": rotated,
+                        },
+                    )
+                    self._clear_hang_streak(row["challenge_id"])
+                    if rotated:
+                        continue
                 self._cancel_stalled_member(run, row)
             elif verdict.level == "handoff":
                 self._handoff_stalled_seat(run, row)
@@ -323,6 +373,26 @@ class SeatRecoveryMixin:
         self._watchdog_actions = {
             item for item in self._watchdog_actions if item[0] in current
         }
+
+    def _bump_hang_streak(self, run: dict, row: dict) -> int:
+        with self.state.db.connect() as connection:
+            updated = connection.execute(
+                """UPDATE competition_challenges
+                      SET metadata = metadata || jsonb_build_object(
+                          'hang_streak',
+                          COALESCE((metadata->>'hang_streak')::int, 0) + 1
+                      )
+                    WHERE id=%s RETURNING metadata""",
+                (row["challenge_id"],),
+            ).fetchone()
+        return int(((updated or {}).get("metadata") or {}).get("hang_streak") or 0)
+
+    def _clear_hang_streak(self, challenge_id: str) -> None:
+        with self.state.db.connect() as connection:
+            connection.execute(
+                "UPDATE competition_challenges SET metadata=metadata || '{\"hang_streak\":0}'::jsonb WHERE id=%s",
+                (challenge_id,),
+            )
 
     def _cancel_stalled_member(self, run: dict, row: dict) -> None:
         """Stop the in-flight turn, leaving the seat and transcript in place.

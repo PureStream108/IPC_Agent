@@ -255,7 +255,7 @@ CompetitionService（唯一调度循环，1s tick）
 
 ### 6.1 任务镜像分层（`docker/member/Dockerfile`）
 
-基础：`kalilinux/kali-rolling`，`IPC_TOOLSET=full|core`。core 只装 pwn/web/pentest，跳过 crypto/reverse/misc/ai 层。
+基础：`kalilinux/kali-rolling`；`START_MODE=ALL|CTF|Pentest`（默认 Pentest）。CTF 装共用 web/pwn/misc + crypto/reverse/AI；Pentest 装共用 web/pwn/misc + 扫描枚举/口令/字典/nuclei；ALL 全装。
 
 | 层 | 主要内容 |
 |---|---|
@@ -396,7 +396,7 @@ python -m backend.platform.ichunqiu.browser_setup --url-key 2026qwbs10
 | 变量 | 作用 |
 |---|---|
 | `IPC_ROOT` / `IPC_ARTIFACT_ROOT` / `IPC_DATABASE_URL` | 运行根、产物根、PostgreSQL |
-| `IPC_TOOLSET` / `IPC_TASK_BASE` | 任务镜像档位与基础镜像 |
+| `START_MODE` / `IPC_TASK_IMAGE` / `IPC_TASK_BASE` | 模式（ALL/CTF/Pentest，默认 Pentest）、当前模式任务镜像（compose 设为 ipc-task:<模式>）、基础镜像 |
 | `IPC_WP_JOBS=0` | 关闭比赛的 WP 席位 |
 | `IPC_PARK_DIGEST=0` | 关闭 park 交接摘要 |
 | `IPC_HINT_AT_ATTEMPT` / `IPC_HINT_MIN_REMAINING_MINUTES` | 买 hint 的时机与剩余窗口门槛 |
@@ -422,20 +422,24 @@ python -m backend.platform.ichunqiu.browser_setup --url-key 2026qwbs10
 
 ### 9.1 测试分层
 
-- 比赛核心：`test_competition_*.py`（api/transport/collab/slots/store/policy/deadline/restart/watch/local/uds/migration/monitor）。
-- 平台：`test_gzctf*.py`、`test_tsecbench.py`、`test_ret2shell.py`、`test_ichunqiu.py`、`test_nestctf.py`、`test_platform*.py`。
-- Agent：`test_member_*.py`、`test_agent_*.py`、`test_orchestration.py`、`test_plan_*.py`、`test_fact_injection*.py`、`test_park_*.py`。
-- 沙箱/工具链：`test_command_guard.py`、`test_toolchain_sync.py`、`test_catalog.py`、`test_skills.py`、`test_docker_compose.py`、`test_image_policy.py`、`test_capability_boundaries.py`。
-- 前端/契约：`tests/js/ctf_graph_checks.mjs`、`pentest_checks.mjs`、`test_ipc_mcp_contract.py`、`test_verdict_contract.py`。
-- E2E：`tests/test_e2e_native.py` + `scripts/e2e_native.py`（无 Docker）、`docker-compose.e2e.yml`（假平台 + Playwright）。
+测试按业务域分目录，详见 [测试与 CI](testing.md)。
+
+- `tests/competition/`：竞赛存储、服务、运行时、策略、传输、协作、判题窗口与计划账本。
+- `tests/scheduling/`：CompetitionRun 调度、生命周期、park、空闲判死、收尾与并发边界。
+- `tests/agent/`：Agent 运行时、上下文、会话、后台作业、watchdog、压缩与事件键。
+- `tests/members/`、`tests/memory/`：成员执行/适配器/工具/技能/计划注入；记忆写入与检索。
+- `tests/pentest/`、`tests/ops/`：渗透 guard / diamond / 派发 / 规划；Ops 代理、工具、流与压缩。
+- `tests/foundation/`、`tests/persistence/`：契约/观测/判断引擎；schema、迁移与 PostgreSQL 隔离。
+- `tests/api/`、`tests/contract/`、`tests/sandbox/`、`tests/core/`：HTTP 面、跨组件契约、沙箱与基础能力。
+- 前端静态检查：`tests/js/*.mjs`；E2E：`tests/e2e/test_native.py` + `scripts/e2e_native.py`（无 Docker）。
 
 ### 9.2 CI（`.github/workflows/ci.yml`）
 
-- lint：ruff、compileall、Alembic SQL、compose config、JS checks、workflow package、toolchain sync、catalog docs。
-- test：PostgreSQL 服务 + `pytest --require-postgres` + 覆盖率地板（`scripts/check_coverage.py`）+ PostgreSQL 隔离测试。
-- package-smoke：安装包后验证 workflow 加载。
-- e2e：起 `docker-compose.e2e.yml`，跑 Playwright 比赛/WP 验收。
+- lint：ruff、compileall、迁移单头校验、catalog 文档校验、5 个前端静态检查。
+- unit：`pytest -m "not postgres"`，无数据库快速反馈。
+- integration：runner 上用 apt 安装 PostgreSQL，跑全量 + 分支覆盖率 + `scripts/check_coverage.py` + PostgreSQL 隔离测试。
 - required-checks：所有 job 必须成功。
+- 全流程不拉取任何镜像，也不使用 service container 或 compose。
 
 ### 9.3 运维/验收脚本
 

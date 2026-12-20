@@ -15,7 +15,10 @@
   <link rel="stylesheet" href="/static/css/app.css" />
   <script src="/static/js/theme.js"></script>
 </head>
-<body class="bg-slate-50 text-slate-800 h-screen flex flex-col overflow-hidden" x-data="ipcApp()" x-init="init()" x-cloak>
+<body class="bg-slate-50 text-slate-800 h-screen flex flex-col overflow-hidden" x-data="ipcApp()" x-cloak>
+  <div x-show="appError" role="alert" class="p-2 text-sm text-rose-700">
+    <span x-text="appError"></span> <button class="btn-ghost" @click="startApp()">Retry</button>
+  </div>
   <header class="bg-white/80 backdrop-blur border-b border-slate-200/60 px-4 py-2.5 flex items-center gap-3 shrink-0">
     <button type="button" @click="sidebarOpen=!sidebarOpen" class="h-8 w-8 rounded-lg border border-slate-200 text-slate-400 hover:bg-slate-50 hover:text-slate-600 transition inline-flex items-center justify-center" title="Toggle projects">
       <svg x-show="sidebarOpen" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
@@ -51,8 +54,8 @@
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openGlobalLogs()">Logs</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openGlobalWP()">WP</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openRuns()">Runs</button>
-    <button class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='ctf' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('ctf')">CTF</button>
-    <button data-testid="pentest-workspace" class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='pentest' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('pentest')">Pentest</button>
+    <button data-testid="ctf-workspace" x-show="modeEnabled('ctf')" class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='ctf' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('ctf')">CTF</button>
+    <button data-testid="pentest-workspace" x-show="modeEnabled('pentest')" class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='pentest' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('pentest')">Pentest</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-brand-200 bg-brand-50 text-xs text-brand-700 hover:bg-brand-100 transition items-center" @click="openOpsAgent()">IPC</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openIPCConfig()">Config</button>
   </header>
@@ -174,7 +177,6 @@
             <div class="mt-2 flex items-center gap-3 text-[11px] text-slate-400">
               <span class="uppercase" x-text="workspaceMode==='pentest'?'渗透':categoryLabel(p.category)"></span>
               <span x-text="p.member_count + 'M'"></span>
-              <span x-text="p.fact_count + 'F'"></span>
             </div>
             <div x-show="p.runtime_phase && !['idle','ready','solved','stopped'].includes(p.runtime_phase)"
               class="mt-1.5 truncate font-mono text-[10px] text-sky-600" x-text="workspaceMode==='pentest'?pentestPhaseLabel(p.runtime_phase):p.runtime_phase"></div>
@@ -187,17 +189,19 @@
 
     <main class="relative flex-1 flex overflow-hidden min-w-0">
       <section class="flex-1 relative min-w-0 graph-grid" :class="workspaceMode==='pentest' ? 'pentest-grid' : 'ctf-grid'">
-        <div class="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center gap-1.5" :class="workspaceMode==='pentest' && 'pentest-top-actions w-fit right-auto'" x-show="selectedId">
-          <button type="button" x-cloak class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="reviewEnabled && current && ['solved','completed','failed','timeout','infra_error','stopped'].includes(current.project.status)" @click="openReview()">复盘</button>
+        <div class="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center gap-1.5" :class="workspaceMode==='pentest' && 'pentest-top-actions w-fit right-auto'" x-show="projectReady()">
+          <button type="button" x-cloak class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.id===selectedId && ['solved','completed','failed','timeout','infra_error','stopped'].includes(current.project.status)" @click="openReview()">复盘</button>
           <button x-show="workspaceMode==='pentest'" class="h-7 w-7 bg-white/90 backdrop-blur rounded-lg shadow-sm border border-slate-200/60 text-slate-500 hover:text-slate-700 hover:bg-white transition inline-flex items-center justify-center" @click="fit()" title="Fit graph">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
           </button>
           <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && current.project.status==='created'" @click="startSolve()">Start</button>
           <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && ['stopped','timeout','infra_error','failed'].includes(current.project.status)" @click="resumeSolve()">Resume</button>
           <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && current.project.status==='running'" @click="stopSolve()">Stop</button>
-          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode!=='pentest'" @click="openRuns()" title="CTF challenges are scheduled by a competition run">Runs</button>
+          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="workspaceMode!=='pentest'" @click="openRuns()" title="CTF challenges are scheduled by a competition run">Runs</button>
           <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.wp_path" @click="openWP()">WP</button>
-          <button class="btn-ghost btn-danger h-7 px-2.5 rounded-lg text-xs" @click="deleteProject()">Delete</button>
+          <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=yaml'" download>Export</a>
+          <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=timeline'" download>Timeline</a>
+          <button class="btn-ghost btn-danger h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" :disabled="!projectReady() || !!deletingId" @click="deleteProject()">Delete</button>
         </div>
         <template x-if="current && (current.project.runtime_error || !['idle','ready','solved','stopped'].includes(current.project.runtime_phase))">
           <div class="absolute top-14 left-3 z-10 max-w-[34rem] rounded-xl border border-sky-200 bg-white/95 px-3 py-2 text-xs shadow-sm backdrop-blur">
@@ -305,10 +309,6 @@
           <button x-show="workspaceMode==='pentest'" @click="sideTab='pentest'" class="flex-1 px-3 py-3 text-xs font-medium transition" :class="sideTab==='pentest' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">渗透</button>
           <button @click="sideTab='detail'" class="flex-1 px-3 py-3 text-xs font-medium transition"
             :class="sideTab==='detail' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">详情</button>
-          <button @click="sideTab='hints'" class="flex-1 px-3 py-3 text-xs font-medium transition"
-            :class="sideTab==='hints' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">
-            提示 <span class="ml-0.5 text-[10px] opacity-60" x-text="current ? current.hints.length : 0"></span>
-          </button>
           <button @click="sideTab='log'; loadLog()" class="flex-1 px-3 py-3 text-xs font-medium transition"
             :class="sideTab==='log' ? 'text-brand-600 border-b-2 border-brand-500' : 'text-slate-400 hover:text-slate-600'">日志</button>
           <button x-show="workspaceMode!=='pentest'" class="px-3 text-slate-400 hover:text-slate-700 md:hidden" @click="clearSelection()" aria-label="关闭 CTF 详情" title="关闭详情">
@@ -319,6 +319,98 @@
           </button>
         </div>
         <div x-show="sideTab==='pentest'" x-ref="pentestPane" class="flex-1 overflow-y-auto bg-[#fbfcfe] p-4 space-y-3">
+          <section data-testid="worker-loop" x-init="startWorkerLoop()" x-show="!pentestSelected" class="worker-loop" aria-label="工作循环（只读）">
+            <div class="worker-loop-head">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="worker-loop-kicker">工作循环</span>
+                  <span class="worker-loop-readonly">只读</span>
+                  <span class="text-[10px] text-slate-400" x-show="workerLoopLoadedAt" x-cloak x-text="'更新 ' + workerLoopTime(workerLoopLoadedAt)"></span>
+                </div>
+                <p class="worker-loop-sub" x-text="workerLoopHeadline()"></p>
+              </div>
+              <div class="flex shrink-0 items-center gap-1">
+                <button type="button" data-testid="worker-loop-refresh" class="worker-loop-btn" @click="refreshWorkerLoop()" :disabled="workerLoopLoading" :title="workerLoopLoading ? '正在读取工作循环' : '刷新工作循环（只读 GET）'" x-text="workerLoopLoading ? '读取中' : '刷新'"></button>
+                <button type="button" class="worker-loop-btn" @click="workerLoopOpen=!workerLoopOpen" :aria-expanded="workerLoopOpen" aria-controls="worker-loop-body" x-text="workerLoopOpen ? '收起' : '展开'"></button>
+              </div>
+            </div>
+            <div id="worker-loop-body" x-show="workerLoopOpen" x-cloak class="worker-loop-body">
+              <p x-show="workerLoopError" class="worker-loop-note worker-loop-note-warn" x-text="workerLoopError"></p>
+              <p x-show="!workerLoop && !workerLoopError" class="worker-loop-note" x-text="workerLoopLoading ? '正在读取工作循环…' : '暂无工作循环数据。'"></p>
+              <template x-if="workerLoop">
+                <div class="space-y-2">
+                  <template x-for="(worker, workerIndex) in workerLoopWorkers()" :key="worker.worker_id != null ? worker.worker_id : ('slot-' + workerIndex)">
+                    <article class="worker-card" :class="worker.needs_attention && 'worker-card-attention'">
+                      <div class="worker-card-top">
+                        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                          <span class="worker-slot" x-text="workerLoopSlotLabel(worker.slot)"></span>
+                          <span class="truncate text-[12px] font-semibold text-slate-700" x-text="worker.member || ('Worker #' + (worker.worker_id ?? '?'))"></span>
+                          <span class="worker-phase" x-text="worker.phase || '—'" :title="workerLoopPhaseLabel(worker.phase)"></span>
+                          <span class="text-[10px] text-slate-400" x-text="workerLoopPhaseLabel(worker.phase)"></span>
+                        </div>
+                        <span class="worker-state" :class="workerLoopStateClass(worker.display_state)" :title="worker.display_state || ''" x-text="workerLoopStateLabel(worker.display_state)"></span>
+                      </div>
+                      <div class="worker-fields">
+                        <p class="worker-field"><span class="worker-field-label">焦点</span><span class="worker-field-value" x-text="worker.focus_question || '—'" :title="worker.focus_question || ''"></span></p>
+                        <p class="worker-field"><span class="worker-field-label">下一步</span><span class="worker-field-value" x-text="worker.next_action || '—'" :title="worker.next_action || ''"></span></p>
+                        <p class="worker-field worker-field-warn" x-show="worker.waiting_reason"><span class="worker-field-label">等待</span><span class="worker-field-value" x-text="worker.waiting_reason"></span></p>
+                        <p class="worker-field worker-field-warn" x-show="workerLoopBlockers(worker)"><span class="worker-field-label">阻塞</span><span class="worker-field-value" x-text="workerLoopBlockers(worker)"></span></p>
+                      </div>
+                      <div class="worker-signals">
+                        <span class="worker-signal" :class="worker.unread_briefs > 0 && 'worker-signal-strong'" x-text="'未读简报 ' + (worker.unread_briefs ?? 0)"></span>
+                        <span class="worker-signal worker-signal-mono" :title="worker.current_work_item_key || ''" x-text="'工单 ' + workerLoopWorkItem(worker)"></span>
+                        <span class="worker-signal" x-text="'轮次 ' + (worker.turns_total ?? 0) + (worker.idle_turns ? ' · 空闲 ' + worker.idle_turns : '')"></span>
+                        <span class="worker-signal" x-text="'最近成果 ' + workerLoopTime(worker.last_outcome_at)"></span>
+                        <span class="worker-signal" x-text="'成效 ' + (worker.outcome_count ?? 0) + ' · 停滞 ' + (worker.consecutive_stall_episodes ?? 0)"></span>
+                        <span class="worker-signal" x-text="'顾问 ' + workerLoopTime(worker.last_advisor_at)"></span>
+                      </div>
+                    </article>
+                  </template>
+                  <p x-show="workerLoopWorkers().length === 0" class="worker-loop-note" x-text="workerLoopEmptyText()"></p>
+                  <div class="worker-summary">
+                    <div class="worker-summary-head">
+                      <span class="worker-summary-title">顾问求助 <span class="font-normal text-slate-400">· 稀疏</span></span>
+                      <span class="worker-summary-total" x-text="'共 ' + (workerLoop.advisor?.total ?? 0) + ' 次 · 尝试 ' + (workerLoop.advisor?.attempts ?? 0)"></span>
+                    </div>
+                    <p class="worker-summary-line"><span class="worker-field-label">原因</span><span x-text="workerLoopAdvisorReasonText()"></span></p>
+                    <p class="worker-summary-line"><span class="worker-field-label">请求</span><span x-text="workerLoopAdvisorStatusText()"></span></p>
+                    <p class="worker-summary-line" x-show="workerLoop.advisor?.total" x-text="workerLoopAdvisorOutcomeText()"></p>
+                    <div x-show="workerLoopRecentRequests().length" class="mt-1.5 space-y-1">
+                      <p class="text-[10px] font-medium text-slate-400">最近请求</p>
+                      <template x-for="request in workerLoopRecentRequests()" :key="request.id">
+                        <p class="worker-request-line">
+                          <span class="worker-request-tag" x-text="workerLoopAdvisorReasonLabel(request.reason)"></span>
+                          <span class="worker-request-tag" x-text="workerLoopAdvisorStatusLabel(request.status)"></span>
+                          <span x-text="workerLoopRequestDetail(request)"></span>
+                        </p>
+                      </template>
+                    </div>
+                  </div>
+                  <div class="worker-summary">
+                    <div class="worker-summary-head">
+                      <span class="worker-summary-title">Diamond 观测</span>
+                      <span class="worker-diamond-badge" :class="workerLoopDiamondLabelClass()" x-text="workerLoopDiamondContextLabel()"></span>
+                    </div>
+                    <template x-if="workerLoopDiamondContext()">
+                      <div class="mt-1.5 space-y-1.5">
+                        <div class="worker-context-meter" role="img" :aria-label="'Diamond 上下文占用 ' + workerLoopRatioPercent(workerLoopDiamondContext().ratio)">
+                          <span :class="workerLoopDiamondContext().should_compact ? 'worker-context-fill is-compact' : 'worker-context-fill'" :style="'width: ' + workerLoopContextWidth() + '%'"></span>
+                        </div>
+                        <p class="worker-summary-line worker-context-summary" x-text="workerLoopDiamondContextSummary()"></p>
+                      </div>
+                    </template>
+                    <p x-show="!workerLoopDiamondContext() && workerLoop.diamond?.initialized" class="worker-summary-line worker-context-error" x-text="workerLoopDiamondContextError()"></p>
+                    <p class="worker-summary-line" x-text="workerLoopCompactionText()"></p>
+                    <p x-show="workerLoop.diamond?.compaction_in_progress" class="worker-summary-line text-amber-600">正在压缩 Diamond 上下文…</p>
+                  </div>
+                  <div class="worker-loop-footer">
+                    <span x-text="workerLoopAdvisorRateText()"></span>
+                    <span x-text="workerLoopPlannerText()"></span>
+                  </div>
+                </div>
+              </template>
+            </div>
+          </section>
           <div x-show="!pentestSelected" data-testid="pentest-records" class="space-y-3">
           <div class="flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
             <span>调查记录</span><span x-text="pentestGraphStats().assets+' 资产 · '+pentestGraphStats().clues+' 线索'"></span>
@@ -342,7 +434,6 @@
                 <span x-show="record.kind==='finding' && pentestFindingEvidenceCount(record)" x-text="'证据 ' + pentestFindingEvidenceCount(record)"></span>
                 <span x-text="pentestStateLabel(record.state)"></span>
               </div>
-              <button x-show="record.kind==='finding' && current?.project?.status==='running'" @click="retestFinding(record)" class="mt-2 font-medium text-brand-600">安排独立复核</button>
             </div>
           </template>
           <button x-show="pentestBoard?.records_more" class="text-xs text-brand-600" @click="loadMorePentestRecords()">加载更多记录</button>
@@ -369,10 +460,7 @@
           </section></template>
         </div>
 
-
         <div x-show="sideTab==='detail'" class="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50/40">
-          <!-- Read-only contract / acceptance panel. foundationPanels() stays empty until the
-               backend returns a foundation contract for a foundation-engine project. -->
           <template x-for="panel in foundationPanels()" :key="'foundation'">
             <section data-testid="foundation-panel" class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
               <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80">
@@ -420,6 +508,14 @@
                     <p x-show="!panel.items.length" class="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-400">没有验收项</p>
                   </div>
                 </div>
+                <div class="pt-3 border-t border-slate-100" x-show="panel.work.length">
+                  <p class="text-[10px] font-semibold uppercase tracking-widest text-slate-400">工作</p>
+                  <div class="mt-2 flex flex-wrap gap-1">
+                    <template x-for="row in panel.work" :key="row.status">
+                      <span class="rounded px-1.5 py-0.5 text-[10px] font-medium" :class="row.class" x-text="row.label + ' ' + row.count"></span>
+                    </template>
+                  </div>
+                </div>
               </div>
             </section>
           </template>
@@ -427,109 +523,67 @@
           <template x-if="!selectedNode">
             <div class="rounded-2xl border border-dashed border-slate-200 bg-white/80 px-5 py-10 text-center shadow-sm">
               <p class="text-sm text-slate-400">Click a node or edge</p>
-              <p class="text-xs text-slate-300 mt-1">Node thoughts and process details appear here</p>
+              <p class="text-xs text-slate-300 mt-1">Acceptance items, work units and members show their details here</p>
             </div>
           </template>
 
-          <template x-if="selectedNode && selectedNode.type==='fact' && selectedFactRecord()">
-            <section class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+          <template x-if="selectedNode && selectedNode.type==='item' && selectedItemRecord()">
+            <section data-testid="ctf-item-panel" class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
               <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80">
                 <div class="flex items-center gap-2">
-                  <span class="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold" :class="factBadgeClass(selectedFactId())" x-text="selectedFactId()"></span>
-                  <span class="text-[11px] text-slate-400 font-medium uppercase tracking-wider">Fact</span>
+                  <span class="px-2 py-0.5 rounded-md bg-brand-50 text-brand-700 text-[10px] font-mono font-bold" x-text="selectedItemRecord().key"></span>
+                  <span class="text-[11px] text-slate-400 font-medium uppercase tracking-wider" x-text="selectedItemRecord().kind"></span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold" :class="resultClass(selectedItemRecord().result)" x-text="resultLabel(selectedItemRecord().result)"></span>
                 </div>
               </div>
               <div class="p-4 space-y-4">
-                <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words" x-text="selectedFactRecord().description"></p>
+                <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words" x-text="selectedItemRecord().description || selectedItemRecord().key"></p>
                 <div class="pt-4 border-t border-slate-100 space-y-3 text-xs">
-                  <template x-if="selectedFactId()==='origin'">
-                    <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Role</span><span class="text-slate-600 text-right">Project starting point</span></div>
-                  </template>
-                  <template x-if="selectedFactId()==='goal'">
-                    <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Role</span><span class="text-slate-600 text-right">Project target fact</span></div>
-                  </template>
-                  <template x-if="selectedFactProducingIntent()">
-                    <div class="space-y-3">
-                      <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Intent</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedFactProducingIntent().id"></span></div>
-                      <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">From</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedFactProducingIntent().from.join(', ')"></span></div>
-                      <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Worker</span><span class="text-slate-600 text-right break-all" x-text="selectedFactProducingIntent().worker || '-'"></span></div>
-                      <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Concluded</span><span class="text-slate-600 text-right break-words" x-text="formatTime(selectedFactProducingIntent().concluded_at || selectedFactProducingIntent().created_at)"></span></div>
-                    </div>
-                  </template>
-                </div>
-                <template x-if="nodeThoughts().length">
-                  <div class="pt-4 border-t border-slate-100">
-                    <p class="text-[10px] font-semibold text-slate-400 uppercase tracking-widest mb-3">Thoughts</p>
-                    <div class="space-y-2">
-                      <template x-for="(entry,i) in nodeThoughts()" :key="i">
-                        <div class="rounded-xl border border-slate-100 bg-slate-50/80 p-3 text-xs">
-                          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 mb-1">
-                            <span x-text="entry.member || entry.worker || entry.event"></span>
-                            <span x-text="formatTime(entry.ts)"></span>
-                          </div>
-                          <p class="text-slate-700 whitespace-pre-wrap break-words" x-text="entry.thought || entry.progress || logSummary(entry)"></p>
-                        </div>
-                      </template>
-                    </div>
+                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Required</span><span class="text-slate-600 text-right" x-text="selectedItemRecord().required ? 'yes' : 'no'"></span></div>
+                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Work units</span><span class="text-slate-600 text-right tabular-nums" x-text="itemWorkCount(selectedItemRecord().key)"></span></div>
+                  <div class="flex flex-wrap gap-1" x-show="(selectedItemRecord().gaps || []).length">
+                    <template x-for="gap in (selectedItemRecord().gaps || [])" :key="gap">
+                      <span class="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-700" x-text="reviewLabel(gap)"></span>
+                    </template>
                   </div>
-                </template>
+                </div>
               </div>
             </section>
           </template>
 
-          <template x-if="selectedNode && selectedNode.type==='intent' && selectedIntentRecord()">
-            <section class="rounded-2xl border border-violet-200/80 bg-white shadow-sm overflow-hidden">
+          <template x-if="selectedNode && selectedNode.type==='work' && selectedWorkRecord()">
+            <section data-testid="ctf-work-panel" class="rounded-2xl border border-violet-200/80 bg-white shadow-sm overflow-hidden">
               <div class="px-4 py-3 border-b border-violet-100 bg-violet-50/70">
                 <div class="flex items-center gap-2">
-                  <span class="px-2 py-0.5 rounded-md bg-violet-100 text-violet-700 text-[10px] font-mono font-bold" x-text="selectedIntentId()"></span>
-                  <span class="text-[11px] font-medium" :class="intentStatusClass(selectedIntentRecord())" x-text="intentStatusLabel(selectedIntentRecord())"></span>
+                  <span class="px-2 py-0.5 rounded-md bg-violet-100 text-violet-700 text-[10px] font-mono font-bold" x-text="'w' + selectedWorkRecord().id"></span>
+                  <span class="text-[11px] font-medium text-violet-600 uppercase" x-text="workStatusLabel(selectedWorkRecord().status)"></span>
                 </div>
               </div>
-              <div class="p-4 space-y-4">
-                <p class="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words" x-text="selectedIntentRecord().description"></p>
-                <div class="pt-4 border-t border-slate-100 space-y-3 text-xs">
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">From</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedIntentRecord().from.join(', ')"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">To</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedIntentRecord().to || '-'"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Display Source</span><span class="text-slate-600 text-right break-all" x-text="intentDisplayOwner(selectedIntentRecord()) || '-'"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Creator</span><span class="text-slate-600 text-right break-all" x-text="selectedIntentRecord().creator"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Worker</span><span class="text-slate-600 text-right break-all" x-text="selectedIntentRecord().worker || '-'"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Heartbeat</span><span class="text-slate-600 text-right break-words" x-text="selectedIntentRecord().last_heartbeat_at ? formatTime(selectedIntentRecord().last_heartbeat_at) : '-'"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Created</span><span class="text-slate-600 text-right break-words" x-text="formatTime(selectedIntentRecord().created_at)"></span></div>
+              <div class="p-4 space-y-3 text-xs">
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Item</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedWorkRecord().item || '-'"></span></div>
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Member</span><span class="text-slate-600 text-right break-all" x-text="selectedWorkRecord().member || '-'"></span></div>
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Attempts</span><span class="text-slate-600 text-right tabular-nums" x-text="selectedWorkRecord().attempts ?? 0"></span></div>
+                <div class="pt-3 border-t border-slate-100">
+                  <p class="text-[10px] font-semibold uppercase tracking-widest text-slate-400">Question</p>
+                  <p class="mt-1 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap break-words" x-text="selectedWorkRecord().question || '-'"></p>
                 </div>
-                <template x-if="nodeThoughts().length">
-                  <div class="pt-4 border-t border-slate-100">
-                    <p class="text-[10px] font-semibold text-violet-500 uppercase tracking-widest mb-3">Thoughts</p>
-                    <div class="space-y-2">
-                      <template x-for="(entry,i) in nodeThoughts()" :key="i">
-                        <div class="rounded-xl border border-violet-100 bg-violet-50/60 p-3 text-xs">
-                          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400 mb-1">
-                            <span x-text="[entry.member, entry.action || entry.event].filter(Boolean).join(' · ')"></span>
-                            <span x-text="formatTime(entry.ts)"></span>
-                          </div>
-                          <p class="text-slate-700 whitespace-pre-wrap break-words" x-text="entry.thought || entry.progress || logSummary(entry)"></p>
-                        </div>
-                      </template>
-                    </div>
-                  </div>
-                </template>
               </div>
             </section>
           </template>
 
-          <template x-if="selectedNode && selectedNode.type==='agent' && selectedAgentRecord()">
-            <section class="rounded-2xl border border-sky-200/80 bg-white shadow-sm overflow-hidden">
+          <template x-if="selectedNode && selectedNode.type==='member' && selectedMemberRecord()">
+            <section data-testid="ctf-member-panel" class="rounded-2xl border border-sky-200/80 bg-white shadow-sm overflow-hidden">
               <div class="px-4 py-3 border-b border-sky-100 bg-sky-50/70">
                 <div class="flex items-center gap-2">
-                  <span class="px-2 py-0.5 rounded-md bg-sky-100 text-sky-700 text-[10px] font-mono font-bold" x-text="selectedAgentRecord().name"></span>
-                  <span class="text-[11px] font-medium text-sky-600 uppercase" x-text="selectedAgentRecord().role"></span>
+                  <span class="px-2 py-0.5 rounded-md bg-sky-100 text-sky-700 text-[10px] font-mono font-bold" x-text="selectedMemberRecord().member"></span>
+                  <span class="text-[11px] font-medium text-sky-600 uppercase" x-text="selectedMemberRecord().work_status || 'idle'"></span>
                 </div>
               </div>
-              <div class="p-4 space-y-4">
-                <div class="space-y-3 text-xs">
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">State</span><span class="text-slate-600 text-right" x-text="selectedAgentRecord().state"></span></div>
-                  <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Start Fact</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedAgentRecord().start_fact_id || '-'"></span></div>
-                </div>
-
+              <div class="p-4 space-y-3 text-xs">
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Work</span><span class="font-mono text-slate-600 text-right" x-text="selectedMemberRecord().work_id !== null && selectedMemberRecord().work_id !== undefined ? 'w' + selectedMemberRecord().work_id : '-'"></span></div>
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Item</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedMemberRecord().item_key || '-'"></span></div>
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Lease</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedMemberRecord().lease_owner || '-'"></span></div>
+                <div class="flex items-start justify-between gap-3"><span class="text-slate-400 shrink-0">Session</span><span class="font-mono text-slate-600 text-right break-all" x-text="selectedMemberRecord().session_id || '-'"></span></div>
                 <template x-if="nodeThoughts().length">
                   <div class="pt-4 border-t border-slate-100">
                     <p class="text-[10px] font-semibold text-sky-500 uppercase tracking-widest mb-3">Thoughts</p>
@@ -549,53 +603,57 @@
               </div>
             </section>
           </template>
-
-          <template x-if="selectedNode && selectedNode.type==='special'">
-            <section class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
-              <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80">
-                <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400" x-text="selectedSpecialLabel()"></div>
-              </div>
-              <div class="p-4 space-y-3 text-sm text-slate-700">
-                <template x-if="selectedSpecialId()==='flag'">
-                  <p class="break-all"><span class="text-slate-400">FLAG:</span> <span class="text-emerald-600 font-semibold" x-text="current.project.flag ? 'redacted' : '-' "></span></p>
-                </template>
-                <template x-if="selectedSpecialId()==='wp'">
-                  <p>Writeup stage. Use the WP button above to read the generated markdown.</p>
-                </template>
-              </div>
-            </section>
-          </template>
-        </div>
-
-        <div x-show="sideTab==='hints'" class="flex-1 overflow-y-auto p-4 space-y-3 bg-amber-50/25">
-          <form class="rounded-2xl border border-amber-200/80 bg-white shadow-sm overflow-hidden" @submit.prevent="addHint()">
-            <div class="px-4 py-3 border-b border-amber-100 bg-amber-50/80">
-              <div class="flex items-center justify-between gap-3">
-                <span class="text-[11px] font-semibold uppercase tracking-wider text-amber-700">Add Hint</span>
-                <input class="w-24 rounded-lg border border-amber-200 bg-white/80 px-2 py-1 text-[11px] text-amber-800 focus:outline-none focus:ring-2 focus:ring-amber-100" x-model="newHint.creator" placeholder="creator" />
-              </div>
+          <section data-testid="project-members" class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80 flex items-center justify-between">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">成员</span>
+              <span class="text-[10px] text-slate-400 tabular-nums" x-text="projectMembers().length"></span>
             </div>
             <div class="p-3 space-y-2">
-              <textarea class="w-full min-h-20 rounded-xl border border-amber-200 bg-amber-50/40 px-3 py-2 text-sm text-slate-700 placeholder:text-amber-300 focus:outline-none focus:ring-2 focus:ring-amber-100 resize-y" x-model="newHint.content" placeholder="hint"></textarea>
+              <template x-for="seat in projectMembers()" :key="seat.member">
+                <article data-testid="project-member" class="rounded-xl border border-slate-100 bg-slate-50/60 p-3">
+                  <div class="flex items-center gap-2">
+                    <span class="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-700" x-text="seat.member"></span>
+                    <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-slate-400" x-text="seat.work_id !== null && seat.work_id !== undefined ? 'w' + seat.work_id : ''"></span>
+                    <span class="shrink-0 rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-500" x-text="seat.work_status || '-'"></span>
+                  </div>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-400">
+                    <span class="font-mono break-all" x-text="seat.item_key || '-'"></span>
+                    <span x-show="seat.lease_owner" x-text="'lease ' + seat.lease_owner"></span>
+                  </div>
+                </article>
+              </template>
+              <p x-show="!projectMembers().length" class="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-400">暂无成员</p>
+            </div>
+          </section>
+
+          <section data-testid="project-attachments" class="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-100 bg-slate-50/80 flex items-center justify-between">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">附件</span>
+              <span class="text-[10px] text-slate-400 tabular-nums" x-text="projectAttachments().length"></span>
+            </div>
+            <div class="p-3 space-y-1.5">
+              <template x-for="att in projectAttachments()" :key="att.id">
+                <div class="flex items-center gap-2 rounded-lg px-1.5 py-1 text-xs">
+                  <span class="min-w-0 flex-1 truncate font-mono text-slate-600" x-text="att.filename"></span>
+                  <span class="shrink-0 tabular-nums text-[10px] text-slate-400" x-text="formatTime(att.created_at)"></span>
+                </div>
+              </template>
+              <p x-show="!projectAttachments().length" class="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-400">暂无附件</p>
+            </div>
+          </section>
+
+          <form data-testid="project-hint-form" class="rounded-2xl border border-amber-200/80 bg-white shadow-sm overflow-hidden" @submit.prevent="addHint()">
+            <div class="px-4 py-3 border-b border-amber-100 bg-amber-50/80 flex items-center justify-between gap-3">
+              <span class="text-[11px] font-semibold uppercase tracking-wider text-amber-700">提示</span>
+              <input class="w-24 rounded-lg border border-amber-200 bg-white/80 px-2 py-1 text-[11px] text-amber-800 focus:outline-none focus:ring-2 focus:ring-amber-100" x-model="newHint.creator" placeholder="creator" />
+            </div>
+            <div class="p-3 space-y-2">
+              <textarea class="w-full min-h-16 rounded-xl border border-amber-200 bg-amber-50/40 px-3 py-2 text-sm text-slate-700 placeholder:text-amber-300 focus:outline-none focus:ring-2 focus:ring-amber-100 resize-y" x-model="newHint.content" placeholder="hint"></textarea>
               <div class="flex justify-end">
-                <button type="submit" class="btn px-3 py-1.5 rounded-lg text-xs disabled:opacity-40" :disabled="!newHint.content.trim()">Add</button>
+                <button type="submit" class="btn px-3 py-1.5 rounded-lg text-xs disabled:opacity-40" :disabled="!projectReady() || savingHints.has(selectedId) || !newHint.content.trim()">Add</button>
               </div>
             </div>
           </form>
-          <template x-if="current && current.hints.length===0">
-            <div class="rounded-2xl border border-dashed border-amber-200 bg-white/80 px-5 py-10 text-center shadow-sm text-sm text-slate-300">No hints yet</div>
-          </template>
-          <template x-for="h in (current ? current.hints : [])" :key="h.id">
-            <article class="rounded-2xl border border-amber-200/80 bg-white shadow-sm overflow-hidden">
-              <div class="px-4 py-3 border-b border-amber-100 bg-amber-50/80">
-                <div class="flex items-center justify-between gap-3 text-[11px]">
-                  <div class="flex items-center gap-2 min-w-0"><span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span><span class="font-medium text-amber-800 truncate" x-text="h.creator"></span></div>
-                  <span class="text-amber-600/80 shrink-0 tabular-nums" x-text="formatTime(h.created_at)"></span>
-                </div>
-              </div>
-              <div class="p-4"><p class="text-sm text-slate-700 leading-relaxed whitespace-pre-wrap break-words" x-text="h.content"></p></div>
-            </article>
-          </template>
         </div>
 
         <div x-show="sideTab==='log'" class="flex-1 overflow-y-auto p-4 space-y-3">
@@ -612,14 +670,14 @@
                 <div class="w-2.5 h-2.5 rounded-full mt-1.5" :class="timelineEventDotClass(entry)"></div>
                 <div class="w-px flex-1 bg-slate-100 mt-2" x-show="!entry.isLast"></div>
               </div>
-              <button type="button" @click="openTimelineEntry(entry)" class="min-w-0 flex-1 text-left rounded-xl px-0.5 py-0.5 transition hover:bg-slate-50/70">
+              <div class="min-w-0 flex-1 text-left rounded-xl px-0.5 py-0.5">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-[11px] font-medium text-slate-400 tabular-nums" x-text="formatTime(entry.timestamp)"></span>
                   <span class="px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide" :class="timelineEventBadgeClass(entry)" x-text="timelineEventBadge(entry)"></span>
                 </div>
                 <p class="text-sm text-slate-700 leading-relaxed break-words mt-1" x-text="entry.title"></p>
                 <p class="text-[11px] text-slate-400 mt-1 break-words" x-text="[entry.actor, ...entry.meta].filter(Boolean).join(' · ')"></p>
-              </button>
+              </div>
             </div>
           </template>
         </div>
@@ -642,11 +700,12 @@
   <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showNewProject" x-cloak>
     <div class="panel rounded-2xl w-[520px] max-h-[90vh] overflow-y-auto p-5">
       <div class="text-lg font-semibold text-slate-700 mb-4">New Project</div>
+      <fieldset class="min-w-0" :disabled="creatingProject || !!pendingProject">
       <label class="text-xs text-slate-400">Project title</label>
       <input class="w-full rounded-lg px-2.5 py-1.5 mb-3 mt-1 text-sm" x-model="np.title" />
       <label class="text-xs text-slate-400">Category</label>
       <select class="w-full rounded-lg px-2.5 py-1.5 mb-3 mt-1 text-sm" x-model="np.category" :disabled="workspaceMode==='pentest'">
-        <template x-for="c in categories" :key="c"><option :value="c" x-text="c"></option></template>
+        <template x-for="c in availableCategories()" :key="c"><option :value="c" x-text="c"></option></template>
       </select>
       <label class="text-xs text-slate-400">Origin</label>
       <textarea class="w-full rounded-lg px-2.5 py-1.5 mb-3 mt-1 text-sm" rows="2" x-model="np.origin"></textarea>
@@ -666,13 +725,16 @@
         </div>
       </template>
       <button class="text-xs text-brand-600 mb-3 hover:text-brand-700" @click="np.hints.push({content:''})">+ Add hint</button>
+      </fieldset>
       <div class="mb-4">
         <label class="text-xs text-slate-400">ATTACHMENT (OPTIONAL)</label>
-        <input type="file" class="w-full rounded-lg px-2.5 py-1.5 mt-1 text-xs" x-ref="npfile" multiple />
+        <input type="file" class="w-full rounded-lg px-2.5 py-1.5 mt-1 text-xs" x-ref="npfile" multiple :disabled="creatingProject"
+               @change="if(pendingProject && $event.target.files.length){pendingFiles=Array.from($event.target.files);projectFormError=''}" />
+        <p role="alert" x-show="projectFormError" class="text-red-600 text-xs mt-2 break-words" x-text="projectFormError"></p>
       </div>
       <div class="flex justify-end gap-2">
-        <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="showNewProject=false">Cancel</button>
-        <button class="btn px-3 py-1.5 rounded-lg text-sm disabled:opacity-40" :disabled="!np.title||!np.origin||!np.goal" @click="createProject()">Create</button>
+        <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" :disabled="creatingProject" @click="closeProjectForm()" x-text="pendingProject ? 'Close' : 'Cancel'"></button>
+        <button class="btn px-3 py-1.5 rounded-lg text-sm disabled:opacity-40" :disabled="creatingProject||!np.title||!np.origin||!np.goal" @click="createProject()" x-text="creatingProject ? 'Saving…' : pendingProject ? 'Retry upload' : 'Create'"></button>
       </div>
     </div>
   </div>
@@ -809,7 +871,7 @@
         <div class="flex gap-2">
           <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="memoryTab='experience';showAddMem=!showAddMem">+ Add</button>
           <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveMemory()">+ Derive</button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="showMemory=false">Close</button>
+          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="catalogRequest++; showMemory=false">Close</button>
         </div>
       </div>
       <div class="flex gap-2 mb-3">
@@ -857,7 +919,7 @@
           <input class="w-full rounded-lg px-2.5 py-1.5 mb-2 text-sm" x-model="nm.title" placeholder="title" />
           <textarea class="w-full rounded-lg px-2.5 py-1.5 mb-2 text-sm" rows="2" x-model="nm.content" placeholder="content"></textarea>
           <input class="w-full rounded-lg px-2.5 py-1.5 mb-2 text-sm" x-model="nm.tags" placeholder="tags (comma separated)" />
-          <button class="btn px-3 py-1.5 rounded-lg text-sm" @click="addMemory()">Save memory</button>
+          <button class="btn px-3 py-1.5 rounded-lg text-sm" :disabled="savingMemory" @click="addMemory()">Save memory</button>
         </div>
         <template x-for="m in memories" :key="m.id">
           <div class="rounded-2xl border border-slate-200 bg-white p-3 mb-2">
@@ -876,12 +938,12 @@
 
   <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showGlobalLogs" x-cloak>
     <div class="panel rounded-2xl w-[860px] max-w-[calc(100vw-2rem)] max-h-[90vh] overflow-hidden p-5 flex flex-col">
-      <div class="flex items-center justify-between mb-4 shrink-0">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-4 shrink-0">
         <div class="text-lg font-semibold text-slate-700">Logs</div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <input type="search" aria-label="Search loaded logs" placeholder="Search loaded logs" class="w-44 rounded-lg px-3 py-1.5 text-sm" x-model.debounce.150ms="logSearch" />
           <label class="btn-ghost px-3 py-1.5 rounded-lg text-sm inline-flex items-center gap-2">
-            <input type="checkbox" x-model="logEnabled" @change="toggleLog()" />
+            <input type="checkbox" x-model="logEnabled" :disabled="savingLog" @change="toggleLog()" />
             Enabled
           </label>
           <select aria-label="Filter logs by competition" class="rounded-lg px-2 py-1.5 text-sm max-w-[180px]" x-model="logCompetitionFilterId" @change="logCompetitionFilterChanged()">
@@ -890,7 +952,8 @@
               <option :value="item.id" x-text="item.label"></option>
             </template>
           </select>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveLogs()">Derive</button>
+          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" @click="refreshGlobalLogs()">Refresh</button>
+          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveLogs()" :title="logCompetitionFilterId ? '导出当前分组的在库项目' : '导出全部在库项目'" x-text="logCompetitionFilterId ? 'Export group' : 'Export live'"></button>
           <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="showGlobalLogs=false">Close</button>
         </div>
       </div>
@@ -909,7 +972,8 @@
               <div class="mt-1 text-[10px] text-slate-400 truncate" x-text="selectedProjectLogFilename(item)"></div>
             </button>
           </template>
-          <div x-show="globalLogs.length===0" class="text-xs text-slate-400 p-4">No logs</div>
+          <div x-show="globalLogError && !selectedLogProject()" class="text-xs text-amber-700 p-4" x-text="globalLogError"></div>
+          <div x-show="globalLogs.length===0 && !globalLogError" class="text-xs text-slate-400 p-4">No logs</div>
         </div>
         <div class="overflow-y-auto p-4 min-w-0">
           <template x-if="selectedLogProject()">
@@ -919,7 +983,6 @@
                   <div class="text-sm font-semibold text-slate-700 truncate" x-text="selectedLogProject().title"></div>
                   <div class="text-[11px] text-slate-400 truncate" x-text="selectedLogFilename()"></div>
                 </div>
-                <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" @click="refreshGlobalLogs()">Refresh</button>
               </div>
               <div class="flex flex-wrap gap-1.5 mb-3">
                 <template x-for="kind in logKinds()" :key="kind">
@@ -931,6 +994,7 @@
                   </button>
                 </template>
               </div>
+              <div class="text-xs text-amber-700" x-show="globalLogError" x-text="globalLogError"></div>
               <div x-show="globalLogLoading" class="text-xs text-slate-400 mb-2">Loading entries…</div>
               <template x-for="(entry,i) in selectedLogEntries()" :key="globalLogKind+'-'+(entry._k===undefined?i:entry._k)">
                 <div class="rounded-xl border border-slate-100 bg-slate-50/70 p-3 mb-2">
@@ -1456,7 +1520,6 @@
       </section>
     </div>
   </template>
-  <script src="/static/js/review-feature.js"></script>
   <script src="/static/js/foundation-panel.js"></script>
   <script src="/static/js/app.js"></script>
 </body>

@@ -1,0 +1,25 @@
+[workspace]
+members = ["crates/*", "bindings/python"]
+default-members = ["crates/ipc-sdk", "crates/ipc-context", "crates/ipc-types", "crates/ipc-model", "crates/ipc-storage"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+ipc-types = { path = "crates/ipc-types" }
+ipc-model = { path = "crates/ipc-model" }
+ipc-storage = { path = "crates/ipc-storage" }
+ipc-context = { path = "crates/ipc-context" }
+ipc-sdk = { path = "crates/ipc-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+strip = "debuginfo"

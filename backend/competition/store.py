@@ -44,7 +44,7 @@ class CompetitionStore(
     def claim_engine_lease(
         self, project_id: str, kind: str, owner: str, *, seconds: int = 60
     ) -> dict | None:
-        """Claim the project-level legacy/competition scheduler fence."""
+        """Claim the project-level scheduler fence."""
         from backend.core.engine_lease import claim_engine_lease
 
         return claim_engine_lease(
@@ -90,7 +90,12 @@ class CompetitionStore(
         expressed inside a single run's scope.
         """
         if run_id is None:
-            connection.execute("SELECT pg_advisory_xact_lock(71342691)")
+            # The cross-run invariant is per schema, so parallel test schemas
+            # must not serialize behind the same key.
+            connection.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtext('competition-active:' || coalesce(current_schema(), 'public')))"
+            )
             return
         connection.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))",

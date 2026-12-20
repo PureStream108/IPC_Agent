@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 
-from backend.blackboard import edge_store, graph_store
+from backend.projects import store as project_store
 from backend.core.lifecycle import LifecycleError
 from backend.core.orchestration.support import (
     _recovery_logger,
@@ -18,7 +18,7 @@ class ProjectLifecycleMixin:
 
     def _category(self, project_id: str) -> str:
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
             return row["category"] if row else "misc"
 
     def start_project_async(self, project_id: str) -> dict[str, str | None]:
@@ -117,7 +117,7 @@ class ProjectLifecycleMixin:
         changed = False
         preserved_status: str | None = None
         with self.state.db.connect() as connection:
-            row = graph_store.get_project_row(connection, project_id)
+            row = project_store.get_project_row(connection, project_id)
             if row is not None:
                 preserved_status = str(row["status"])
                 if preserved_status not in (
@@ -136,9 +136,10 @@ class ProjectLifecycleMixin:
                         (target, detail, phase, detail, project_id),
                     )
                 connection.execute(
-                    "UPDATE intents SET worker = NULL, lease_owner = NULL, lease_token = NULL, "
-                    "lease_expires_at = NULL, last_heartbeat_at = NULL "
-                    "WHERE project_id = %s AND concluded_at IS NULL "
+                    "UPDATE foundation_work SET status = 'open', member = NULL, "
+                    "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, "
+                    "updated_at = now() "
+                    "WHERE project_id = %s AND status = 'claimed' "
                     "AND left(lease_owner, length(%s)) = %s",
                     (
                         project_id,
@@ -146,14 +147,9 @@ class ProjectLifecycleMixin:
                         f"{self.state.instance_id}:",
                     ),
                 )
-                connection.execute(
-                    "UPDATE agents SET state = 'idle' "
-                    "WHERE project_id = %s AND role = 'member'",
-                    (project_id,),
-                )
         with self._lock:
-            for key in [key for key in self._intent_leases if key[0] == project_id]:
-                self._intent_leases.pop(key, None)
+            for key in [key for key in self._work_leases if key[0] == project_id]:
+                self._work_leases.pop(key, None)
 
         with self._lock:
             members = list(self._members.get(project_id, {}).values())
@@ -182,7 +178,7 @@ class ProjectLifecycleMixin:
 
     def runtime_status(self, project_id: str) -> dict[str, str | None]:
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise ValueError(f"project not found: {project_id}")
         return {
@@ -200,11 +196,11 @@ class ProjectLifecycleMixin:
         error: str | None = None,
     ) -> None:
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
             if row is None:
                 return
             changed = row["runtime_phase"] != phase or row["runtime_error"] != error
-            graph_store.set_runtime_phase(conn, project_id, phase, error)
+            project_store.set_runtime_phase(conn, project_id, phase, error)
         if changed:
             self.state.logger.project(
                 "project_runtime_phase",
@@ -272,109 +268,11 @@ class ProjectLifecycleMixin:
             self.resources.preflight_project(project_id)
             self._ensure_curator(project_id)
             self._set_runtime_phase(project_id, "assigning")
-            if self._foundation_project(project_id):
-                started = self._dispatch_project(project_id)
-                with self._lock:
-                    already_running = bool(self._members.get(project_id))
-                if not started and not already_running:
-                    self.state.logger.project("foundation_waiting", project_id)
-                self._set_runtime_phase(project_id, "ready")
-                return
-            assignment = None
-            # A seated challenge already owns its intents: the primary's line,
-            # and the helper contract the scheduler minted for its second seat.
-            # Dispatching those is what delivers the contract. Minting a fresh
-            # bootstrap intent instead left that contract unread and parked the
-            # helper's seat on an older intent.
-            seats = (
-                self._competition_members(project_id)
-                if self._competition_project(project_id) else None
-            )
-            started = self._dispatch_project(project_id) if seats else 0
+            started = self._dispatch_project(project_id)
             with self._lock:
                 already_running = bool(self._members.get(project_id))
             if not started and not already_running:
-                with self._lock:
-                    occupied = self._global_active_members_locked() | self._reserved_members
-                    preferred = self._competition_preferred_member(project_id)
-                    if seats and preferred and preferred in occupied:
-                        # The challenge holds a seat for a Member that is busy
-                        # on another project. That is a seat conflict, not a
-                        # missing configuration.
-                        self.state.logger.project(
-                            "project_seat_conflict", project_id, member=preferred,
-                        )
-                        raise RuntimeError(
-                            f"seat conflict: seated member {preferred} is already active; "
-                            "the challenge seat cannot start"
-                        )
-                pentest_task = self._pentest_mode() and self._category(project_id) == "pentest"
-                assignment = None
-                if pentest_task:
-                    # Diamond now owns goals, work items and dispatch: the first
-                    # planning round replaces the old fixed bootstrap intent.
-                    if not self._pentest_bootstrap(project_id):
-                        self.state.logger.project(
-                            "project_bootstrap_pending", project_id
-                        )
-                    started = max(started, 1)
-                else:
-                    with self._lock:
-                        assignment = self.diamond.bootstrap_ctf_intent(
-                            project_id, occupied, preferred_member=preferred,
-                        )
-                        if assignment is not None:
-                            self._reserved_members.add(assignment.member)
-            if assignment is None and not started:
-                if already_running:
-                    self._set_runtime_phase(project_id, "ready")
-                    return
-                self.state.logger.project("no_members_available", project_id)
-                self._mark_project_startup_failure(
-                    project_id,
-                    RuntimeError("no configured members available"),
-                    event="project_start_failed",
-                )
-                return
-            if assignment is not None:
-                self.state.logger.project("project_scheduler_started", project_id, member=assignment.member, intent=assignment.intent_id)
-            self._set_runtime_phase(project_id, "sandbox_starting")
-            if self.lifecycle.status(project_id) != "running":
-                if started:
-                    # A park landed after the seated Members were dispatched;
-                    # stopping the project is what converges them with the
-                    # released seat instead of leaving them running.
-                    self.stop_project(project_id)
-                else:
-                    self.resources.release_project(project_id)
-                    self.projects.teardown(project_id)
-                    self._release_project_lease(project_id)
-                return
-            if assignment is None:
-                self._set_runtime_phase(project_id, "ready")
-                return
-            try:
-                launched = self._launch_member(
-                    project_id,
-                    assignment.member,
-                    assignment.intent_id,
-                    self._category(project_id),
-                    assignment.is_initial,
-                    reserved=True,
-                )
-            finally:
-                with self._lock:
-                    self._reserved_members.discard(assignment.member)
-            if not launched:
-                reason = self._launch_refusal_reason(project_id, assignment.member)
-                self.state.logger.project(
-                    "project_start_refused", project_id,
-                    member=assignment.member, reason=reason,
-                )
-                raise RuntimeError(reason)
-            if self.lifecycle.status(project_id) != "running":
-                self.stop_project(project_id)
-                return
+                self.state.logger.project("foundation_waiting", project_id)
             self._set_runtime_phase(project_id, "ready")
         except Exception as exc:
             self._mark_project_startup_failure(
@@ -424,7 +322,7 @@ class ProjectLifecycleMixin:
                 self.lifecycle.transition(project_id, "running")
             except LifecycleError:
                 with self.state.db.connect() as conn:
-                    graph_store.set_status(conn, project_id, "running")
+                    project_store.set_status(conn, project_id, "running")
             self._set_runtime_phase(project_id, "workspace")
             self.projects.ensure_dirs(project_id)
             self._set_runtime_phase(project_id, "challenge_environment")
@@ -443,44 +341,12 @@ class ProjectLifecycleMixin:
             self.resources.preflight_project(project_id)
             self._ensure_curator(project_id)
             self._set_runtime_phase(project_id, "assigning")
-            if self._foundation_project(project_id):
-                self.state.logger.project("project_resumed", project_id)
-                self._set_runtime_phase(project_id, "sandbox_starting")
-                self._dispatch_project(project_id)
-                if self.lifecycle.status(project_id) in {
-                    "parked", "solved", "completed", "stopped", "timeout", "failed", "infra_error",
-                }:
-                    self.stop_project(project_id)
-                    return
-                self._set_runtime_phase(project_id, "ready")
-                return
-            with self.state.db.connect() as conn:
-                edge_store.expire_workers(
-                    conn,
-                    self.state.config.runtime.intent_timeout,
-                    project_id,
-                )
-                detail = graph_store.project_detail(conn, project_id)
-                if detail is None:
-                    self.resources.release_project(project_id)
-                    self.projects.teardown(project_id)
-                    self._release_project_lease(project_id)
-                    return
-                graph_store.set_agent_state(conn, project_id, "diamond", "active")
-                has_open = any(intent.to is None for intent in detail.intents)
-                if not has_open:
-                    source = next((f.id for f in reversed(detail.facts) if f.id not in ("goal",)), "origin")
-                    edge_store.create_intent(
-                        conn,
-                        project_id,
-                        [source],
-                        "resume exploration from reopened project state",
-                        "diamond",
-                    )
             self.state.logger.project("project_resumed", project_id)
             self._set_runtime_phase(project_id, "sandbox_starting")
             self._dispatch_project(project_id)
-            if self.lifecycle.status(project_id) in {"parked", "solved", "completed", "stopped", "timeout", "failed", "infra_error"}:
+            if self.lifecycle.status(project_id) in {
+                "parked", "solved", "completed", "stopped", "timeout", "failed", "infra_error",
+            }:
                 self.stop_project(project_id)
                 return
             self._set_runtime_phase(project_id, "ready")
@@ -505,12 +371,7 @@ class ProjectLifecycleMixin:
             members = list(self._members.get(project_id, {}).values())
         for m in members:
             m.stop()
-        self._release_owned_intent_leases(project_id)
-        with self.state.db.connect() as conn:
-            conn.execute(
-                "UPDATE agents SET state = 'idle' WHERE project_id = %s AND role = 'member'",
-                (project_id,),
-            )
+        self._release_owned_work_leases(project_id)
         self.resources.release_project(project_id)
         self.projects.teardown(project_id)
         status = self.lifecycle.status(project_id)
@@ -535,5 +396,5 @@ class ProjectLifecycleMixin:
             return self.lifecycle.transition(project_id, status)
         except LifecycleError:
             with self.state.db.connect() as connection:
-                graph_store.set_status(connection, project_id, status)
+                project_store.set_status(connection, project_id, status)
             return status

@@ -4,7 +4,6 @@ import json
 import shlex
 import uuid
 from contextlib import suppress
-from pathlib import Path
 from typing import Any
 
 from backend.members.adapters import MemberAction
@@ -339,20 +338,6 @@ class MemberKnowledgeToolsMixin:
         from backend.pentest import guard
 
         return guard.blocked_error(hits)
-
-    def _load_state_doc(self, deps) -> str:
-        """T3: the latest scheduling STATE for this project, if one exists."""
-
-        from backend.pentest import state_doc
-
-        evidence_dir = getattr(deps, "evidence_dir", None)
-        if evidence_dir is None:
-            return ""
-        try:
-            return state_doc.read_latest_text(Path(evidence_dir).parent / "state", max_chars=8000)
-        except Exception:
-            _recovery_logger.debug("state doc read failed", exc_info=True)
-            return ""
 
     def _pentest_denylist(self, project_id: str) -> list[str]:
         """Concrete hosts the task must never touch, from the project's Setup."""

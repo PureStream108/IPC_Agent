@@ -11,7 +11,7 @@ from typing import Any
 from psycopg.types.json import Jsonb
 
 from backend.agent.jobs import AgentJobStore
-from backend.blackboard import node_store
+
 from backend.competition.services.support import (
     PARK_DIGEST_SYSTEM_PROMPT,
     _fallback_park_digest,
@@ -25,6 +25,8 @@ from backend.core.wp_writer import (
     generate_wp_content,
     persist_validated_writeup,
 )
+from backend.foundation import store as foundation_store
+from backend.foundation.models import OBS_OPERATOR_HINT, SOURCE_PLATFORM, SOURCE_RUNTIME
 from backend.members.adapters import make_adapter
 
 
@@ -91,8 +93,14 @@ class CompetitionArtifactsMixin:
         project_id = row.get("project_id")
         with self.state.db.connect() as connection:
             if project_id:
-                reserved = node_store.reserve_fact(connection, project_id, description)
-                node_store.insert_fact(connection, project_id, reserved.id, description)
+                foundation_store.record(
+                    connection,
+                    project_id,
+                    kind=OBS_OPERATOR_HINT,
+                    source_kind=SOURCE_PLATFORM,
+                    source_ref=f"competition:{run['id']}",
+                    payload={"content": description, "creator": "platform"},
+                )
             connection.execute(
                 """UPDATE competition_challenges
                    SET metadata = metadata || %s WHERE id=%s""",
@@ -122,8 +130,8 @@ class CompetitionArtifactsMixin:
     def _run_summary(self, run: dict) -> dict:
         """Operator-facing scorecard: window, slots, challenges and model.
 
-        The four groups come from the plan's acceptance criteria so a run can
-        be audited without reading the event stream.
+        The four groups summarize the run so it can be audited without
+        reading the event stream.
         """
 
         spec = (run.get("config_snapshot") or {}).get("workflow_spec") or {}
@@ -216,7 +224,7 @@ class CompetitionArtifactsMixin:
         key_slot = "primary"
         if backup is not None and getattr(backup, "configured", False):
             key_slot = "primary+backup (5/5)"
-        # Finish metrics (plan V): how the run drained and whether anything
+        # Finish metrics: how the run drained and whether anything
         # kept writing after the terminal event. Both are read from the durable
         # event stream so a restarted worker reports the same numbers.
         post_finish_events = 0
@@ -300,7 +308,7 @@ class CompetitionArtifactsMixin:
 
         The wait is bounded (park_digest_timeout, 90 seconds by default). A slow
         or failing model is replaced by the deterministic template, so parking
-        releases the slot on time while still leaving a handoff in facts.
+        releases the slot on time while still leaving a handoff observation.
         """
 
         if not self.park_digests_enabled or not row.get("project_id"):
@@ -393,8 +401,16 @@ class CompetitionArtifactsMixin:
         project_id = row.get("project_id")
         description = f"【park 交接 · 第 {attempts} 次】" + digest.strip()[:2900]
         with self.state.db.connect() as connection:
-            reserved = node_store.reserve_fact(connection, project_id, description)
-            node_store.insert_fact(connection, project_id, reserved.id, description)
+            if project_id:
+                foundation_store.record(
+                    connection,
+                    project_id,
+                    kind="park_handoff",
+                    source_kind=SOURCE_RUNTIME,
+                    source_ref=f"competition:{run['id']}",
+                    payload={"content": description, "attempts": attempts, "source": source},
+                    dedupe_key=f"park_handoff:{challenge_id}:{attempts}",
+                )
             connection.execute(
                 """UPDATE competition_challenges
                    SET metadata = metadata || %s WHERE id=%s""",

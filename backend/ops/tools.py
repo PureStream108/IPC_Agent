@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from backend.blackboard import graph_store
+from backend.projects import store as project_store
 from backend.ops.attachments import UPLOAD_ID_RE, OpsAttachmentStore
 from backend.platform.presets import preset_tool_definitions, template_for_tool
 from backend.sandbox.docker_manager import _load_docker_sdk
@@ -471,7 +471,7 @@ class OpsToolExecutor:
         if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
             raise OpsToolError("project_id must be a simple project identifier")
         with self.state.db.connect() as connection:
-            row = graph_store.get_project_row(connection, project_id)
+            row = project_store.get_project_row(connection, project_id)
         if row is None:
             raise OpsToolError(f"project not found: {project_id}")
         if row["status"] not in _ACTIVE_PROJECT_STATES:
@@ -522,7 +522,10 @@ def _validate_command(command: str, timeout: int) -> tuple[str, int]:
 
 
 def _host_helper_image(client) -> str:
-    configured = os.environ.get("IPC_HOST_EXEC_IMAGE", "").strip()
+    configured = (
+        os.environ.get("IPC_HOST_EXEC_IMAGE", "").strip()
+        or os.environ.get("IPC_TASK_IMAGE", "").strip()
+    )
     if configured:
         return configured
     preferred = "ipc-task:latest"
@@ -531,7 +534,7 @@ def _host_helper_image(client) -> str:
         return preferred
     except Exception:
         _recovery_logger.debug('Error handled in _host_helper_image', exc_info=True)
-        return "ipc-ctfagent:latest"
+        return "ipc-agent:latest"
 
 
 def _split_output(output: Any) -> tuple[str, str]:

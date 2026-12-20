@@ -3,14 +3,13 @@ from __future__ import annotations
 import threading
 from contextlib import suppress
 
-from backend.blackboard import graph_store
+from backend.projects import store as project_store
 from backend.core.archive import archive_completed_project
 from backend.core.flag_stats import account_for_project
 from backend.core.ipc import (
     accept_verified_flag,
     lock_project_completion,
     requires_platform_verdict,
-    verify_flag,
 )
 from backend.core.lifecycle import LifecycleError
 from backend.core.memory_writer import write_memory
@@ -42,9 +41,6 @@ class ProjectCompletionMixin:
     """
 
     def on_flag_found(self, project_id: str) -> None:
-        if self._foundation_project(project_id):
-            self._finalize_foundation(project_id)
-            return
         if self._competition_project(project_id):
             competition = getattr(self.state, "competition", None)
             if competition is not None:
@@ -55,7 +51,7 @@ class ProjectCompletionMixin:
                 return
             self._completing.add(project_id)
         try:
-            async_verdict = self._finalize(project_id)
+            async_verdict = self._finalize_foundation(project_id)
         except Exception:
             with self._lock:
                 self._completing.discard(project_id)
@@ -75,6 +71,7 @@ class ProjectCompletionMixin:
             if self._close_foundation(project_id):
                 return False
         if self._platform_verdict_needed(project_id):
+            self._mark_flag_found(project_id)
             return self._dispatch_platform_verdict(project_id)
         self.state.logger.project(
             "foundation_verdict_pending",
@@ -83,41 +80,10 @@ class ProjectCompletionMixin:
         )
         return False
 
-    def _finalize(self, project_id: str) -> bool:
-        """Close out a reported Flag.
-
-        Returns True when an asynchronous platform-verdict job took over and
-        now owns the ``_completing`` guard; the job clears it on exit.
-        """
-
-        with self._lock:
-            members = list(self._members.get(project_id, {}).values())
-        for member in members:
-            member.stop()
-
+    def _mark_flag_found(self, project_id: str) -> None:
         if self.lifecycle.status(project_id) == "running":
             with suppress(LifecycleError):
                 self.lifecycle.transition(project_id, "flag_found")
-
-        if self._platform_verdict_needed(project_id):
-            return self._dispatch_platform_verdict(project_id)
-        self._finalize_local(project_id)
-        return False
-
-    def _finalize_local(self, project_id: str) -> None:
-        state = self.state
-        verdict = verify_flag(state.db, project_id)
-        if not verdict["ok"]:
-            state.logger.project("ipc_verification_failed", project_id, reasons=verdict["reasons"])
-            with state.db.connect() as connection:
-                connection.execute(
-                    "UPDATE projects SET status = 'failed', terminal_reason = %s, updated_at = now() "
-                    "WHERE id = %s AND status <> 'solved'",
-                    ("; ".join(verdict["reasons"]), project_id),
-                )
-            self.stop_project(project_id)
-            return
-        self._commit_solved(project_id, verdict["flag"], source="orchestrator")
 
     def _commit_solved(self, project_id: str, flag: str, *, source: str) -> None:
         """Accept a verified Flag and run the solved close-out pipeline."""
@@ -131,12 +97,12 @@ class ProjectCompletionMixin:
                 source=source,
             )
             enqueue_postprocess(connection, project_id)
-            row = graph_store.get_project_row(connection, project_id)
+            row = project_store.get_project_row(connection, project_id)
             already_broadcast = connection.execute(
                 "SELECT 1 FROM broadcasts WHERE project_id = %s LIMIT 1", (project_id,)
             ).fetchone()
             if row is not None and already_broadcast is None:
-                graph_store.add_broadcast(
+                project_store.add_broadcast(
                     connection, project_id, row["title"], row["flag"] or ""
                 )
 
@@ -147,12 +113,12 @@ class ProjectCompletionMixin:
 
     def _platform_verdict_needed(self, project_id: str) -> bool:
         with self.state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, project_id)
+            row = project_store.get_project_row(conn, project_id)
         return requires_platform_verdict(row)
 
     def _dispatch_platform_verdict(self, project_id: str) -> bool:
         with self.state.db.connect() as connection:
-            project = graph_store.get_project_row(connection, project_id)
+            project = project_store.get_project_row(connection, project_id)
         platform = str(project["platform"] or "").strip() if project else ""
         client = (
             getattr(self.state, "platform_clients", {}).get(platform)
@@ -204,7 +170,7 @@ class ProjectCompletionMixin:
         while not self._stop.is_set():
             submission = None
             with self.state.db.connect() as conn:
-                row = graph_store.get_project_row(conn, project_id)
+                row = project_store.get_project_row(conn, project_id)
                 platform = str(row["platform"] or "").strip() if row else ""
                 client = (
                     getattr(self.state, "platform_clients", {}).get(platform)
@@ -302,10 +268,8 @@ class ProjectCompletionMixin:
     def _record_platform_observation(
         self, project_id, submission, *, platform: str, status: str, complete: bool, detail: str = ""
     ) -> None:
-        """Foundation projects keep the platform answer as a located observation."""
+        """Keep the platform answer as a located observation."""
 
-        if not self._foundation_project(project_id):
-            return
         from backend.foundation import controller as foundation_controller
         from backend.foundation import ledger
 
@@ -586,9 +550,6 @@ class ProjectCompletionMixin:
                     raise PostprocessLeaseLost(
                         f"postprocess lease expired while committing job {job.id}"
                     )
-                row = graph_store.get_project_row(connection, job.project_id)
-                if row is not None and row["postprocess_status"] == "completed":
-                    self.diamond.draw_completion(job.project_id, connection=connection)
         except Exception:
             if rollback_file is not None:
                 rollback_file()
@@ -618,7 +579,6 @@ class ProjectCompletionMixin:
                 wp_filename=archive["wp_filename"],
                 log_filename=archive["log_filename"],
             )
-        return row
 
     def _log_stale_postprocess_job(self, job, *, stage: str) -> None:
         self.state.logger.project(

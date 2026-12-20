@@ -12,7 +12,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from backend.api.deps import get_state
-from backend.blackboard import graph_store
+from backend.projects import store as project_store
 from backend.core.archive import list_archived_projects, project_archive_id
 from backend.core.state import AppState
 from backend.filename_util import numbered_filename
@@ -20,7 +20,17 @@ from backend.filename_util import numbered_filename
 router = APIRouter(tags=["wp"])
 
 
-def _completed_writeups(state: AppState) -> list[dict]:
+def _completed_writeups(state: AppState, errors: list | None = None) -> list[dict]:
+    def read_document(path: Path, identity: str) -> str | None:
+        try:
+            if not path.is_file():
+                raise FileNotFoundError
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, ValueError) as exc:
+            if errors is not None:
+                errors.append({"project_id": identity, "error": type(exc).__name__})
+            return None
+
     with state.db.connect() as conn:
         rows = conn.execute(
             """
@@ -35,7 +45,8 @@ def _completed_writeups(state: AppState) -> list[dict]:
     live_archive_ids: set[str] = set()
     for row in rows:
         path = Path(row["wp_path"])
-        if not path.exists():
+        content = read_document(path, row["id"])
+        if content is None:
             continue
         filename = numbered_filename(row["title"], ".md", used, fallback=row["id"])
         used.add(filename)
@@ -46,23 +57,26 @@ def _completed_writeups(state: AppState) -> list[dict]:
                 "project_id": row["id"],
                 "title": row["title"],
                 "filename": filename,
-                "content": path.read_text(encoding="utf-8"),
+                "content": content,
                 "updated_at": row["updated_at"],
                 "archive_id": archive_id,
                 "archived": False,
             }
         )
     for archive in list_archived_projects(state):
-        if archive["archive_id"] in live_archive_ids:
+        if archive.get("logs_only") or archive["archive_id"] in live_archive_ids:
             continue
         path = state.wp_export_dir / archive["wp_filename"]
+        content = read_document(path, archive["archive_id"])
+        if content is None:
+            continue
         out.append(
             {
                 "project_id": f"archive:{archive['archive_id']}",
                 "source_project_id": archive["project_id"],
                 "title": archive["title"],
                 "filename": archive["wp_filename"],
-                "content": path.read_text(encoding="utf-8"),
+                "content": content,
                 "updated_at": archive["archived_at"],
                 "archive_id": archive["archive_id"],
                 "archived": True,
@@ -92,7 +106,7 @@ def _project_wp_record(
     to avoid hashing a file whose mtime_ns and size have not changed.
     """
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
     if row is None:
         return {"status": "project_missing", "project_id": project_id}
     wp_path = row["wp_path"]
@@ -141,7 +155,7 @@ def _project_wp_record(
             "wp_path": str(path),
             "project_updated_at": str(row["updated_at"] or ""),
         }
-    except OSError:
+    except (OSError, UnicodeError):
         return {
             "status": "error",
             "error": "read_failed",
@@ -222,10 +236,10 @@ def set_wp_status(body: WPToggle, state: AppState = _GET_STATE_DEPENDENCY):
     The postprocess worker reads the same config value for every claim, so an
     in-flight run starts or stops writing WP on the next job without a restart.
     """
-    state.config.wp_enabled = bool(body.enabled)
-    state.save_config()
-    state.logger.project("wp_toggled", "startup", enabled=state.config.wp_enabled)
-    return {"enabled": bool(state.config.wp_enabled)}
+    with state.config_lock:
+        state.save_config(state.config.model_copy(update={"wp_enabled": bool(body.enabled)}))
+        state.logger.project("wp_toggled", "startup", enabled=state.config.wp_enabled)
+        return {"enabled": bool(state.config.wp_enabled)}
 
 
 @router.get("/projects/{project_id}/wp")
@@ -311,14 +325,16 @@ async def stream_wp(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
 
 @router.get("/wp/completed")
 def completed_wp(state: AppState = _GET_STATE_DEPENDENCY):
-    return {"writeups": _completed_writeups(state)}
+    errors = []
+    return {"writeups": _completed_writeups(state, errors), "errors": errors}
 
 
 @router.post("/wp/derive")
 def derive_wp(state: AppState = _GET_STATE_DEPENDENCY):
     target = state.wp_export_dir
     target.mkdir(parents=True, exist_ok=True)
-    writeups = _completed_writeups(state)
+    errors = []
+    writeups = _completed_writeups(state, errors)
     files: list[str] = []
     with state.export_lock:
         used = {path.name for path in target.glob("*.md")}
@@ -336,10 +352,4 @@ def derive_wp(state: AppState = _GET_STATE_DEPENDENCY):
                 used.add(filename)
                 files.append(filename)
                 break
-    return {"dir": str(target), "files": files}
-
-
-@router.get("/wp")
-def list_wp(state: AppState = _GET_STATE_DEPENDENCY):
-    files = sorted(state.wp_dir.glob("*.md"))
-    return {"writeups": [f.name for f in files]}
+    return {"dir": str(target), "files": files, "errors": errors}

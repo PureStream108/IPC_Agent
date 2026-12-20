@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from backend.api.deps import get_state
 from backend.api.project_groups import competition_project_ids
-from backend.blackboard import graph_store
+from backend.projects import store as project_store
 from backend.core.archive import list_archived_projects, project_archive_id
 from backend.core.redaction import redact_object
 from backend.core.state import AppState
@@ -43,16 +43,9 @@ def export_log_path(state: AppState, kind: str, filename: str):
 
 
 def project_log_rows(conn) -> list[dict]:
-    """Read only the project columns the log catalog needs.
-
-    graph_store.project_summaries fans out into facts/intents/hints/agents
-    subqueries; the log catalog only needs identity, title, status, the log
-    filename and the flag used for redaction.
-    """
-
     rows = conn.execute(
         """
-        SELECT id, title, status, created_at, log_filename, flag
+        SELECT id, title, status, created_at, log_filename
         FROM projects
         ORDER BY created_at, id
         """
@@ -64,7 +57,6 @@ def project_log_rows(conn) -> list[dict]:
             "status": str(row["status"]),
             "created_at": str(row["created_at"]),
             "log_filename": str(row["log_filename"] or "") or f"{row['id']}.jsonl",
-            "flag": row["flag"],
         }
         for row in rows
     ]
@@ -101,27 +93,14 @@ def log_status(state: AppState = _GET_STATE_DEPENDENCY):
 
 @router.put("/logs/status")
 def set_log_status(body: LogToggle, state: AppState = _GET_STATE_DEPENDENCY):
-    state.logger.set_enabled(body.enabled)
-    state.config.log_enabled = body.enabled
-    state.save_config()
-    return {"enabled": state.logger.enabled}
+    with state.config_lock:
+        state.save_config(state.config.model_copy(update={"log_enabled": body.enabled}))
+        return {"enabled": state.logger.enabled}
 
 
 @router.get("/logs/projects")
-def read_project_logs(
-    limit: int = 500,
-    include_entries: bool = True,
-    competition_id: str = "",
-    state: AppState = _GET_STATE_DEPENDENCY,
-):
-    """Return the log catalog.
-
-    include_entries=true keeps the historic payload (up to limit tail entries
-    per kind).  include_entries=false returns catalog metadata only: real entry
-    counts per kind, no entry bodies, no per-entry redaction, and projects whose
-    four logs are empty are dropped server-side.
-    """
-
+def read_project_logs(competition_id: str = "", state: AppState = _GET_STATE_DEPENDENCY):
+    """List nonempty logs; fetch records from the per-project endpoint."""
     allowed = _competition_filter(state, competition_id)
     with state.db.connect() as conn:
         projects = project_log_rows(conn)
@@ -143,18 +122,9 @@ def read_project_logs(
             filename = project["log_filename"]
             count = _entry_count(state, kind, filename)
             entry_count += count
-            if include_entries:
-                item[key] = {
-                    "filename": filename,
-                    "entries": [
-                        redact_object(entry, project["flag"])
-                        for entry in state.logger.read_log(kind, project["project_id"], limit)
-                    ],
-                }
-            else:
-                item[key] = {"filename": filename, "count": count}
+            item[key] = {"filename": filename, "count": count}
         item["entry_count"] = entry_count
-        if include_entries or entry_count:
+        if entry_count:
             logs.append(item)
 
     for archive in list_archived_projects(state):
@@ -167,40 +137,27 @@ def read_project_logs(
             "project_id": f"{ARCHIVE_PREFIX}{archive['archive_id']}",
             "source_project_id": source_project_id,
             "title": archive["title"],
-            "status": "solved",
+            "status": archive.get("status") or "archived",
             "archived": True,
         }
         entry_count = 0
         for kind, key in LOG_GROUPS:
             count = _archive_entry_count(state, archive, kind)
             entry_count += count
-            if include_entries:
-                with state.db.connect() as conn:
-                    source_row = graph_store.get_project_row(conn, source_project_id)
-                secret = source_row["flag"] if source_row else None
-                item[key] = {
-                    "filename": archive["log_filename"],
-                    "entries": [
-                        redact_object(entry, secret)
-                        for entry in state.logger.read_file(
-                            export_log_path(state, kind, str(archive["log_filename"])), limit
-                        )
-                    ],
-                }
-            else:
-                item[key] = {"filename": archive["log_filename"], "count": count}
+            item[key] = {"filename": archive["log_filename"], "count": count}
         item["entry_count"] = entry_count
-        if include_entries or entry_count:
+        if entry_count:
             logs.append(item)
-    return {
-        "logs": logs
-    }
+    return {"logs": logs}
 
 
 @router.post("/logs/derive")
-def derive_project_logs(state: AppState = _GET_STATE_DEPENDENCY):
+def derive_project_logs(state: AppState = _GET_STATE_DEPENDENCY, competition_id: str = ""):
+    allowed = _competition_filter(state, competition_id)
     with state.db.connect() as conn:
-        projects = graph_store.project_summaries(conn)
+        projects = project_log_rows(conn)
+    if allowed is not None:
+        projects = [row for row in projects if row["project_id"] in allowed]
     target = state.log_export_dir
     target.mkdir(parents=True, exist_ok=True)
     files: dict[str, list[str]] = {
@@ -217,26 +174,26 @@ def derive_project_logs(state: AppState = _GET_STATE_DEPENDENCY):
         used = {
             path.name
             for folder in folders.values()
-            for path in folder.glob("*.log")
+            for path in folder.glob("*.jsonl")
         }
         for project in projects:
             contents = {
                 kind: state.logger.jsonl_text(
-                    state.logger.read_log(kind, project.id, None)
+                    state.logger.read_log(kind, project["project_id"], None)
                 )
                 for kind, _ in LOG_GROUPS
             }
             while True:
                 filename = numbered_filename(
-                    project.title, ".log", used, fallback=project.id
+                    project["title"], ".jsonl", used, fallback=project["project_id"]
                 )
                 created = []
                 try:
                     for kind, _ in LOG_GROUPS:
                         path = folders[kind] / filename
                         with path.open("x", encoding="utf-8") as fh:
+                            created.append(path)
                             fh.write(contents[kind])
-                        created.append(path)
                 except FileExistsError:
                     for path in created:
                         path.unlink(missing_ok=True)
@@ -270,26 +227,26 @@ def _archive_by_id(state: AppState, archive_id: str) -> dict:
 
 @router.get("/logs/{project_id}")
 def read_logs(project_id: str, kind: str = "project", limit: int = Query(default=500, ge=1, le=1000),
-              after: int | None = Query(default=None, ge=0), file_id: str = "", state: AppState = _GET_STATE_DEPENDENCY):
+              after: int | None = Query(default=None, ge=0), file_id: str = "", fingerprint: str = "", state: AppState = _GET_STATE_DEPENDENCY):
     kind = _normalize_kind(kind)
     if project_id.startswith(ARCHIVE_PREFIX):
         archive = _archive_by_id(state, project_id[len(ARCHIVE_PREFIX):])
         with state.db.connect() as conn:
-            row = graph_store.get_project_row(conn, str(archive["project_id"]))
+            row = project_store.get_project_row(conn, str(archive["project_id"]))
         secret = row["flag"] if row else None
         path = export_log_path(state, kind, str(archive["log_filename"]))
         if after is not None:
-            page = state.logger.read_file_since(path, after=after, limit=limit, file_id=file_id)
+            page = state.logger.read_file_since(path, after=after, limit=limit, file_id=file_id, fingerprint=fingerprint)
             page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
             return page
         page = state.logger.read_file_tail_page(path, limit)
         page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
         return page
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
     secret = row["flag"] if row else None
     if after is not None:
-        page = state.logger.read_since(kind, project_id, after=after, limit=limit, file_id=file_id)
+        page = state.logger.read_since(kind, project_id, after=after, limit=limit, file_id=file_id, fingerprint=fingerprint)
         page["entries"] = [redact_object(entry, secret) for entry in page["entries"]]
         return page
     page = state.logger.read_tail_page(kind, project_id, limit)

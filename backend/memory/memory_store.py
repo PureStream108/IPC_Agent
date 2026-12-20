@@ -4,9 +4,10 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import yaml
 from pydantic import BaseModel, Field
 
-from backend.persistence.database import Database, PostgresDatabase
+from backend.persistence.database import Database
 
 CATEGORIES = ("knowledge", "tool_usage", "exploit", "lessons")
 
@@ -88,15 +89,23 @@ def _tokenize(text: str) -> list[str]:
     return output
 
 
+def note_markdown(memory: Memory) -> str:
+    metadata = {"id": memory.id, "category": memory.category, "tags": memory.tags,
+                "project": memory.project_id, "source": memory.source, "created_at": memory.created_at,
+                "title": memory.title, "ipc_note": 1}
+    header = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    return f"---\n{header}---\n\n# {memory.title}\n\n{memory.content}\n"
+
+
 class MemoryStore:
     def __init__(
         self,
-        database: PostgresDatabase | str | Path | None = None,
+        database: Database | str | Path | None = None,
         export_dir: str | Path | None = None,
         in_memory: bool = False,
     ) -> None:
         del in_memory
-        if isinstance(database, PostgresDatabase):
+        if isinstance(database, Database):
             self.db = database
             self._owns_db = False
         else:
@@ -293,17 +302,7 @@ class MemoryStore:
             return
         folder = self.export_dir / memory.category
         folder.mkdir(parents=True, exist_ok=True)
-        body = (
-            "---\n"
-            f"id: {memory.id}\n"
-            f"category: {memory.category}\n"
-            f"tags: [{', '.join(memory.tags)}]\n"
-            f"project: {memory.project_id or ''}\n"
-            f"source: {memory.source}\n"
-            f"created_at: {memory.created_at}\n"
-            "---\n\n"
-            f"# {memory.title}\n\n{memory.content}\n"
-        )
+        body = note_markdown(memory)
         (folder / f"{memory.id}.md").write_text(body, encoding="utf-8")
 
 

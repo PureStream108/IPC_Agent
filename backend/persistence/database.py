@@ -94,7 +94,7 @@ class DatabaseConnection:
         self.raw.rollback()
 
 
-class PostgresDatabase:
+class Database:
     """Synchronous psycopg pool shared by FastAPI routes and worker threads."""
 
     def __init__(
@@ -109,7 +109,7 @@ class PostgresDatabase:
     ) -> None:
         del in_memory
         self.dsn = database_url(dsn)
-        self.min_size = min_size or int(os.environ.get("IPC_DB_POOL_MIN", "2"))
+        self.min_size = min_size or int(os.environ.get("IPC_DB_POOL_MIN", "1"))
         self.max_size = max_size or int(os.environ.get("IPC_DB_POOL_MAX", "16"))
         self.statement_timeout_ms = statement_timeout_ms or int(
             os.environ.get("IPC_DB_STATEMENT_TIMEOUT_MS", "30000")
@@ -135,21 +135,46 @@ class PostgresDatabase:
         connection.execute("SET idle_in_transaction_session_timeout TO 60000")
         connection.commit()
 
-    def open(self) -> PostgresDatabase:
+    def open(self) -> Database:
         if not self._opened:
             self._pool.open(wait=True)
             self._opened = True
         return self
 
-    def configure(self) -> PostgresDatabase:
+    def configure(self, *, skip_if_migrated: bool = False) -> Database:
         self.open()
         with self.connect() as connection:
+            # Scope the DDL gate to this schema: two databases/schemas never
+            # share tables, and a global key made every parallel test wait on
+            # the same lock until lock_timeout expired.
             connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtext('ipc-schema-v1'))"
+                "SELECT pg_advisory_xact_lock("
+                "hashtext('ipc-schema-v1:' || coalesce(current_schema(), 'public')))"
             )
+            if skip_if_migrated:
+                connection.execute("SAVEPOINT ipc_schema_contract_check")
+                try:
+                    if self._schema_contract_is_current(connection):
+                        return self
+                except Exception:
+                    connection.execute("ROLLBACK TO SAVEPOINT ipc_schema_contract_check")
             for statement in SCHEMA_CONTRACT_STATEMENTS:
                 connection.execute(statement)
         return self
+
+    @staticmethod
+    def _schema_contract_is_current(connection: DatabaseConnection) -> bool:
+        """A database migrated to the single Alembic head already has the contract DDL."""
+        from backend.persistence.startup import migration_heads
+
+        heads = migration_heads()
+        if len(heads) != 1:
+            return False
+        table = connection.execute("SELECT to_regclass('alembic_version') AS name").fetchone()
+        if not table or not table.get("name"):
+            return False
+        rows = connection.execute("SELECT version_num FROM alembic_version").fetchall()
+        return {str(row.get("version_num")) for row in rows} == heads
 
     @contextmanager
     def connect(self) -> Generator[DatabaseConnection, None, None]:
@@ -161,6 +186,3 @@ class PostgresDatabase:
         if self._opened:
             self._pool.close()
             self._opened = False
-
-
-Database = PostgresDatabase

@@ -10,8 +10,16 @@ logs/
 data/
 .ipc/
 /memory/
-projects/
-Wp/
+/projects/
+_backup/
+.archify/
+AGENTS.md
+IPC_Tsec/AGENTS.md
+IPC_Tsec/SDK_API.md
+experi/
+PROJECT-CARDS.md
+docs/
+docker-vendor/
 
 exports/
 examples/
@@ -252,3 +260,6 @@ testconfigkey.txt
 /.codex-smoke/
 /playwright-report/
 /test-results/
+
+# Local config backups can contain credentials
+backend/config/config.yaml.bak*

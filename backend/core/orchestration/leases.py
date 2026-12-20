@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from psycopg.errors import UndefinedColumn, UndefinedTable
 
-from backend.blackboard import edge_store, graph_store
+from backend.projects import store as project_store
 from backend.core.engine_lease import claim_engine_lease, release_engine_lease
 from backend.core.orchestration.support import (
     _recovery_logger,
@@ -28,7 +28,7 @@ class OrchestrationLeasesMixin:
             if not owner:
                 return None
             return "competition", str(owner)
-        return "legacy", self._engine_owner
+        return "solo", self._engine_owner
 
     def _claim_project_engine_lease(self, project_id: str) -> bool:
         context = self._engine_context(project_id)
@@ -79,7 +79,7 @@ class OrchestrationLeasesMixin:
         with self._lock:
             token = self._project_leases.get(project_id)
         with self.state.db.connect() as connection:
-            renewed = graph_store.claim_project_lease(
+            renewed = project_store.claim_project_lease(
                 connection,
                 project_id,
                 self.state.instance_id,
@@ -116,7 +116,7 @@ class OrchestrationLeasesMixin:
             self._release_project_engine_lease(project_id)
             return
         with self.state.db.connect() as connection:
-            graph_store.release_project_lease(
+            project_store.release_project_lease(
                 connection, project_id, self.state.instance_id, token
             )
         self._release_project_engine_lease(project_id)
@@ -127,80 +127,17 @@ class OrchestrationLeasesMixin:
             members = list(self._members.get(project_id, {}).values())
         for member in members:
             member.stop()
-        self._release_owned_intent_leases(project_id)
+        self._release_owned_work_leases(project_id)
         self.resources.release_project(project_id)
         self.projects.teardown(project_id)
 
-    def _release_owned_intent_leases(self, project_id: str) -> None:
-        with self._lock:
-            for key in [key for key in self._intent_leases if key[0] == project_id]:
-                self._intent_leases.pop(key, None)
-        owner_prefix = f"{self.state.instance_id}:"
+    def _release_owned_work_leases(self, project_id: str) -> None:
+        owner_prefix = f"{self.state.instance_id}:%"
         with self.state.db.connect() as connection:
             connection.execute(
-                "UPDATE intents SET worker = NULL, lease_owner = NULL, lease_token = NULL, "
-                "lease_expires_at = NULL, last_heartbeat_at = NULL "
-                "WHERE project_id = %s AND concluded_at IS NULL "
-                "AND left(lease_owner, length(%s)) = %s",
-                (project_id, owner_prefix, owner_prefix),
+                "UPDATE foundation_work SET status = 'open', member = NULL, lease_owner = NULL, "
+                "lease_token = NULL, lease_expires_at = NULL, updated_at = now() "
+                "WHERE project_id = %s AND status = 'claimed' AND lease_owner LIKE %s",
+                (project_id, owner_prefix),
             )
 
-    def _heartbeat_intent_leases(self) -> None:
-        with self._lock:
-            leases = list(self._intent_leases.items())
-            owned_projects = set(self._project_leases)
-        for (project_id, intent_id), lease in leases:
-            with self._lock:
-                future = self._task_index.get((project_id, intent_id))
-            if future is not None and future.done():
-                self._release_member_assignment(
-                    project_id,
-                    intent_id,
-                    lease.owner,
-                    lease.token,
-                )
-                continue
-            if project_id not in owned_projects:
-                self._release_member_assignment(
-                    project_id,
-                    intent_id,
-                    lease.owner,
-                    lease.token,
-                )
-                with self._lock:
-                    member = self._members.get(project_id, {}).get(lease.worker)
-                if member is not None:
-                    member.stop()
-                continue
-            with self.state.db.connect() as connection:
-                renewed = edge_store.claim_intent(
-                    connection,
-                    project_id,
-                    intent_id,
-                    lease.worker,
-                    lease_owner=lease.owner,
-                    lease_token=lease.token,
-                    timeout=self.state.config.runtime.intent_timeout,
-                )
-                row = (
-                    edge_store.get_intent(connection, project_id, intent_id)
-                    if renewed is None
-                    else None
-                )
-            if renewed is not None:
-                continue
-            with self._lock:
-                current = self._intent_leases.get((project_id, intent_id))
-                if current is not None and current.token == lease.token:
-                    self._intent_leases.pop((project_id, intent_id), None)
-                member = self._members.get(project_id, {}).get(lease.worker)
-            if row is None or row["concluded_at"] is not None or row["lease_owner"] is None:
-                continue
-            if member is not None:
-                member.stop()
-            self.state.logger.project(
-                "intent_lease_lost",
-                project_id,
-                intent=intent_id,
-                member=lease.worker,
-            )

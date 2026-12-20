@@ -221,7 +221,10 @@ class LocalSandbox:
             if artifact:
                 artifacts[stream] = artifact
             else:
-                path.unlink(missing_ok=True)
+                # Windows keeps a killed child's stdout handle open for a moment;
+                # an empty output file is disposable, so cleanup stays best-effort.
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
         return ExecResult(124 if timed_out else int(proc.returncode or 0), *previews,
                           timed_out=timed_out, artifacts=artifacts,
                           duration_seconds=round(time.monotonic() - started, 6))

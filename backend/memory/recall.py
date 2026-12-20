@@ -7,6 +7,7 @@ import json
 import re
 
 from backend.core.memory_writer import generalize
+from backend.foundation.models import OBS_FINDING_REJECTED, OBS_FLAG_REJECTED
 from backend.memory.memory_search import _query_terms, score_memory
 from backend.memory.memory_seed import FORBIDDEN_MARKERS
 from backend.memory.memory_store import MemoryStore
@@ -74,19 +75,13 @@ def recall_methods(
         return []
     metadata = challenge.get("metadata") or {}
     pid = challenge.get("project_id") or challenge.get("id")
-    observations = [
-        f
-        for f in facts
-        if (f.get("id") if isinstance(f, dict) else getattr(f, "id", None))
-        not in {"origin", "goal"}
-    ]
-    fact_text = " ".join(
+    observation_text = " ".join(
         str(
             f.get("description", "")
             if isinstance(f, dict)
             else getattr(f, "description", f)
         )[:600]
-        for f in observations[-24:]
+        for f in list(facts)[-24:]
     )
     failed_text = " ".join(
         str(
@@ -96,7 +91,7 @@ def recall_methods(
         )[:300]
         for a in list(attempts)[-12:]
     )
-    primary = _signal_terms(fact_text)
+    primary = _signal_terms(observation_text)
     failed = _signal_terms(failed_text)
     background = _signal_terms(
         " ".join(
@@ -190,6 +185,39 @@ def recall_signature(items: list[dict]) -> str:
     ).hexdigest()[:20]
 
 
+_NEGATIVE_KINDS = (OBS_FLAG_REJECTED, OBS_FINDING_REJECTED)
+_TEXT_KEYS = ("summary", "description", "text", "content", "finding", "detail", "note")
+
+
+def _observation_text(observation) -> str:
+    payload = observation.payload or {}
+    for key in _TEXT_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())[:600]
+    return ""
+
+
+def _observation_signals(connection, project_id: str) -> tuple[list[dict], list[dict]]:
+    """Split the project's observations into evidence and negative context."""
+
+    from backend.foundation import store as foundation_store
+
+    evidence: list[dict] = []
+    rejected: list[dict] = []
+    for observation in foundation_store.observations(connection, project_id):
+        text = _observation_text(observation)
+        if not text:
+            continue
+        signal = {"id": observation.ref, "description": text}
+        if observation.kind in _NEGATIVE_KINDS:
+            rejected.append(signal)
+        else:
+            evidence.append(signal)
+    # A concluded attempt is useful negative query context, not a prohibition.
+    return evidence[-24:], rejected[-12:]
+
+
 def recall_for_project(connection, project_id: str, store, runtime) -> list[dict]:
     if getattr(runtime, "memory_inject_mode", "scheduler") == "off":
         return []
@@ -198,20 +226,14 @@ def recall_for_project(connection, project_id: str, store, runtime) -> list[dict
     ).fetchone()
     if not project:
         return []
-    origin = connection.execute(
-        "SELECT description FROM facts WHERE project_id=%s AND id='origin'",
-        (project_id,),
-    ).fetchone()
-    project = {**project, "description": (origin or {}).get("description", "")}
-    facts = connection.execute(
-        "SELECT id,description FROM facts WHERE project_id=%s ORDER BY created_at DESC,id DESC LIMIT 24",
-        (project_id,),
-    ).fetchall()[::-1]
-    # A concluded attempt is useful negative query context, not a prohibition.
-    attempts = connection.execute(
-        "SELECT description FROM intents WHERE project_id=%s AND concluded_at IS NOT NULL AND to_fact_id IS NULL ORDER BY created_at DESC LIMIT 12",
-        (project_id,),
-    ).fetchall()
+    from backend.foundation import store as foundation_store
+
+    contract, _items = foundation_store.current_contract(connection, project_id)
+    project = {
+        **project,
+        "description": contract.scope if contract is not None else "",
+    }
+    evidence, rejected = _observation_signals(connection, project_id)
     if project.get("category") == "pentest":
         board = connection.execute(
             """SELECT id,state,data FROM pentest_records WHERE project_id=%s
@@ -237,14 +259,14 @@ def recall_for_project(connection, project_id: str, store, runtime) -> list[dict
                 continue
             signal = {"id": "board:" + record["id"], "description": text}
             if record["state"] in {"failed", "rejected", "not_applicable"}:
-                attempts.append(signal)
+                rejected.append(signal)
             else:
-                facts.append(signal)
+                evidence.append(signal)
     return recall_methods(
         {"project_id": project_id, "metadata": project},
         store=store,
-        facts=facts,
-        attempts=attempts,
+        facts=evidence,
+        attempts=rejected,
         limit=getattr(runtime, "memory_recall_limit", 3),
         item_chars=getattr(runtime, "memory_recall_item_chars", 120),
         style=getattr(runtime, "memory_recall_style", "method"),

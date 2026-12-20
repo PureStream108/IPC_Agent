@@ -5,8 +5,9 @@ import json
 import re
 from typing import Any
 
-from backend.blackboard import graph_store, node_store
+from backend.projects import store as project_store
 from backend.core.ipc import FlagAlreadyRejected
+from backend.foundation import ledger as foundation_ledger
 from backend.mcp.mcp_client import MCPRegistrySession
 from backend.members.adapters import MemberAction
 from backend.members.execution.support import (
@@ -14,12 +15,35 @@ from backend.members.execution.support import (
     MEMORY_GET_BUDGET,
     DispatchResult,
     SolveResult,
-    _IntentLeaseLost,
     _recovery_logger,
 )
 from backend.memory.memory_search import preview as mem_preview, search as mem_search
 from backend.sandbox.guard import command_guard
 from backend.sandbox.output import clip
+
+
+_NET_REASON_LINE_RE = re.compile(r"^(\s*)NET_REASON\s*:\s*([A-Za-z]+)\s*[;,]?\s*(.*)$")
+_NET_REASON_LABELS = frozenset({"cve", "docs", "dependency", "fingerprint"})
+
+
+def _neutralize_net_reason_lines(command: str) -> str:
+    """Turn the prompt-mandated ``NET_REASON: <label>`` prefix into a shell no-op.
+
+    The contract asks the model to prefix every network command with a NET_REASON
+    line.  Written bare, bash tries to run ``NET_REASON:`` as a command; the
+    resulting ``command not found`` was then misread as a missing CLI tool.
+    """
+    changed = False
+    out: list[str] = []
+    for line in command.split("\n"):
+        match = _NET_REASON_LINE_RE.match(line)
+        if match:
+            indent, label, rest = match.group(1), match.group(2), match.group(3)
+            if label.lower() in _NET_REASON_LABELS:
+                line = indent + ": NET_REASON: " + label + ("; " + rest if rest else "")
+                changed = True
+        out.append(line)
+    return "\n".join(out) if changed else command
 
 
 class MemberDispatchMixin:
@@ -95,6 +119,115 @@ class MemberDispatchMixin:
             self._plan_graph_actions = True
         return dispatched
 
+    def _dispatch_worker_action(self, project_id: str, kind: str, args: dict[str, Any]) -> DispatchResult:
+        from backend.workers.models import StateConflict
+        from backend.workers import projector
+
+        d = self.deps
+        service = getattr(d, "worker_service", None)
+        slot = getattr(d, "worker_slot", None)
+        if service is None or slot is None:
+            return DispatchResult(invalid_action=True, observation="worker state tools require an active worker turn")
+        slot = int(slot)
+        try:
+            state = service.get_state(project_id, slot)
+            generation = state.generation
+            if kind == "worker_state_get":
+                from backend.foundation import controller as foundation_controller
+                with d.db.connect() as conn:
+                    foundation = foundation_controller.summary(conn, project_id, read_only=True)
+                    projected = projector.get_state(conn, project_id)
+                inbox = service.inbox(project_id, slot)
+                payload = {
+                    "worker": state.as_dict(), "foundation": foundation, "state": projected,
+                    "inbox": inbox, "outcomes": service.outcomes(project_id, worker_id=state.worker_id, limit=20),
+                }
+                return DispatchResult(observation=json.dumps(payload, ensure_ascii=False, default=str))
+            if kind == "worker_state_transition":
+                target = str(args.get("target") or "").upper()
+                if "expected_revision" not in args:
+                    raise ValueError("expected_revision is required from worker_state_get")
+                updated = service.transition(
+                    project_id, slot, generation, target,
+                    expected_revision=int(args["expected_revision"]), artifact=args.get("artifact"),
+                    candidates=args.get("candidates"), plan=args.get("plan"),
+                    focus_question=args.get("focus_question"), next_action=args.get("next_action"),
+                    exit_conditions=args.get("exit_conditions"),
+                )
+                return DispatchResult(observation=json.dumps({"worker": updated.as_dict()}, ensure_ascii=False, default=str))
+            if kind == "worker_state_focus":
+                if "expected_revision" not in args:
+                    raise ValueError("expected_revision is required from worker_state_get")
+                updated = service.set_focus(
+                    project_id, slot, generation, expected_revision=int(args["expected_revision"]),
+                    focus_question=args.get("focus_question"), next_action=args.get("next_action"),
+                    exit_conditions=args.get("exit_conditions"), candidates=args.get("candidates"),
+                    plan=args.get("plan"),
+                )
+                return DispatchResult(observation=json.dumps({"worker": updated.as_dict()}, ensure_ascii=False, default=str))
+            if kind == "worker_state_status":
+                if "expected_revision" not in args:
+                    raise ValueError("expected_revision is required from worker_state_get")
+                updated = service.set_status(
+                    project_id, slot, generation, str(args.get("status") or ""),
+                    expected_revision=int(args["expected_revision"]), reason=str(args.get("reason") or ""),
+                )
+                return DispatchResult(observation=json.dumps({"worker": updated.as_dict()}, ensure_ascii=False, default=str))
+            if kind == "worker_attempt_record":
+                import hashlib
+                question = str(args.get("question") or "")
+                method = str(args.get("method") or "")
+                result = str(args.get("result") or "")
+                conclusion = str(args.get("conclusion") or "")
+                dedupe = str(args.get("dedupe_key") or "").strip()
+                if not dedupe:
+                    raw = json.dumps([question, method, result, conclusion], ensure_ascii=False)
+                    dedupe = "attempt:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+                with d.db.connect() as conn:
+                    attempt_id = projector.record_attempt(
+                        conn, project_id, state.worker_id, slot,
+                        question=question, method=method, result=result, conclusion=conclusion,
+                        evidence_refs=args.get("evidence_refs"), state_refs=args.get("state_refs") or (),
+                        dedupe_key=dedupe,
+                    )
+                    projected = projector.refresh_state(conn, project_id) if attempt_id is not None else projector.get_state(conn, project_id)
+                return DispatchResult(observation=json.dumps({"attempt_id": attempt_id, "duplicate": attempt_id is None, "state": projected}, ensure_ascii=False, default=str))
+            if kind == "worker_work_claim":
+                claimed = service.claim_work(project_id, slot, generation, work_id=int(args["work_id"]) if args.get("work_id") is not None else None)
+                if claimed.get("already_held") and not claimed.get("lease_token"):
+                    live = service.current_lease(project_id, slot)
+                    claimed = {**claimed, "lease_owner": live.get("lease_owner"), "lease_token": live.get("lease_token")}
+                d.lease_owner = claimed.get("lease_owner")
+                d.lease_token = claimed.get("lease_token")
+                return DispatchResult(observation=json.dumps(claimed, ensure_ascii=False, default=str))
+            if kind == "worker_work_release":
+                updated = service.release_work(project_id, slot, generation)
+                d.lease_token = None
+                d.lease_owner = None
+                return DispatchResult(observation=json.dumps({"worker": updated.as_dict()}, ensure_ascii=False, default=str))
+            if kind == "worker_work_heartbeat":
+                alive = service.heartbeat_work(project_id, slot, generation)
+                if not alive:
+                    d.lease_token = None
+                    d.lease_owner = None
+                return DispatchResult(observation=json.dumps({"ok": alive}, ensure_ascii=False))
+            if kind == "worker_brief_decide":
+                expected = args.get("expected_revision")
+                updated = service.decide_brief(
+                    project_id, slot, generation, int(args.get("inbox_id") or 0), decision=str(args.get("decision") or ""),
+                    reason=str(args.get("reason") or ""),
+                    expected_revision=int(expected) if expected is not None else None,
+                    initial_question=args.get("initial_question"), next_action=args.get("next_action"),
+                )
+                return DispatchResult(observation=json.dumps({"worker": updated.as_dict()}, ensure_ascii=False, default=str))
+            return DispatchResult(invalid_action=True, observation=f"unknown worker state tool: {kind}")
+        except (ValueError, StateConflict, KeyError) as exc:
+            fresh = service.get_state(project_id, slot)
+            return DispatchResult(observation=json.dumps({
+                "error": str(exc), "worker": fresh.as_dict(),
+                "hint": "The write was rejected. Read the current worker state; retry only with its new expected_revision and a legal phase transition.",
+            }, ensure_ascii=False, default=str))
+
     async def _dispatch_action(        self,
         project_id,
         intent_id,
@@ -115,36 +248,83 @@ class MemberDispatchMixin:
             return await asyncio.to_thread(
                 self._dispatch_repair, project_id, intent_id, category, action, step
             )
+        if kind.startswith("worker_"):
+            if category != "pentest" or getattr(d, "worker_slot", None) is None:
+                return DispatchResult(invalid_action=True, observation="worker state tools require a worker turn on a pentest project")
+            return await asyncio.to_thread(self._dispatch_worker_action, project_id, kind, action.args)
         if kind.startswith("pentest_"):
             from backend.pentest import store as pentest_store
             if category != "pentest":
                 return DispatchResult(invalid_action=True, observation="pentest tools require a pentest project")
             try:
+                from contextlib import nullcontext
+                worker_slot = getattr(d, "worker_slot", None)
+                worker_service = getattr(d, "worker_service", None)
+                wstate = None
+                worker_lease = None
+                scope = nullcontext()
+                if worker_slot is not None and worker_service is not None:
+                    from backend.workers.attribution import worker_observation_scope
+                    wstate = await asyncio.to_thread(worker_service.get_state, project_id, int(worker_slot))
+                    worker_lease = dict(wstate.lease_state or {})
+                    scope = worker_observation_scope(project_id, wstate.worker_id, int(worker_slot), wstate.generation)
                 prepared_evidence = None
                 if kind == "pentest_record_evidence" and d.evidence_dir is not None:
                     from backend.pentest.evidence import archive_pages
                     prepared_evidence = await asyncio.to_thread(archive_pages, d.sandbox.read_page,
                                                                action.args.get("path", ""), d.evidence_dir)
-                with d.db.connect() as conn:
+                with scope, d.db.connect() as conn:
                     if kind == "pentest_board":
                         board = pentest_store.snapshot(conn, project_id)
                         result = {**board, "records": board["records"][-100:], "events": board["events"][-20:]}
                     else:
                         assignment = d.competition_assignment or {}
-                        actor = {"member": self.name, "intent_id": intent_id, "lease_owner": d.lease_owner,
-                                 "lease_token": d.lease_token, "assignment": assignment,
+                        actor_intent = intent_id
+                        actor_owner = d.lease_owner
+                        actor_token = d.lease_token
+                        if worker_slot is not None and worker_service is not None:
+                            actor_intent = str(wstate.current_work_id or "") if worker_lease else ""
+                            actor_owner = worker_lease.get("lease_owner") if worker_lease else d.lease_owner
+                            actor_token = worker_lease.get("lease_token") if worker_lease else None
+                        actor = {"member": self.name, "intent_id": actor_intent, "lease_owner": actor_owner,
+                                 "lease_token": actor_token, "assignment": assignment,
                                  "session_id": assignment.get("session_id"), "epoch": assignment.get("epoch"),
                                  "instance_generation": assignment.get("instance_generation")}
                         result = pentest_store.apply(conn, project_id, kind.removeprefix("pentest_"), {k: v for k, v in action.args.items() if k != "thought"},
                                                      actor=actor, read_artifact=(lambda _: prepared_evidence) if prepared_evidence is not None else d.sandbox.read_file)
-                    status = graph_store.get_project_row(conn, project_id)["status"]
+                    status = project_store.get_project_row(conn, project_id)["status"]
+                if wstate is not None and worker_service is not None:
+                    try:
+                        if kind == "pentest_record_coverage":
+                            await asyncio.to_thread(worker_service.record_coverage_outcome, project_id, int(worker_slot), wstate.generation, str(result.get("id") or ""))
+                        await asyncio.to_thread(worker_service.reconcile_outcomes, project_id, wstate.worker_id)
+                    except Exception as exc:
+                        d.logger.project("worker.outcome_sync_error", project_id, error=str(exc)[:500])
                 text = json.dumps(result, ensure_ascii=False, default=str)
                 d.logger.project("pentest.action", project_id, member=self.name, operation=kind, record_id=result.get("id"))
                 if status == "completed":
                     return DispatchResult(result=SolveResult(status="completed", steps=step), graph_action="pentest", observation=text)
                 return DispatchResult(graph_action="pentest", observation=text)
             except (ValueError, KeyError, OSError) as exc:
-                return DispatchResult(invalid_action=True, observation=str(exc))
+                message = str(exc)
+                review_order_issue = (
+                    "review a finding" in message
+                    or "goal proof requires confirmed findings" in message
+                )
+                if review_order_issue:
+                    # Trying to verify your own finding, or proving before the
+                    # finding is confirmed, is a workflow-order mistake, not a
+                    # dead-end action. Killing the seat for it costs the review
+                    # round its whole context; explain instead and let it go on.
+                    return DispatchResult(
+                        invalid_action=False,
+                        observation=(
+                            f"{message} — this is a review-order step, not an invalid action: "
+                            "use another work unit/member to verify the finding, or wait until "
+                            "the finding is confirmed and then call pentest_prove_goal again."
+                        ),
+                    )
+                return DispatchResult(invalid_action=True, observation=message)
         if kind == "bash":
             cmd = self._string_arg(action.args.get("command", ""))
             if not cmd.strip():
@@ -158,6 +338,7 @@ class MemberDispatchMixin:
                 text = "[invalid bash action omitted: missing non-empty `command`]"
                 self._observe(text)
                 return DispatchResult(invalid_action=True, observation=text)
+            cmd = _neutralize_net_reason_lines(cmd)
             decision = command_guard.check(cmd, kind=kind, category=category)
             if decision.blocked:
                 event = (
@@ -438,62 +619,47 @@ class MemberDispatchMixin:
             text = description + "\nEvidence: " + evidence
             if artifacts:
                 text += "\nArtifacts: " + json.dumps(artifacts, ensure_ascii=False)
-            if self._foundation_project(project_id):
-                from backend.foundation import ledger as foundation_ledger
-
-                with d.db.connect() as connection:
-                    foundation_ledger.member_claim(
-                        connection,
-                        project_id,
-                        member=self.name,
-                        work_id=intent_id,
-                        text=text,
-                    )
-                d.logger.project(
-                    "evidence_note_recorded", project_id, member=self.name, work=intent_id
-                )
-                return DispatchResult(
-                    graph_action="fact",
-                    observation=(
-                        "Recorded the claim with its evidence; the verifier judges it, "
-                        "your work item stays active until then."
-                    ),
-                )
             with d.db.connect() as connection:
-                connection.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
-                owned = connection.execute(
-                    """SELECT id FROM intents WHERE project_id=%s AND id=%s AND worker=%s AND lease_owner=%s
-                       AND lease_token=%s AND lease_expires_at>now() AND to_fact_id IS NULL FOR UPDATE""",
-                    (project_id, intent_id, self.name, d.lease_owner, d.lease_token),
-                ).fetchone()
-                if owned is None:
-                    raise _IntentLeaseLost("intent lease lost before fact publication")
-                old = connection.execute("SELECT id FROM facts WHERE project_id=%s AND description=%s LIMIT 1", (project_id, text)).fetchone()
-                if old:
-                    fact_id = old["id"]
-                else:
-                    fact = node_store.reserve_fact(connection, project_id, text)
-                    node_store.insert_fact(connection, project_id, fact.id, fact.description)
-                    fact_id = fact.id
-                    graph_store.add_link(connection, project_id, self.name, f"fact:{fact_id}", "explore")
-            if not old:
-                # Same-session re-injection (plan VI 2.2): the publisher never
-                # receives its own broadcast, so queue it here before the
-                # orchestrator fans the fact out to the other members.
-                self.note_facts([{"id": fact_id, "description": text}])
-                if d.on_fact:
-                    d.on_fact(project_id, fact_id, self.name)
-            d.logger.project("member_fact_published", project_id, member=self.name, fact_id=fact_id, artifacts=artifacts)
-            return DispatchResult(graph_action="fact", observation=f"Published fact {fact_id}; your intent remains active.")
+                foundation_ledger.member_claim(
+                    connection,
+                    project_id,
+                    member=self.name,
+                    work_id=intent_id,
+                    text=text,
+                )
+            d.logger.project(
+                "evidence_note_recorded", project_id, member=self.name, work=intent_id
+            )
+            return DispatchResult(
+                graph_action="fact",
+                observation=(
+                    "Recorded the claim with its evidence; the verifier judges it, "
+                    "your work item stays active until then."
+                ),
+            )
         if kind == "message":
             receiver = self._string_arg(action.args.get("receiver", "")).strip()
             content = self._string_arg(action.args.get("content", "")).strip()
             if not receiver or receiver == self.name or not content or len(content) > 1800 or d.on_message is None:
                 return DispatchResult(invalid_action=True, observation="message needs one active teammate and bounded content")
-            result = d.on_message(project_id, self.name, receiver,
-                                  {"kind": "member_message", "content": content, "reply_to": action.args.get("reply_to", ""),
-                                   "_request_id": f"{intent_id}:{d.lease_token}:{step}",
-                                   "_sender_session_id": (getattr(d, "competition_assignment", None) or {}).get("session_id") or getattr(self, "_standalone_session_id", None)})
+            try:
+                result = d.on_message(project_id, self.name, receiver,
+                                      {"kind": "member_message", "content": content, "reply_to": action.args.get("reply_to", ""),
+                                       "_request_id": f"{intent_id}:{d.lease_token}:{step}",
+                                       "_sender_session_id": (getattr(d, "competition_assignment", None) or {}).get("session_id") or getattr(self, "_standalone_session_id", None)})
+            except ValueError as exc:
+                # A single-project (non-competition) challenge has no pub/sub
+                # seats, so a message to a "teammate" can never be delivered.
+                # Letting that ValueError escape turns a harmless notification
+                # attempt into terminal_validation and kills the Member right
+                # after it found the flag. Record it and let the Member continue.
+                return DispatchResult(
+                    graph_action="message",
+                    observation=json.dumps({
+                        "published": False,
+                        "note": f"message not delivered ({exc}). Continue; the board is the source of truth.",
+                    }, ensure_ascii=False),
+                )
             return DispatchResult(graph_action="message", observation=json.dumps(result, ensure_ascii=False))
         if kind == "intent":
             if not allow_intent:
@@ -505,16 +671,13 @@ class MemberDispatchMixin:
                     description=action.args.get("description", "explore"),
                 )
                 return DispatchResult()
-            created = self._declare_intent(project_id, intent_id, action)
-            if created is None and self._foundation_project(project_id):
-                return DispatchResult(
-                    graph_action=None,
-                    observation=(
-                        "Recorded the proposed direction. You cannot open work yourself: "
-                        "the controller decides what the contract still needs."
-                    ),
+            self._declare_intent(project_id, action)
+            return DispatchResult(
+                observation=(
+                    "Recorded the proposed direction. You cannot open work yourself: "
+                    "the controller decides what the contract still needs."
                 )
-            return DispatchResult(graph_action="intent" if created is not None else None)
+            )
         if kind == "conclude":
             return DispatchResult(result=self._conclude(project_id, intent_id, action), graph_action="conclude")
         if kind == "flag":

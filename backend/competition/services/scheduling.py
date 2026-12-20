@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import time
-from contextlib import suppress
 from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
@@ -11,6 +10,7 @@ from backend.competition.policy import (
     phase_for,
     plan_assignments,
 )
+from backend.competition.dispatch_mode import run_dispatch_mode
 from backend.competition.services.support import (
     _recovery_logger,
     _timestamp,
@@ -19,7 +19,7 @@ from backend.competition.store import CompetitionConflict
 
 
 class CompetitionSchedulingMixin:
-    """Challenge selection and primary/helper intent allocation.
+    """Challenge selection and primary/helper work allocation.
 
     Uses the facade-owned state and locks; do not instantiate separately.
     """
@@ -49,17 +49,17 @@ class CompetitionSchedulingMixin:
                 ),
                 None,
             )
-            owner_project = owners.get(assignment["member"])
+            owner_projects = owners.get(assignment["member"], set())
             start_key = (project_id, assignment["member"])
-            if owner_project == project_id:
+            if project_id in owner_projects:
                 self._starting_projects.discard(project_id)
                 self._starting_members.discard(start_key)
-            elif owner_project is not None and owner_project != project_id:
+            elif owner_projects:
                 self._starting_members.discard(start_key)
                 self.store.release(
                     assignment["id"], assignment["lease_owner"], assignment["epoch"]
                 )
-            elif owner_project is None and project_id and assignment["role"] != "wp":
+            elif not owner_projects and project_id and assignment["role"] != "wp":
                 if start_key in self._starting_members and not orchestrator.startup_in_progress(project_id):
                     self._starting_members.discard(start_key)
                     if not any(key[0] == project_id for key in self._starting_members):
@@ -84,29 +84,30 @@ class CompetitionSchedulingMixin:
                             run["id"], "assignment.recovery_failed",
                             {"challenge_id": assignment["challenge_id"], "member": assignment["member"], "error": str(exc)},
                         )
-        for member, project_id in owners.items():
-            challenge = challenges.get(project_id)
-            if challenge is None or self.store.find_assignment(
-                run["id"], challenge["id"], member
-            ):
-                continue
-            occupied = [
-                item for item in self.store.assignments(run["id"], active_only=True)
-                if item["challenge_id"] == challenge["id"]
-            ]
-            role = "primary" if not occupied else "helper"
-            try:
-                assignment = self.store.assign(
-                    run["id"], challenge["id"], member, self.owner, role=role
+        for member, project_ids in owners.items():
+            for project_id in project_ids:
+                challenge = challenges.get(project_id)
+                if challenge is None or self.store.find_assignment(
+                    run["id"], challenge["id"], member
+                ):
+                    continue
+                occupied = [
+                    item for item in self.store.assignments(run["id"], active_only=True)
+                    if item["challenge_id"] == challenge["id"]
+                ]
+                role = "primary" if not occupied else "helper"
+                try:
+                    assignment = self.store.assign(
+                        run["id"], challenge["id"], member, self.owner, role=role
+                    )
+                except CompetitionConflict:
+                    continue
+                self._starting_projects.discard(project_id)
+                self.store.append_run_event(
+                    run["id"], "assignment.started",
+                    {"challenge_id": challenge["id"], "member": member, "role": role,
+                     "session_id": assignment["session_id"]},
                 )
-            except CompetitionConflict:
-                continue
-            self._starting_projects.discard(project_id)
-            self.store.append_run_event(
-                run["id"], "assignment.started",
-                {"challenge_id": challenge["id"], "member": member, "role": role,
-                 "session_id": assignment["session_id"]},
-            )
 
     def _policy_challenges(self, rows: list[dict], active: list[dict]) -> list[Challenge]:
         """Project durable rows into the pure scheduler's immutable view."""
@@ -193,9 +194,99 @@ class CompetitionSchedulingMixin:
             ),
         }
 
+    def _sync_pentest_completed_projects(self, run: dict) -> None:
+        """Mirror a Pentest verdict (goal proof close) into the competition ledger.
+
+        The unified Diamond pipeline closes a project when the foundation
+        goal/evidence contract is supported.  A competition challenge also
+        needs its run state to become terminal so the run can drain and its
+        platform instance must be released.  This only runs for pentest
+        dispatch runs.
+        """
+        with self.state.db.connect() as connection:
+            rows = connection.execute(
+                """SELECT c.*, p.status AS project_status
+                   FROM competition_challenges c
+                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
+                   JOIN projects p ON p.id=c.project_id
+                   WHERE rc.run_id=%s AND c.state IN ('ready','solving','assigned')
+                     AND p.status IN ('solved','completed')""",
+                (run["id"],),
+            ).fetchall()
+        orchestrator = self.state.orchestrator
+        for row in rows:
+            self.store.set_challenge_state(row["id"], "solved")
+            if self._instance_ready(row["id"]):
+                self._submit_stop(run, row)
+            if orchestrator is not None:
+                try:
+                    orchestrator.stop_project(row["project_id"])
+                except Exception:
+                    _recovery_logger.debug('Error handled in _sync_pentest_completed_projects', exc_info=True)
+            self.store.append_run_event(
+                run["id"], "challenge.pentest_completed",
+                {"challenge_id": row["id"], "project_id": row["project_id"],
+                 "project_status": row["project_status"]},
+            )
+
+    def _schedule_pentest_dispatch(self, run: dict) -> None:
+        """START_MODE=pentest: platform run, Pentest/Diamond pipeline, no seats.
+
+        Instances and platform verdicts remain the run's responsibility, but
+        challenges are not seated (no primary/helper competition_assignments).
+        Once an instance is ready the challenge becomes solving and the
+        orchestrator's Diamond board dispatches up to max_members_per_project
+        workers over the foundation goal/evidence contract.
+        """
+        orchestrator = self.state.orchestrator
+        if orchestrator is None:
+            return
+        platform = self._platform_for_run(run)
+        self._sync_pentest_completed_projects(run)
+        can_start = self._supports_instance_lifecycle(platform)
+        for challenge in self.store.challenges(run["id"]):
+            if challenge.get("state") not in {"ready", "solving"}:
+                continue
+            project_id = challenge.get("project_id")
+            if not project_id:
+                continue
+            remote = bool((challenge.get("metadata") or {}).get("remote"))
+            if remote and not self._instance_ready(challenge["id"]):
+                if not can_start:
+                    continue
+                if not self._instance_slot_available(run, challenge, platform):
+                    continue
+                if not self._start_instance(run, challenge):
+                    continue
+            if challenge.get("state") == "ready":
+                with self.state.db.connect() as connection:
+                    connection.execute(
+                        """UPDATE competition_challenges
+                              SET state='solving',
+                                  first_assigned_at=COALESCE(first_assigned_at, now()),
+                                  attempt_started_at=COALESCE(attempt_started_at, now()),
+                                  deadline_at=COALESCE(deadline_at, now()+interval '5 hours'),
+                                  metadata=metadata-'retry_at'
+                            WHERE id=%s AND state='ready'""",
+                        (challenge["id"],),
+                    )
+            if orchestrator.startup_in_progress(project_id):
+                continue
+            try:
+                orchestrator.start_project_async(project_id)
+            except Exception as exc:
+                _recovery_logger.debug('Error handled in _schedule_pentest_dispatch', exc_info=True)
+                self.store.append_run_event(
+                    run["id"], "pentest_dispatch_start_failed",
+                    {"challenge_id": challenge["id"], "error": str(exc)[:300]},
+                )
+
     def _schedule_projects(self, run: dict) -> None:
         orchestrator = self.state.orchestrator
         if orchestrator is None:
+            return
+        if run_dispatch_mode(run) == "pentest":
+            self._schedule_pentest_dispatch(run)
             return
         platform = self._platform_for_run(run)
         rows = self.store.challenges(run["id"])
@@ -382,7 +473,7 @@ class CompetitionSchedulingMixin:
                             "session_id": assignment["session_id"],
                         },
                     )
-                self._ensure_helper_intent(run, challenge, project_id, plan.member)
+                self._ensure_helper_work(project_id, plan.member)
                 if (challenge.get("metadata") or {}).get("remote"):
                     self._publish_instance_entries(run)
                 try:
@@ -419,7 +510,7 @@ class CompetitionSchedulingMixin:
                 )
 
     def _foundation_work_for(self, project_id: str, member: str) -> str | None:
-        """Foundation projects hand a seat its acceptance item, not an intent."""
+        """Return the open acceptance work a seated Member can run."""
 
         from backend.foundation import controller as foundation_controller
         from backend.foundation import store as foundation_store
@@ -434,187 +525,10 @@ class CompetitionSchedulingMixin:
             ]
             return str(free[0].id) if free else None
 
-    def _ensure_helper_intent(
-        self, run: dict, challenge: dict, project_id: str, member: str
-    ) -> str | None:
-        """Give a freshly seated helper an intent it alone can work on.
+    def _ensure_helper_work(self, project_id: str, member: str) -> str | None:
+        """Resolve open foundation work for a freshly seated helper."""
 
-        The orchestrator dispatches Members per open intent, and the seat fence
-        only lets a seated Member run. A helper seat with no intent therefore
-        produced a live seat with an idle session; this closes that gap by
-        creating one intent owned by that Member.
-
-        The direction comes from recalled tactics when one applies; otherwise
-        the helper is given an explicit cross-check brief.
-        """
-
-        from backend.blackboard import edge_store, graph_store
-        from backend.foundation.runtime import project_is_foundation
-
-        if project_is_foundation(self.state.db, project_id):
-            return self._foundation_work_for(project_id, member)
-        tactics = self._recall_tactics(challenge)
-        try:
-            with self.state.db.connect() as connection:
-                detail = graph_store.project_detail(connection, project_id)
-                if detail is None:
-                    return None
-                for intent in detail.intents:
-                    if intent.to is None and intent.worker == member:
-                        return intent.id
-                direction = ""
-                start_node = "origin"
-                if not direction:
-                    if tactics:
-                        from backend.memory.recall import format_method
-                        direction = format_method(tactics[0])
-                if not direction:
-                    direction = (
-                        "Helper contract: the primary owns the main exploit/solver. "
-                        "Read the blackboard and /workspace/shared handoffs first. "
-                        "Own one complementary subtask: verify a claimed property or test a distinct fallback hypothesis. "
-                        "Do not independently redo the full primary analysis. Deliver concrete evidence and a runnable "
-                        "artifact under /workspace/shared/<member>/<task>/ with its SHA-256 and run command. "
-                        "Use publish_fact for verified milestones and send_message to notify the primary of the "
-                        "handoff or a blocker; reply_to identifies the request being addressed. "
-                        "Finish when that subtask is verified or its failure is evidenced."
-                    )
-                existing = edge_store.find_similar_open_intent(
-                    connection, project_id, [start_node], direction
-                )
-                if existing is not None and existing.worker in (None, member):
-                    if existing.worker is None:
-                        edge_store.claim_intent(connection, project_id, existing.id, member)
-                    intent_id = existing.id
-                else:
-                    if existing is not None:
-                        # The matching intent belongs to another worker. Giving
-                        # this seat its id would leave the helper without a
-                        # contract of its own and park it on the primary's old
-                        # thread, so scope the direction to this seat instead.
-                        direction = "Helper contract: " + direction
-                    intent = edge_store.create_intent(
-                        connection, project_id, [start_node], direction,
-                        "diamond", worker=member,
-                    )
-                    intent_id = intent.id
-                graph_store.add_agent(
-                    connection, project_id, member, "member",
-                    state="active", start_fact_id=start_node,
-                )
-                graph_store.add_link(connection, project_id, "diamond", member, "assign")
-                graph_store.add_link(
-                    connection, project_id, member, f"intent:{intent_id}", "explore"
-                )
-        except Exception as exc:
-            _recovery_logger.debug('Error handled in _ensure_helper_intent', exc_info=True)
-            self.store.append_run_event(
-                run["id"], "assignment.helper_intent_failed",
-                {
-                    "challenge_id": challenge["id"],
-                    "member": member,
-                    "error": f"{type(exc).__name__}: {exc}",
-                },
-            )
-            return None
-        self.store.append_run_event(
-            run["id"], "assignment.helper_intent",
-            {
-                "challenge_id": challenge["id"],
-                "member": member,
-                "intent_id": intent_id,
-                "source": "recalled_method" if tactics else "cross_check_template",
-            },
-        )
-        if callable(getattr(self.store, "append_plan", None)):
-            self.store.append_plan(run["id"], challenge["id"], source="policy", member=member,
-                                   directions=[direction], must_intents=[intent_id],
-                                   evidence={"helper": True, "recalled_methods": tactics})
-        return intent_id
-
-    def _ensure_primary_intent(
-        self, run: dict, challenge: dict, project_id: str, member: str
-    ) -> str | None:
-        """Continue the parked project's graph instead of minting a new intent.
-
-        A park keeps the project, intents, session and artifacts. When the same
-        challenge is assigned again, the Member's seat must point at the open
-        intent it was working on (or the oldest unclaimed one) so the resumed
-        session keeps its thread. Creating a fresh intent every time scattered
-        the retry across disconnected graph branches.
-        """
-
-        from backend.blackboard import edge_store, graph_store
-        from backend.foundation.runtime import project_is_foundation
-
-        if project_is_foundation(self.state.db, project_id):
-            return self._foundation_work_for(project_id, member)
-        availability = "reused"
-        try:
-            with self.state.db.connect() as connection:
-                detail = graph_store.project_detail(connection, project_id)
-                if detail is None:
-                    return None
-                open_intents = [intent for intent in detail.intents if intent.to is None]
-                same_worker = next(
-                    (intent for intent in open_intents if intent.worker == member), None
-                )
-                if same_worker is not None:
-                    intent_id = same_worker.id
-                else:
-                    unclaimed = next(
-                        (intent for intent in open_intents if intent.worker is None), None
-                    )
-                    start_node = next(
-                        (fact.id for fact in reversed(detail.facts) if fact.id != "goal"),
-                        "origin",
-                    )
-                    if unclaimed is not None:
-                        edge_store.claim_intent(connection, project_id, unclaimed.id, member)
-                        intent_id = unclaimed.id
-                        availability = "claimed"
-                    else:
-                        intent = edge_store.create_intent(
-                            connection,
-                            project_id,
-                            [start_node],
-                            (
-                                f"第 {int((challenge.get('metadata') or {}).get('attempts') or 1)} 次接手："
-                                "这是同一挑战的再次尝试。先读 【park 交接】事实与 "
-                                "recent_observations，再选一条尚未排除的方向继续；不要重复已排除的命令。"
-                            ),
-                            "diamond",
-                            worker=member,
-                        )
-                        intent_id = intent.id
-                        availability = "created"
-                    graph_store.add_agent(
-                        connection, project_id, member, "member",
-                        state="active", start_fact_id=start_node,
-                    )
-                    if not graph_store.link_exists(connection, project_id, "diamond", member, "assign"):
-                        graph_store.add_link(connection, project_id, "diamond", member, "assign")
-                    if not graph_store.link_exists(
-                        connection, project_id, member, f"intent:{intent_id}", "explore"
-                    ):
-                        graph_store.add_link(
-                            connection, project_id, member, f"intent:{intent_id}", "explore"
-                        )
-        except Exception as exc:
-            _recovery_logger.debug("Error handled in _ensure_primary_intent", exc_info=True)
-            with suppress(Exception):
-                self.store.append_run_event(
-                    run["id"], "assignment.primary_intent_failed",
-                    {"challenge_id": challenge["id"], "member": member,
-                     "error": f"{type(exc).__name__}: {exc}"},
-                )
-            return None
-        self.store.append_run_event(
-            run["id"], "assignment.primary_intent",
-            {"challenge_id": challenge["id"], "member": member,
-             "intent_id": intent_id, "source": availability},
-        )
-        return intent_id
+        return self._foundation_work_for(project_id, member)
 
     def _restore_paused_seats(self, run: dict, rows: list[dict]) -> None:
         """Re-seat paused Members on their original challenges.

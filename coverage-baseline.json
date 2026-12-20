@@ -1,12 +1,12 @@
 {
   "agent-core": {
-    "covered_lines": 3124,
-    "statements": 3841,
-    "line_percent": 81.33
+    "covered_lines": 4441,
+    "statements": 5450,
+    "line_percent": 81.49
   },
   "competition": {
-    "covered_lines": 2559,
-    "statements": 3162,
-    "line_percent": 80.93
+    "covered_lines": 4036,
+    "statements": 5033,
+    "line_percent": 80.19
   }
 }

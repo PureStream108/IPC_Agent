@@ -14,7 +14,7 @@ from urllib.request import urlopen
 from fastapi import FastAPI
 
 from backend.api.graph import router
-from backend.blackboard.graph_store import create_project
+from backend.projects.store import create_project
 from backend.persistence.database import Database, DatabaseConnection
 
 app = FastAPI()
@@ -35,10 +35,13 @@ def setup():
                 continue
             pid = create_project(c, title, "fixture", "fixture", "misc")
             c.execute(
-                "INSERT INTO facts(id,project_id,description,created_at) SELECT 'f'||n,%s,'fixture',TIMESTAMPTZ '2026-01-01 00:00Z' FROM generate_series(1,%s) n",
+                "INSERT INTO foundation_observations (project_id,contract_version,kind,source_kind,source_ref,payload,observed_at,dedupe_key) "
+                "SELECT %s,1,'evidence_recorded','tool','bench-'||n,'{}'::jsonb,TIMESTAMPTZ '2026-01-01 00:00Z','bench-'||n FROM generate_series(1,%s) n",
                 (pid, size),
             )
-            c.execute("UPDATE projects SET status='solved' WHERE id=%s", (pid,))
+            c.execute(
+                "UPDATE projects SET status='solved', verdict='supported' WHERE id=%s", (pid,)
+            )
     original = DatabaseConnection.execute
 
     def counted(self, *args, **kwargs):

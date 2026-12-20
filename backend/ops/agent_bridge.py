@@ -11,7 +11,9 @@ from backend.agent.session import (
     ops_task_key,
     redact_model_snapshot,
 )
-from backend.competition.conversation import ConversationAdapter
+# The Ops turn layer is the SDK adapter; the module-level name stays
+# patchable for tests that script provider responses.
+from backend.ops.sdk_adapter import SdkConversationAdapter as ConversationAdapter
 from backend.platform.presets import preset_tool_names
 
 PRESET_WORKFLOW_TOOLS = preset_tool_names()

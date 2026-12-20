@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from contextlib import suppress
 
-from backend.blackboard import edge_store, node_store
 from backend.competition.services.support import (
     _recovery_logger,
 )
-from backend.competition.store import SERVICE_MEMBER_ID, CompetitionConflict
+from backend.competition.store import CompetitionConflict
 from backend.core.flag_stats import account_for_project
 from backend.core.ipc import accept_verified_flag
 
@@ -92,6 +91,18 @@ class CompetitionSubmissionsMixin:
                     if item["id"] == submission["challenge_id"]
                 )
                 self._on_correct(run, challenge, submission["candidate"])
+            elif finished["status"] in {"wrong", "rejected"}:
+                challenge = next(
+                    item for item in self.store.challenges(run["id"])
+                    if item["id"] == submission["challenge_id"]
+                )
+                self._mark_project_candidate(
+                    challenge, submission["candidate"], "rejected"
+                )
+                self._handle_wrong_verdict(
+                    run, challenge, submission, finished,
+                    reason="platform rejected candidate (queried)",
+                )
         if not allow_new:
             return
         while not self._stop.is_set():
@@ -130,12 +141,10 @@ class CompetitionSubmissionsMixin:
                 self._mark_project_candidate(
                     challenge, submission["candidate"], "rejected"
                 )
-                orchestrator = self.state.orchestrator
-                if challenge.get("project_id") and orchestrator is not None:
-                    with suppress(Exception):
-                        orchestrator._resume_after_verdict(
-                            challenge["project_id"], reason="platform rejected candidate"
-                        )
+                self._handle_wrong_verdict(
+                    run, challenge, submission, finished,
+                    reason="platform rejected candidate",
+                )
             elif finished["status"] in {"unknown", "auth_required"}:
                 self._mark_project_candidate(
                     challenge, submission["candidate"], "unknown"
@@ -143,10 +152,117 @@ class CompetitionSubmissionsMixin:
             if finished["status"] in {"pending", "unknown", "auth_required"}:
                 break
 
+    _REVIEW_HINT_MAX_CANDIDATE = 200
+
+    def _handle_wrong_verdict(
+        self, run: dict, challenge: dict, submission: dict, finished: dict, *, reason: str
+    ) -> None:
+        """Resume a rejected challenge and leave a durable review direction.
+
+        Competition challenges are judged only by the platform verdict.  A
+        wrong/rejected FLAG is therefore the one point where the team must go
+        back and re-verify the target, the FLAG format/location and its
+        evidence.  The review is recorded as an operator hint in the
+        foundation ledger (read by the next Member context) and as a
+        competition plan direction (shown in the plan ledger); neither
+        replaces or pre-empts the platform verdict.
+        """
+        project_id = challenge.get("project_id")
+        if not project_id:
+            return
+        orchestrator = self.state.orchestrator
+        if orchestrator is not None:
+            with suppress(Exception):
+                orchestrator._resume_after_verdict(project_id, reason=reason)
+        try:
+            self._record_competition_review(
+                run, challenge, submission, finished, reason=reason
+            )
+        except Exception as exc:
+            _recovery_logger.debug(
+                "Error handled in _record_competition_review", exc_info=True
+            )
+            with suppress(Exception):
+                self.store.append_run_event(
+                    run["id"], "competition_review_failed",
+                    {"challenge_id": challenge["id"],
+                     "error": f"{type(exc).__name__}: {exc}"[:300]},
+                )
+
+    def _record_competition_review(
+        self, run: dict, challenge: dict, submission: dict, finished: dict, *, reason: str
+    ) -> dict | None:
+        from backend.foundation import store as foundation_store
+        from backend.foundation.models import OBS_OPERATOR_HINT, SOURCE_OPERATOR
+
+        project_id = str(challenge.get("project_id") or "")
+        if not project_id:
+            return None
+        candidate = str(submission.get("candidate") or "").strip()
+        submission_id = str(submission.get("id") or "")
+        verdict = str(finished.get("status") or "wrong")
+        with self.state.db.connect() as connection:
+            row = connection.execute(
+                "SELECT wrong_count FROM competition_challenges WHERE id=%s",
+                (challenge["id"],),
+            ).fetchone()
+        wrong_count = int(row["wrong_count"] or 0) if row else 0
+        shown = candidate[: self._REVIEW_HINT_MAX_CANDIDATE] or "(empty)"
+        rejected_label = "被拒" if verdict == "rejected" else "错误"
+        hint = (
+            "【平台判错 · FLAG 复核】\n"
+            f"平台判定本次提交的 FLAG {rejected_label}（第 {max(1, wrong_count)} 次判错；"
+            f"候选：{shown}）。\n"
+            "这是需要额外复核目标的场合：请先重新核实题目要求的目标、FLAG 的格式/位置"
+            "与证据来源，确认此前哪一步推断有误，再产出新的候选；不要重复提交已被"
+            "拒绝的值（同一候选再次提交会被直接拒绝）。"
+        )
+        direction = (
+            "平台判错：停止沿用被拒候选，复核目标要求、FLAG 格式/位置与证据来源，"
+            "复核通过后提交新的候选"
+        )
+        with self.state.db.connect() as connection:
+            foundation_store.record(
+                connection,
+                project_id,
+                kind=OBS_OPERATOR_HINT,
+                source_kind=SOURCE_OPERATOR,
+                source_ref="platform-verdict",
+                payload={"content": hint, "creator": "platform-verdict"},
+                dedupe_key=f"competition_review:{challenge['id']}:{submission_id}",
+            )
+        plan = self.store.append_plan(
+            run["id"],
+            challenge["id"],
+            source="policy",
+            diagnosis=f"平台判错（{verdict}）第 {max(1, wrong_count)} 次 · FLAG 复核",
+            directions=[direction],
+            evidence={
+                "review": "wrong_flag",
+                "verdict": verdict,
+                "submission_id": submission_id,
+                "wrong_count": wrong_count,
+                "reason": reason,
+            },
+        )
+        self.store.append_run_event(
+            run["id"], "competition_review_triggered",
+            {
+                "challenge_id": challenge["id"],
+                "project_id": project_id,
+                "submission_id": submission_id,
+                "verdict": verdict,
+                "wrong_count": wrong_count,
+                "plan_id": (plan or {}).get("id"),
+                "reason": reason,
+            },
+        )
+        return plan
+
     def _ingest_project_candidates(self, run: dict) -> None:
         with self.state.db.connect() as connection:
             rows = connection.execute(
-                """SELECT f.id,f.normalized_flag,f.evidence_artifact,c.id AS challenge_id
+                """SELECT f.id,f.normalized_flag,f.evidence_artifact,f.source,c.id AS challenge_id
                    FROM flag_submissions f
                    JOIN competition_challenges c ON c.project_id=f.project_id
                    JOIN competition_run_challenges rc ON rc.challenge_id=c.id
@@ -154,11 +270,15 @@ class CompetitionSubmissionsMixin:
                    ORDER BY f.id""",
                 (run["id"],),
             ).fetchall()
+        from backend.competition.dispatch_mode import run_dispatch_mode
+
+        unseated = run_dispatch_mode(run) == "pentest"
         for row in rows:
             try:
                 self.store.queue_recovered_candidate(
                     run["id"], row["challenge_id"], row["normalized_flag"],
                     row.get("evidence_artifact") or "candidate produced by the assigned Member session",
+                    source=str(row.get("source") or ""), unseated=unseated,
                 )
             except CompetitionConflict:
                 continue
@@ -203,39 +323,17 @@ class CompetitionSubmissionsMixin:
                 with self.state.db.connect() as connection:
                     self.store._lock(connection, run["id"])
                     connection.execute("SELECT id FROM projects WHERE id=%s FOR UPDATE", (project_id,))
-                    from backend.foundation import store as foundation_store
+                    from backend.foundation import ledger
 
-                    foundation = foundation_store.is_foundation(connection, project_id)
-                    if foundation:
-                        from backend.foundation import ledger
-
-                        ledger.platform_receipt(
-                            connection,
-                            project_id,
-                            candidate=flag,
-                            status="correct",
-                            complete=True,
-                            source=f"competition:{run['workflow_id']}",
-                            receipt_id=f"{run['id']}:{challenge['id']}:{flag[:12]}",
-                        )
-                    goal = (
-                        None
-                        if foundation
-                        else connection.execute(
-                            "SELECT 1 FROM intents WHERE project_id=%s AND to_fact_id='goal' LIMIT 1",
-                            (project_id,),
-                        ).fetchone()
+                    ledger.platform_receipt(
+                        connection,
+                        project_id,
+                        candidate=flag,
+                        status="correct",
+                        complete=True,
+                        source=f"competition:{run['workflow_id']}",
+                        receipt_id=f"{run['id']}:{challenge['id']}:{flag[:12]}",
                     )
-                    if goal is None and not foundation:
-                        fact = node_store.reserve_fact(
-                            connection, project_id,
-                            "Verified flag submitted through the competition closeout API.",
-                        )
-                        node_store.insert_fact(connection, project_id, fact.id, fact.description)
-                        edge_store.complete_goal_intent(
-                            connection, project_id, [fact.id],
-                            "verified flag submission", SERVICE_MEMBER_ID,
-                        )
                     accept_verified_flag(
                         connection, project_id, flag,
                         source=f"competition:{run['workflow_id']}",

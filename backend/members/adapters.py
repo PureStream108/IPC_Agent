@@ -19,7 +19,7 @@ _recovery_logger = logging.getLogger(__name__)
 
 ACTION_KINDS = (
     "pentest_board", "pentest_add_goal", "pentest_register_asset", "pentest_record_evidence",
-    "pentest_report_finding", "pentest_verify_finding", "pentest_prove_goal", "pentest_plan_work", "pentest_record_coverage",
+    "pentest_report_finding", "pentest_verify_finding", "pentest_prove_goal", "pentest_record_coverage",
     "pentest_report_blocked", "pentest_repair_tool",
     "fact",
     "message",
@@ -42,6 +42,9 @@ ACTION_KINDS = (
     "job_status",
     "job_logs",
     "job_cancel",
+    "worker_state_get", "worker_state_transition", "worker_state_focus", "worker_state_status",
+    "worker_attempt_record", "worker_work_claim", "worker_work_release", "worker_work_heartbeat",
+    "worker_brief_decide",
 )
 
 

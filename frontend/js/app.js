@@ -2,7 +2,7 @@ function ipcApp() {
     return {
       ...pentestWorkspace(),
       projects: [], selectedId: null, current: null, broadcasts: [],
-      reviewEnabled: false, reviewId: null, reviewData: null, reviewPages: {}, reviewError: '', reviewRequest: 0,
+      reviewId: null, reviewData: null, reviewPages: {}, reviewError: '', reviewRequest: 0,
       closeReview(){ this.reviewRequest++; this.reviewId=null; this.reviewData=null; this.reviewPages={}; this.reviewError=''; },
       async openReview(){
         this.closeReview(); const id=this.selectedId, request=this.reviewRequest;
@@ -37,10 +37,10 @@ function ipcApp() {
         missing_operator_verdict:'缺少人工裁决',operator_rejected:'人工裁决已否决',
         unknown_item_kind:'未知的验收项类型',no_required_items:'没有必需的验收项'})[key] || key; },
       categories: ["pwn","reverse","crypto","web","misc","ai","osint","pentest","web+pwn"],
-      sidebarOpen: true, sideTab: "detail", logEnabled: true, logSearch: "", logEntries: [], llmEntries: [],
+      sidebarOpen: true, sideTab: "detail", logEnabled: true, logSearch: "", logEntries: [], llmEntries: [], replayEvents: [],
       showNewProject: false, showIPC: false, showMemory: false, showAddMem: false, showWP: false,
       showGlobalLogs: false, showGlobalWP: false, showOps: false,
-      _appStarted: false,
+      _appStarted: false, appError:"", _startEpoch:0, _retryTimer:null, _retries:0, _toastTimer:null,
       np: { title:"", category:"web", origin:"", goal:"", hints:[{content:""}] },
       newHint: { content:"", creator:"human" },
       nm: { category:"knowledge", title:"", content:"", tags:"" },
@@ -68,51 +68,54 @@ function ipcApp() {
       edgeFlowEnabled: true, ctfReducedMotion: false, ctfInspectorOpen: false, _flowFrame: null, _lastFlowAt: 0,
 
       async init() {
-        this.reviewEnabled=window.IPC_PROJECT_REVIEW_UI===true;
         if(!this._reviewWatchBound){ this._reviewWatchBound=true; this.$watch('selectedId',()=>this.closeReview()); }
         window._ipc = this;
         this.sidebarOpen = window.innerWidth >= 768;
+        this.workspaceModes = [];
         this.workspaceMode = localStorage.getItem("ipc.workspace") === "pentest" ? "pentest" : "ctf";
         this.ctfReducedMotion=window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
         this.edgeFlowEnabled=!this.ctfReducedMotion;
         try{ this.wpViewMode = localStorage.getItem("ipc.wp.viewMode") === "source" ? "source" : "preview"; }catch(error){}
-        if(!this._wpUnloadBound){
-          this._wpUnloadBound = true;
-          window.addEventListener("beforeunload", () => this.closeProjectWPLive());
-        }
+        this._onPageHide=event=>{ if(!event.persisted) this.destroy(); };
+        window.addEventListener("pagehide",this._onPageHide);
         await this.startApp();
-      },
-      clearAppData(){
-        this.closeReview();
-        this.projects=[]; this.selectedId=null; this.current=null; this.broadcasts=[];
-        this.logEntries=[]; this.llmEntries=[]; this.globalLogs=[]; this.globalLogEntries=[]; this.globalLogToken=0; this.logCompetitionFilterId=""; this.completedWPs=[]; this.memories=[];
-        this.cfg=null; this.opsCfg=null; this.opsSessions=[]; this.opsSessionId=null; this.opsMessages=[]; this.opsRunId=null; this.opsNextCalls=[]; this.opsAttachments=[]; this.opsStreaming=false; this.opsInterrupting=false; this.opsUploading=false; this.opsWorkflows=[]; this.opsWorkflowId=null;
-        this.opsAnswer=""; this.opsReasoning=""; this.opsToolNames=[]; this.opsError=""; this.opsRetryMessage=null;
-        this.workflowTokens={}; this.workflowTemplates=[]; this.opsResult=null;
-        this.competitionRun=null; this.competitions=[]; this.competitionFilterId=""; this.competitionFilterOpen=false;
-        this.runs=[]; this.showRuns=false; this.selectedRunId=null; this.runSnapshot=null;
-        this.closeProjectWPLive(); this.showWP=false; this.wpText="";
-        this.stopEdgeFlow(); this._ctfManualByProject=new Map(); this._ctfLayoutProject=null; this._ctfManualPositions=null;
-        if(this.cy){ this.cy.destroy(); this.cy=null; }
       },
       async startApp(){
         if(this._appStarted) return;
-        this._appStarted=true;
+        clearTimeout(this._retryTimer);
+        this._appStarted=true; this.appError="";
+        const epoch=++this._startEpoch;
         try{
+          const config=await this.api("GET","/config");
+          if(epoch!==this._startEpoch) return;
+          this.cfg=config; this.applyStartMode(config);
           await Promise.all([this.loadProjects(), this.loadCompetitions()]);
-          await this.loadRuns();
-          await this.loadBroadcasts();
-          const status=await this.api("GET","/logs/status"); this.logEnabled=status.enabled;
-          try{ const wpStatus=await this.api("GET","/wp/status"); this.wpEnabled=!!wpStatus.enabled; }catch(error){}
-          if(this.workspaceProjects().length) await this.openProject(this.workspaceProjects()[0].id);
+          if(epoch!==this._startEpoch) return;
+          await Promise.allSettled([
+            this.loadRuns(),this.loadBroadcasts(),
+            this.api("GET","/logs/status").then(s=>{ this.logEnabled=s.enabled; }),
+            this.api("GET","/wp/status").then(s=>{ this.wpEnabled=!!s.enabled; }),
+          ]);
+          if(epoch!==this._startEpoch) return;
+          const first=this.workspaceProjects()[0];
+          if(!this.selectedId && first) await this.openProject(first.id);
+          if(epoch!==this._startEpoch) return;
+          this._retries=0;
           this._clock=setInterval(()=>{ this.nowMs=Date.now(); },1000);
           this._poll=setInterval(()=>this.tick(),2500);
         }catch(error){
-          this._appStarted=false;
-          this.flash(error.message||"Failed to load IPC");
+          if(epoch!==this._startEpoch) return;
+          this._appStarted=false; this.appError=error.message||"Failed to load IPC";
+          if(this._retries<3) this._retryTimer=setTimeout(()=>this.startApp(),1000*2**this._retries++);
         }
       },
-      stopApp(){
+      destroy(){
+        if(this._onPageHide){ window.removeEventListener("pagehide",this._onPageHide); this._onPageHide=null; }
+        this.closeReview();
+        this.closeProjectWPLive();
+        clearTimeout(this._toastTimer);
+        if(this.cy){ this.cy.destroy(); this.cy=null; }
+        this._startEpoch++; clearTimeout(this._retryTimer); this._retries=0; this.appError="";
         if(this._clock) clearInterval(this._clock);
         if(this._poll) clearInterval(this._poll);
         this.stopEdgeFlow();
@@ -124,32 +127,44 @@ function ipcApp() {
         this._ticking=true;
         this.nowMs = Date.now();
         try{
-          await this.loadProjects(); await this.loadBroadcasts();
+          await Promise.allSettled([this.loadProjects(),this.loadBroadcasts()]);
           const id=this.selectedId;
-          if (id && await this.loadProject(id) && this.selectedId===id) this.renderGraph(false);
-          if (this.selectedId && this.sideTab==='log') await this.loadLog();
-          if(this.showOps && this.opsRunId && !this.opsStreaming) await this.pollOpsRun();
-          if(this.showOps && this.opsSessionId) await this.loadQuestions();
-        }catch(error){}finally{ this._ticking=false; }
+          if(id) await this.loadProject(id).then(changed=>{
+            if(changed && this.selectedId===id) this.renderGraph(false);
+          }).catch(()=>{});
+          const jobs=[];
+          if(this.selectedId && this.sideTab==='log') jobs.push(this.loadLog());
+          if(this.showOps && this.opsRunId && !this.opsStreaming) jobs.push(this.pollOpsRun());
+          if(this.showOps && this.opsSessionId) jobs.push(this.loadQuestions());
+          await Promise.allSettled(jobs);
+        }finally{ this._ticking=false; }
+      },
+      errorText(detail){
+        if(Array.isArray(detail)) return detail.map(item=>this.errorText(item)).join("; ");
+        if(!detail || typeof detail!=="object") return String(detail||"Request failed");
+        const field=Array.isArray(detail.loc)?detail.loc.join(".")+": ":"";
+        return field+(detail.message||detail.msg||JSON.stringify(detail));
       },
       async api(method, path, body, headers, meta) {
         const opt = { method, headers: Object.assign({}, headers||{}), credentials:"same-origin" };
         if (body !== undefined) { opt.headers["Content-Type"]="application/json"; opt.body=JSON.stringify(body); }
         const r = await fetch(path, opt);
-        if(meta) meta.etag = r.headers.get("etag") || "";
+        const stale=r.headers.get("X-IPC-Stale")==="1";
+        if(stale) this.flash("数据库暂不可用，正在显示最近的快照");
+        if(meta){ meta.etag=r.headers.get("etag")||""; meta.stale=stale; }
         if (r.status===304) return null;
         if (r.status===204) return null;
         const txt = await r.text();
         let data; try { data = txt ? JSON.parse(txt) : null; } catch(e){ data = txt; }
         if (!r.ok) {
-          const detail=(data&&data.detail)||("error "+r.status);
+          const detail=this.errorText(data?.detail||data?.message||("error "+r.status));
           this.flash(detail);
-          throw new Error(detail);
+          throw Object.assign(new Error(detail),{status:r.status});
         }
         return data;
       },
-      flash(m){ this.toast=m; setTimeout(()=>this.toast="",2500); },
-      countBy(s){ return this.workspaceProjects().filter(p=>s==='solved' ? ['solved','completed'].includes(p.status) : p.status===s).length; },
+      flash(m){ clearTimeout(this._toastTimer); this.toast=m; this._toastTimer=setTimeout(()=>this.toast="",2500); },
+      countBy(s){ return this.projectStatusGroupCount(s); },
       get hasActive(){ return this.workspaceProjects().some(p=>!["solved","completed","stopped","timeout","infra_error","failed"].includes(p.status)); },
       statusColor(s){ return {running:"text-teal-600",created:"text-slate-500",flag_found:"text-emerald-600",
         solved:"text-emerald-700",completed:"text-emerald-700",timeout:"text-orange-600",infra_error:"text-rose-600",failed:"text-rose-600",
@@ -158,7 +173,6 @@ function ipcApp() {
         flag_found:"bg-emerald-50 text-emerald-700",solved:"bg-emerald-100 text-emerald-800",completed:"bg-emerald-100 text-emerald-800",
         timeout:"bg-orange-50 text-orange-700",infra_error:"bg-rose-50 text-rose-700",failed:"bg-rose-50 text-rose-700",
         stopped:"bg-amber-50 text-amber-700"}[s]||"bg-slate-100 text-slate-600"; },
-      factBadgeClass(id){ return id==="origin" ? "bg-teal-50 text-teal-700" : id==="goal" ? "bg-rose-50 text-rose-600" : "bg-brand-50 text-brand-700"; },
       formatTime(ts){ if(!ts) return ""; return new Date(ts).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"}); },
       parseTimestamp(ts){ const ms = Date.parse(ts || ""); return Number.isNaN(ms) ? null : ms; },
       formatDuration(ms){

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import json
 import os
 import threading
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
+from backend.core.log_import import log_name
 from backend.core.redaction import redact_flag
 
 
@@ -32,9 +36,12 @@ class IPCLogger:
         self.root = Path(root)
         self._enabled = enabled
         self._lock = threading.Lock()
-        self._file_locks: dict[Path, threading.RLock] = {}
+        self._file_locks = tuple(threading.RLock() for _ in range(64))
         self._stats_cache: dict[Path, dict] = {}
         self._filename_cache: dict[str, str] = {}
+        self._project_locks = tuple(threading.RLock() for _ in range(64))
+        self._pending: dict[str, deque[tuple[str, str]]] = {}
+        self._pending_bytes = 0
         self._project_filename_resolver = project_filename_resolver
 
     @property
@@ -45,32 +52,48 @@ class IPCLogger:
         self._enabled = value
 
     def _path_lock(self, path: Path) -> threading.RLock:
-        with self._lock:
-            return self._file_locks.setdefault(path, threading.RLock())
+        return self._file_locks[hash(path) % len(self._file_locks)]
 
     def _file(self, kind: str, project_id: str | None) -> Path:
         sub = self.KINDS.get(kind, "project_logs")
         folder = self.root / sub
+        if project_id in (None, "", "startup"):
+            folder = folder / ".system"
         folder.mkdir(parents=True, exist_ok=True)
         name = self._project_filename(project_id) if project_id else "global.jsonl"
         return folder / name
 
     def _project_filename(self, project_id: str) -> str:
-        with self._lock:
-            cached = self._filename_cache.get(project_id)
-        if cached:
-            return cached
-        resolved = self._project_filename_resolver(project_id) if self._project_filename_resolver else None
-        if not resolved:
-            return f"{project_id}.jsonl"
-        filename = resolved if resolved.endswith((".jsonl", ".json")) else f"{resolved}.jsonl"
-        with self._lock:
-            self._filename_cache[project_id] = filename
-        return filename
+        with self._project_locks[hash(project_id) % len(self._project_locks)]:
+            filename = self._filename_cache.get(project_id)
+            if not filename:
+                resolved = self._project_filename_resolver(project_id) if self._project_filename_resolver else None
+                filename = log_name(resolved or f"{project_id}.jsonl")
+                if resolved:
+                    self._filename_cache[project_id] = filename
+            queue = self._pending.get(project_id)
+            while queue:
+                kind, payload = queue[0]
+                folder = self.root / self.KINDS.get(kind, "project_logs")
+                if project_id == "startup":
+                    folder /= ".system"
+                folder.mkdir(parents=True, exist_ok=True)
+                self._append(folder / filename, payload)
+                with self._lock:
+                    queue.popleft()
+                    self._pending_bytes -= len(payload.encode())
+                    if not queue:
+                        self._pending.pop(project_id, None)
+            return filename
 
     @staticmethod
     def _file_id(stat) -> str:
         return f"{stat.st_dev}:{stat.st_ino}"
+
+    @staticmethod
+    def _fingerprint(handle, offset: int) -> str:
+        handle.seek(max(0, offset - 256))
+        return hashlib.blake2s(handle.read(min(offset, 256)), digest_size=12).hexdigest()
 
     @staticmethod
     def _public_stats(stats: dict) -> dict:
@@ -99,18 +122,6 @@ class IPCLogger:
             ):
                 return self._public_stats(cached)
 
-            if path.suffix == ".json":
-                entries = self._read_array(path)
-                stats = {
-                    "entry_count": len(entries),
-                    "file_id": identity,
-                    "size": stat.st_size,
-                    "scan_offset": stat.st_size,
-                    "mtime_ns": stat.st_mtime_ns,
-                }
-                self._stats_cache[path] = stats
-                return self._public_stats(stats)
-
             offset = 0
             count = 0
             if (
@@ -121,8 +132,11 @@ class IPCLogger:
                 offset = cached["scan_offset"]
                 count = cached["entry_count"]
             with path.open("rb") as handle:
+                if offset and cached["fingerprint"] != self._fingerprint(handle, offset):
+                    offset = count = 0
                 handle.seek(offset)
                 data = handle.read(stat.st_size - offset)
+                fingerprint = self._fingerprint(handle, offset + data.rfind(b"\n") + 1)
             complete_end = data.rfind(b"\n") + 1
             for line in data[:complete_end].splitlines():
                 try:
@@ -136,6 +150,7 @@ class IPCLogger:
                 "file_id": identity,
                 "size": stat.st_size,
                 "scan_offset": offset + complete_end,
+                "fingerprint": fingerprint,
                 "mtime_ns": stat.st_mtime_ns,
             }
             self._stats_cache[path] = stats
@@ -160,14 +175,34 @@ class IPCLogger:
                 safe_fields[key] = redact_flag(str(safe_fields[key]))
         record = {"ts": _utcnow(), "event": event, "project_id": project_id, **safe_fields}
         payload = json.dumps(record, ensure_ascii=False) + "\n"
-        path = self._file(log_kind, project_id)
+        with self._project_locks[hash(project_id) % len(self._project_locks)]:
+            try:
+                path = self._file(log_kind, project_id)
+                self._append(path, payload)
+            except Exception:
+                if not project_id:
+                    raise
+                with self._lock:
+                    size = len(payload.encode())
+                    if self._pending_bytes + size > 4 * 1024 * 1024:
+                        raise RuntimeError("Log retry buffer is full") from None
+                    self._pending.setdefault(project_id, deque()).append((log_kind, payload))
+                    self._pending_bytes += size
+                logging.getLogger(__name__).warning("Log unavailable; queued record for %s", project_id)
+
+    def _append(self, path: Path, payload: str) -> None:
         with self._path_lock(path):
             try:
                 before = path.stat()
             except FileNotFoundError:
                 before = None
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(payload)
+            data = payload.encode("utf-8")
+            with path.open("a+b") as fh:
+                if fh.tell():
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        data = b"\n" + data
+                fh.write(data)
             cached = self._stats_cache.get(path)
             if cached is None:
                 return
@@ -175,11 +210,17 @@ class IPCLogger:
             if (
                 before is not None
                 and cached["file_id"] == self._file_id(before)
+                and cached["mtime_ns"] == before.st_mtime_ns
                 and cached["size"] == before.st_size
                 and cached["scan_offset"] == before.st_size
+                and after.st_size == before.st_size + len(data)
+                and not data.startswith(b"\n")
             ):
+                with path.open("rb") as handle:
+                    fingerprint = self._fingerprint(handle, after.st_size)
                 self._stats_cache[path] = {
                     **cached,
+                    "fingerprint": fingerprint,
                     "entry_count": cached["entry_count"] + 1,
                     "size": after.st_size,
                     "scan_offset": after.st_size,
@@ -200,10 +241,6 @@ class IPCLogger:
     def memory(self, event: str, project_id: str | None = None, **f) -> None:
         self.log("memory", event, project_id, **f)
 
-    def read_project_log(self, project_id: str, limit: int | None = 500) -> list[dict]:
-        path = self._file("project", project_id)
-        return self._tail(path, limit)
-
     def read_log(self, kind: str, project_id: str | None, limit: int | None = 500) -> list[dict]:
         path = self._file(kind, project_id)
         return self._tail(path, limit)
@@ -220,24 +257,15 @@ class IPCLogger:
         path = Path(path)
         if not path.is_file():
             return {"entries": [], "next_offset": 0, "file_id": "", "has_more": False}
-        if path.suffix == ".json":
-            stat = path.stat()
-            entries = IPCLogger._read_array(path)
-            if limit is not None:
-                entries = entries[-limit:]
-            return {
-                "entries": entries,
-                "next_offset": stat.st_size,
-                "file_id": IPCLogger._file_id(stat),
-                "has_more": False,
-            }
         with path.open("rb") as handle:
             stat = os.fstat(handle.fileno())
             entries, offset = IPCLogger._tail_handle(handle, stat.st_size, limit)
+            fingerprint = IPCLogger._fingerprint(handle, offset)
         return {
             "entries": entries,
             "next_offset": offset,
             "file_id": IPCLogger._file_id(stat),
+            "fingerprint": fingerprint,
             "has_more": False,
         }
 
@@ -247,76 +275,60 @@ class IPCLogger:
 
         return IPCLogger._tail(Path(path), limit)
 
-    def delete_project_logs(self, project_id: str) -> None:
-        filename = self._project_filename(project_id)
+    def delete_project_logs(self, project_id: str, *, filename: str | None = None) -> None:
+        with self._project_locks[hash(project_id) % len(self._project_locks)]:
+            self._delete_logs(project_id, filename or self._project_filename(project_id))
+
+    def _delete_logs(self, project_id: str, filename: str) -> None:
+        if Path(filename).name != filename or filename in {'.', '..'}:
+            raise ValueError("invalid project log filename")
         for sub in self.KINDS.values():
-            path = self.root / sub / filename
+            path = self.root / sub / log_name(filename)
             with self._path_lock(path):
                 path.unlink(missing_ok=True)
                 self._stats_cache.pop(path, None)
         with self._lock:
             self._filename_cache.pop(project_id, None)
-
-    @staticmethod
-    def _read_array(path: Path) -> list[dict]:
-        if not path.exists():
-            return []
-        text = path.read_text(encoding="utf-8").strip()
-        if not text:
-            return []
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, list):
-                return parsed
-            if isinstance(parsed, dict):
-                return [parsed]
-            return []
-        except json.JSONDecodeError:
-            return IPCLogger._read_jsonl(text)
-
-    @staticmethod
-    def _read_jsonl(text: str) -> list[dict]:
-        out = []
-        for ln in text.splitlines():
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                continue
-        return out
+            for _, payload in self._pending.pop(project_id, []):
+                self._pending_bytes -= len(payload.encode())
 
     @staticmethod
     def _tail_handle(handle, end: int, limit: int | None) -> tuple[list[dict], int]:
-        """Return complete JSONL records and the byte offset after their last newline."""
-
         position = end
-        chunks = []
-        newlines = 0
-        while position and (limit is None or newlines <= max(0, limit)):
-            size = min(position, 16384)
+        offset = None
+        entries = []
+        partial = b""
+        while position:
+            size = min(position, 65536)
             position -= size
             handle.seek(position)
             chunk = handle.read(size)
-            chunks.append(chunk)
-            newlines += chunk.count(b"\n")
-        data = b"".join(reversed(chunks))
-        complete = data.rfind(b"\n") + 1
-        offset = position + complete
-        if limit is not None and limit <= 0:
-            return [], offset
-        data = data[:complete]
-        if position:
-            data = data.partition(b"\n")[2]
-        entries = IPCLogger._read_jsonl(data.decode("utf-8", "replace"))
-        return (entries if limit is None else entries[-limit:]), offset
+            if offset is None:
+                last = chunk.rfind(b"\n")
+                if last < 0:
+                    continue
+                offset = position + last + 1
+                if limit is not None and limit <= 0:
+                    return [], offset
+                chunk = chunk[:last]
+            lines = (chunk + partial).split(b"\n")
+            partial = lines[0] if position else b""
+            for line in reversed(lines[1:] if position else lines):
+                try:
+                    entry = json.loads(line)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(entry, dict):
+                    entries.append(entry)
+                    if limit is not None and len(entries) >= limit:
+                        return entries[::-1], offset
+        return entries[::-1], offset or 0
 
     @staticmethod
     def _tail(path: Path, limit: int | None) -> list[dict]:
         if not path.is_file():
             return []
-        if limit is None or path.suffix == ".json":
-            entries = IPCLogger._read_array(path)
-            return entries if limit is None else entries[-limit:]
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             return []
         with path.open("rb") as handle:
             handle.seek(0, 2)
@@ -324,23 +336,28 @@ class IPCLogger:
             return entries
 
     def read_since(self, kind: str, project_id: str, *, after: int = 0,
-                   limit: int = 500, file_id: str = "") -> dict:
+                   limit: int = 500, file_id: str = "", fingerprint: str = "") -> dict:
         return self.read_file_since(
-            self._file(kind, project_id), after=after, limit=limit, file_id=file_id
+            self._file(kind, project_id), after=after, limit=limit, file_id=file_id, fingerprint=fingerprint
         )
 
     @staticmethod
     def read_file_since(path: str | Path, *, after: int = 0,
-                        limit: int = 500, file_id: str = "") -> dict:
+                        limit: int = 500, file_id: str = "", fingerprint: str = "") -> dict:
         path = Path(path)
         if not path.is_file():
             return {"entries": [], "next_offset": 0, "file_id": "", "has_more": False}
-        stat = path.stat()
-        identity = IPCLogger._file_id(stat)
-        if (file_id and file_id != identity) or after > stat.st_size:
-            after = 0
+        if limit <= 0:
+            return {"entries": [], "next_offset": after, "file_id": file_id, "has_more": False}
         records = []
         with path.open("rb") as handle:
+            stat = os.fstat(handle.fileno())
+            identity = IPCLogger._file_id(stat)
+            reset = bool((file_id and file_id != identity) or after > stat.st_size or (
+                fingerprint and IPCLogger._fingerprint(handle, max(0, after)) != fingerprint
+            ))
+            if reset:
+                after = 0
             handle.seek(max(0, after))
             while len(records) < max(1, min(1000, limit)):
                 position = handle.tell()
@@ -355,8 +372,10 @@ class IPCLogger:
                 if isinstance(record, dict):
                     records.append(record)
             offset = handle.tell()
+            more = handle.readline().endswith(b"\n")
+            signature = IPCLogger._fingerprint(handle, offset)
         return {"entries": records, "next_offset": offset, "file_id": identity,
-                "has_more": offset < path.stat().st_size}
+                "has_more": more, "fingerprint": signature, "reset": reset}
 
     @staticmethod
     def jsonl_text(entries: list[dict]) -> str:

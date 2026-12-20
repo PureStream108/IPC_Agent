@@ -15,7 +15,7 @@ from psycopg.errors import UniqueViolation
 
 from backend.core.config import LLMConfig
 from backend.ops.models import PlatformWorkflowSpec, validate_secret_name
-from backend.persistence.database import Database, PostgresDatabase
+from backend.persistence.database import Database
 
 _RUN_ID_RE = re.compile(r"^run_[A-Za-z0-9_-]{8,128}$")
 _TERMINAL_RUN_STATUSES = {"completed", "interrupted", "error", "abandoned"}
@@ -33,7 +33,7 @@ class OpsStore:
     def __init__(
         self,
         root: str | Path,
-        database: PostgresDatabase | None = None,
+        database: Database | None = None,
     ) -> None:
         self.root = Path(root) / "data" / "ops-agent"
         self.root.mkdir(parents=True, exist_ok=True)

@@ -32,21 +32,26 @@ runtime:
   intent_timeout: 30
   reason_timeout: 30
   max_members_per_challenge: 4
-  # New projects run the contract/observation/judgment engine; legacy projects
-  # keep the blackboard engine and stay readable. Set false to create legacy
-  # projects again.
-  foundation_enabled: true
-  # Work agents per foundation project: 1 by default, at most 2 when two
-  # independent acceptance items need judgment in parallel.
-  foundation_member_agents: 1
+  # Persistent pentest workers, not a central planner, own their agenda.
+  max_members_per_project: 3
+  worker_capacity: 3
+  worker_stall_seconds: 1800
+  worker_stall_turns: 6
+  worker_stall_cooldown_seconds: 1800
+  worker_stall_episodes: 3
+  worker_work_lease_seconds: 1800
+  worker_advisor_lease_seconds: 300
+  worker_advisor_retry_seconds: 15
+  # Diamond summarizes its own read-only context at this ratio (default 0.60).
+  diamond_compaction_trigger_ratio: 0.60
+  # 0 infers a known model window; set a positive value when the model is unknown.
+  diamond_context_window_tokens: 0
   sandbox_backend: docker
-  # Pentest mode: Diamond keeps its name and log prefix, but reads a board
-  # every tick and emits at most diamond_actions_per_tick actions.
-  diamond_pentest_mode: false
-  diamond_actions_per_tick: 2
-  ladder_help_minutes: 10
-  ladder_upgrade_minutes: 25
-  ladder_park_minutes: 40
+  # StrikeAgent 兜底移植：图空转 / 空回合 / 卡死 / 无进展催换方向
+  graph_idle_empty_plans: 6
+  no_progress_nudge_plans: 3
+  empty_turn_limit: 5
+  hang_streak_limit: 2
   # Must stay above compaction_trigger_ratio (0.75).
   state_write_ratio: 0.85
 limits:

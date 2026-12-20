@@ -9,7 +9,12 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from backend.blackboard import graph_store
+from backend.filename_util import safe_stem
+from backend.foundation import store as foundation_store
+from backend.foundation.context import item_description
+from backend.foundation.evaluator import evaluate
+from backend.foundation.models import OBS_OPERATOR_HINT
+from backend.projects import store as project_store
 
 _recovery_logger = logging.getLogger(__name__)
 
@@ -24,7 +29,6 @@ WRITEUP_SYSTEM_PROMPT = """你是 Diamond，已解出 CTF 题目的最终审阅�
 writeup 正文使用中文书写；代码、命令、URL、flag、报错原文按原样保留，不要翻译。
 只返回 Markdown，不要前言，也不要给整篇文档套 Markdown 代码围栏。"""
 
-_INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
 _PROMPT_STUB = " ".join(WRITEUP_REQUEST.lower().split())
 _PYTHON_BLOCK_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 _HEADING_RE = re.compile(r"(?m)^#\s+\S")
@@ -47,22 +51,25 @@ class WriteupGenerationError(RuntimeError):
     """A solved project could not yet be turned into a valid final writeup."""
 
 
-def _safe_filename(name: str) -> str:
-    cleaned = "".join("_" if c in _INVALID_FILENAME_CHARS or ord(c) < 32 else c for c in name)
-    cleaned = cleaned.strip().rstrip(".")
-    return cleaned[:120].strip() or "writeup"
-
-
-def _target_path(wp_dir: Path, project_id: str, title: str, existing_wp_path: str | None) -> Path:
+def _target_path(wp_dir: Path, project_id: str, title: str, existing_wp_path: str | None) -> tuple[Path, bytes | None]:
     if existing_wp_path:
         existing = Path(existing_wp_path)
         if existing.parent == wp_dir:
-            return existing
-    base = _safe_filename(title)
-    path = wp_dir / f"{base}.md"
-    if not path.exists():
-        return path
-    return wp_dir / f"{base}_{project_id}.md"
+            try:
+                return existing, existing.read_bytes()
+            except FileNotFoundError:
+                pass
+    base = safe_stem(title, fallback="writeup")
+    suffix = safe_stem(project_id, max_length=32).encode()[:44].decode(errors="ignore")
+    serial = 0
+    while True:
+        stem = base if serial == 0 else f"{base}_{suffix}" + (f"_{serial}" if serial > 1 else "")
+        target = wp_dir / f"{stem}.md"
+        try:
+            target.touch(exist_ok=False)
+            return target, None
+        except FileExistsError:
+            serial += 1
 
 
 def _atomic_write(path: Path, content: bytes) -> None:
@@ -73,7 +80,7 @@ def _atomic_write(path: Path, content: bytes) -> None:
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=path.parent,
-            prefix=f".{path.name}.",
+            prefix=".wp-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -143,6 +150,66 @@ def validate_writeup(
     return errors
 
 
+def _observation_evidence(observation) -> dict:
+    payload = observation.payload or {}
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        encoded = str(payload)
+    return {
+        "ref": observation.ref,
+        "kind": observation.kind,
+        "item": observation.item_key,
+        "source": f"{observation.source_kind}:{observation.source_ref}"[:120],
+        "artifact": observation.artifact_ref,
+        "digest": observation.digest,
+        "payload": _redact_text(encoded[:4_000]),
+    }
+
+
+def _foundation_evidence(connection, project_id: str) -> dict:
+    contract, items = foundation_store.current_contract(connection, project_id)
+    observations = foundation_store.observations(connection, project_id)
+    judgments = {
+        judgment.item_key: judgment
+        for judgment in evaluate(contract, items, observations)
+    }
+    evidence_items = []
+    for item in items:
+        judgment = judgments.get(item.key)
+        evidence_items.append(
+            {
+                "key": item.key,
+                "kind": item.kind,
+                "description": item_description(item),
+                "result": judgment.result if judgment else "insufficient",
+                "gaps": list(judgment.gaps) if judgment else [],
+                "refs": list(judgment.refs)[-6:] if judgment else [],
+            }
+        )
+    hints = [record for record in observations if record.kind == OBS_OPERATOR_HINT]
+    recent = [record for record in observations[-60:] if record.kind != OBS_OPERATOR_HINT]
+    return {
+        "objective": contract.objective if contract else "",
+        "scope": contract.scope if contract else "",
+        "policy": contract.policy if contract else "",
+        "items": evidence_items,
+        "observations": [
+            _observation_evidence(record) for record in hints + recent
+        ],
+    }
+
+
+def _load_detail(db, project_id: str):
+    with db.connect() as connection:
+        detail = project_store.project_detail(connection, project_id)
+        if detail is None:
+            return None
+        return detail.model_copy(
+            update={"foundation": _foundation_evidence(connection, project_id)}
+        )
+
+
 def write_wp(
     db,
     project_id: str,
@@ -159,8 +226,7 @@ def write_wp(
     """
 
     wp_dir.mkdir(parents=True, exist_ok=True)
-    with db.connect() as conn:
-        detail = graph_store.project_detail(conn, project_id)
+    detail = _load_detail(db, project_id)
     if detail is None:
         raise RuntimeError(f"project {project_id} not found")
 
@@ -185,8 +251,7 @@ def generate_wp_content(
 ) -> tuple[str, str]:
     """Generate and validate a final writeup without changing durable state."""
 
-    with db.connect() as connection:
-        detail = graph_store.project_detail(connection, project_id)
+    detail = _load_detail(db, project_id)
     if detail is None:
         raise RuntimeError(f"project {project_id} not found")
 
@@ -237,7 +302,7 @@ def write_wp_content(
 
     wp_dir.mkdir(parents=True, exist_ok=True)
     with db.connect() as conn:
-        detail = graph_store.project_detail(conn, project_id)
+        detail = project_store.project_detail(conn, project_id)
     if detail is None:
         raise RuntimeError(f"project {project_id} not found")
     return _persist_content(db, project_id, wp_dir, detail.project.title, detail.project.wp_path, content)
@@ -263,7 +328,7 @@ def persist_validated_writeup(
         raise ValueError("writeup content must be non-empty")
     if len(content) > 1_000_000:
         raise ValueError("writeup content is limited to 1,000,000 characters")
-    project = graph_store.get_project_row(connection, project_id)
+    project = project_store.get_project_row(connection, project_id)
     if project and project.get("completion_policy") == "goals":
         from backend.pentest.report import validate_report
         errors = validate_report(content)
@@ -278,8 +343,7 @@ def persist_validated_writeup(
     if row is None:
         raise RuntimeError(f"project {project_id} not found")
     wp_dir.mkdir(parents=True, exist_ok=True)
-    path = _target_path(wp_dir, project_id, row["title"], row["wp_path"])
-    previous = path.read_bytes() if path.is_file() else None
+    path, previous = _target_path(wp_dir, project_id, row["title"], row["wp_path"])
 
     def rollback_file() -> None:
         _restore_file(path, previous)
@@ -288,7 +352,7 @@ def persist_validated_writeup(
     try:
         write_started = True
         _atomic_write(path, (content.rstrip() + "\n").encode("utf-8"))
-        graph_store.set_wp_path(connection, project_id, str(path))
+        project_store.set_wp_path(connection, project_id, str(path))
     except Exception:
         if write_started:
             rollback_file()
@@ -305,14 +369,13 @@ def _persist_content(
     existing_wp_path: str | None,
     content: str,
 ) -> str:
-    path = _target_path(wp_dir, project_id, title, existing_wp_path)
-    previous = path.read_bytes() if path.is_file() else None
+    path, previous = _target_path(wp_dir, project_id, title, existing_wp_path)
     write_started = False
     try:
         write_started = True
         _atomic_write(path, (content.rstrip() + "\n").encode("utf-8"))
         with db.connect() as conn:
-            graph_store.set_wp_path(conn, project_id, str(path))
+            project_store.set_wp_path(conn, project_id, str(path))
     except Exception:
         if write_started:
             _restore_file(path, previous)
@@ -339,18 +402,20 @@ def _generate_writeup(detail, generator: Callable[[str], str], evidence_logs: Ma
 
 
 def _writeup_prompt(detail, evidence_logs: Mapping[str, Sequence[Mapping[str, Any]]]) -> str:
+    foundation = detail.foundation or {}
     evidence = {
         "challenge": {
             "title": detail.project.title,
             "category": detail.project.category,
             "flag": detail.project.flag,
         },
-        "facts": [{"id": fact.id, "description": fact.description} for fact in detail.facts],
-        "intents": [
-            {"id": intent.id, "description": intent.description, "result_fact": intent.to}
-            for intent in detail.intents
-        ],
-        "hints": [hint.content for hint in detail.hints],
+        "contract": {
+            "objective": foundation.get("objective", ""),
+            "scope": foundation.get("scope", ""),
+            "policy": foundation.get("policy", ""),
+            "items": foundation.get("items", []),
+        },
+        "observations": foundation.get("observations", []),
         "attachments": [attachment.filename for attachment in detail.attachments],
         "execution_logs": _compact_logs(evidence_logs),
     }
@@ -450,7 +515,7 @@ def _mock_writeup(detail) -> str:
     title = detail.project.title
     category = detail.project.category
     flag = detail.project.flag or "flag{mock_solved}"
-    goal = next((fact.description for fact in detail.facts if fact.id == "goal"), "capture the flag")
+    goal = str((detail.foundation or {}).get("objective") or "").strip() or "capture the flag"
     return f'''# {title}
 
 ## Summary

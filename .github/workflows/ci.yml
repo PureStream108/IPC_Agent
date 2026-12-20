@@ -1,10 +1,11 @@
 name: CI
 
+# Only GitHub-hosted runners and runner-local tooling are used: Python and Node
+# come from setup-*, PostgreSQL is installed with apt. No container image is
+# pulled, there is no service container and no docker compose in this graph.
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master, develop]
   pull_request:
   workflow_dispatch:
 
@@ -15,163 +16,269 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "22"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+
 jobs:
-  lint:
+  # The SDK wheel is abi3-py311, so one Linux wheel installs on Python
+  # 3.11-3.13. It is built once and shared with every application job instead
+  # of rebuilding it in each leg of a matrix that blocked them all.
+  sdk-wheel:
+    name: sdk wheel (abi3)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
+          cache-dependency-path: pyproject.toml
+      - name: Cache Rust build and wheel
+        id: rust-cache
+        uses: actions/cache@v4
         with:
-          node-version: "24"
-
-      - name: Install lint dependencies
+          path: |
+            sdk/target
+            sdk/dist
+          key: sdk-${{ runner.os }}-${{ hashFiles('sdk/Cargo.lock', 'sdk/rust-toolchain.toml', 'sdk/crates/**', 'sdk/bindings/**') }}
+      - name: Build wheel
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        working-directory: sdk
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,docker]"
-
-      - name: Run lint and deployment checks
+          python -m pip install maturin==1.9.6
+          maturin build -m bindings/python/Cargo.toml --locked --release -i python -o dist
+      - name: Verify the wheel installs
+        working-directory: sdk
         run: |
-          python -m ruff check backend scripts tests
-          python -m compileall -q backend scripts tests
-          python -m alembic upgrade head --sql > /tmp/ipc-migration.sql
-          docker compose config --quiet
-          docker compose -f docker-compose.e2e.yml config --quiet
-          node tests/js/ops_chat_checks.mjs .
-          node tests/js/pentest_checks.mjs .
-          node tests/js/wp_viewer_checks.mjs .
-          python scripts/check_workflow_package.py
-          python scripts/check_toolchain_sync.py
-          python scripts/generate_catalog_docs.py --check
+          python -m pip install --no-index --find-links=dist ipc-sdk==0.1.0
+          python tests/test_wheel.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-wheel
+          path: sdk/dist/*.whl
+          if-no-files-found: error
 
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: ipc_test
-          POSTGRES_USER: ipc
-          POSTGRES_PASSWORD: ipc
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ipc -d ipc_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    env:
-      IPC_TEST_DATABASE_URL: postgresql://ipc:ipc@127.0.0.1:5432/ipc_test
-      IPC_DATABASE_URL: postgresql://ipc:ipc@127.0.0.1:5432/ipc_test
+  # Rust and binding coverage per platform. Runs beside the application jobs
+  # and gates the overall result only through required-checks.
+  sdk-verify:
+    name: sdk verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install dependencies
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: sdk/target
+          key: sdk-verify-${{ runner.os }}-${{ hashFiles('sdk/Cargo.lock', 'sdk/rust-toolchain.toml', 'sdk/crates/**', 'sdk/bindings/**') }}
+      - name: Format check
+        working-directory: sdk
+        run: cargo fmt --all -- --check
+      - name: Rust tests
+        working-directory: sdk
+        run: cargo test --locked
+      - name: Build and install the wheel
+        working-directory: sdk
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev,docker]"
+          python -m pip install maturin==1.9.6
+          maturin build -m bindings/python/Cargo.toml --locked --release -i python -o dist
+          python -m pip install --no-index --find-links=dist ipc-sdk==0.1.0
+          python tests/test_wheel.py
 
-      - name: Install native PostgreSQL tools
+  # The text-session contracts need a real database. It is the runner's own
+  # PostgreSQL, not a container, keeping the image-free constraint.
+  sdk-contracts:
+    name: sdk text contracts (runner PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      IPC_SDK_TEST_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: sdk/target
+          key: sdk-contracts-${{ runner.os }}-${{ hashFiles('sdk/Cargo.lock', 'sdk/rust-toolchain.toml', 'sdk/crates/**', 'sdk/bindings/**') }}
+      - name: Start the runner PostgreSQL
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql
-
-      - name: Run tests with branch coverage
-        run: python -m pytest -q --require-postgres --cov=backend --cov-branch --cov-report=term-missing --cov-report=json --junitxml=data/exports/pytest-ci.xml
-
-      - name: Enforce architectural coverage floors
-        run: python scripts/check_coverage.py
-
-      - name: Verify temporary PostgreSQL isolation
+          sudo apt-get install -y --no-install-recommends postgresql
+          sudo service postgresql start
+          for attempt in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 && break; sleep 1; done
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER USER postgres PASSWORD 'postgres';"
+      - name: Apply the SDK text-session migrations
+        working-directory: sdk
         run: |
-          native_postgres_ctl="$(pg_config --bindir)/pg_ctl"
-          test -x "$native_postgres_ctl"
-          env -u IPC_TEST_DATABASE_URL -u IPC_DATABASE_URL IPC_TEST_POSTGRES_EXECUTABLE="$native_postgres_ctl" \
-            python -m pytest -q --require-postgres tests/test_postgres_isolation.py tests/test_goal_intent_postgres.py tests/test_ops_stream.py tests/test_competition_monitor.py tests/test_competition_migration_smoke.py
+          for migration in migrations/*.sql; do
+            PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -f "$migration"
+          done
+      - name: Build and install the wheel
+        working-directory: sdk
+        run: |
+          python -m pip install maturin==1.9.6
+          maturin build -m bindings/python/Cargo.toml --locked --release -i python -o dist
+          python -m pip install --no-index --find-links=dist ipc-sdk==0.1.0
+      - name: Contract tests
+        working-directory: sdk
+        run: cargo test --locked --test contracts -- --ignored
+      - name: Wheel binding tests against the database
+        working-directory: sdk
+        run: python tests/test_wheel.py
 
-      - name: Upload test and coverage diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
+  # Static checks need nothing but Python and Node, so this job starts
+  # immediately instead of waiting for any build.
+  lint:
+    name: lint (ruff + static checks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
-          name: ipc-tests-coverage
-          path: |
-            coverage.json
-            data/exports/pytest-ci.xml
-            data/exports/pentest
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install lint tools
+        run: python -m pip install "ruff>=0.6,<0.16"
+      - name: Ruff
+        run: python -m ruff check backend scripts tests
+      - name: Byte-compile
+        run: python -m compileall -q backend scripts tests
+      - name: Frontend static checks
+        run: |
+          for check in ctf_graph foundation_panel ops_chat pentest wp_viewer project_form start_mode; do
+            node "tests/js/${check}_checks.mjs" .
+          done
 
-  package-smoke:
+  unit:
+    needs: sdk-wheel
+    name: unit (no database)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - name: Install package build dependencies
-        run: python -m pip install -e ".[docker]" build
-      - name: Verify installed platform workflows
-        run: python scripts/check_workflow_package.py
+          cache-dependency-path: pyproject.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-wheel
+          path: sdk/dist
+      - name: Install application
+        run: |
+          python -m pip install --no-index --find-links=sdk/dist ipc-sdk==0.1.0
+          python -m pip install -e ".[dev,docker]"
+      - name: Migration graph has a single head
+        run: |
+          python - <<'PY'
+          from alembic.config import Config
+          from alembic.script import ScriptDirectory
 
-  e2e:
+          heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
+          assert len(heads) == 1, f"migration graph has multiple heads: {heads}"
+          print("migration head:", heads[0])
+          PY
+      - name: Catalog docs are in sync
+        run: python scripts/generate_catalog_docs.py --check
+      - name: Run database-free tests
+        run: python -m pytest -q -m "not postgres" -n auto --timeout=120
+
+  integration:
+    needs: sdk-wheel
+    name: integration (runner PostgreSQL, full suite + coverage)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      IPC_INSTALL_WSRX: "0"
+      IPC_TEST_DATABASE_URL: postgresql://ipc:ipc@127.0.0.1:5432/ipc_test
+      IPC_DATABASE_URL: postgresql://ipc:ipc@127.0.0.1:5432/ipc_test
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Start deterministic E2E stack
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdk-wheel
+          path: sdk/dist
+      - name: Install application
         run: |
-          docker compose build ipc-app
-          docker compose -f docker-compose.e2e.yml up -d e2e-postgres e2e-platform e2e-app
-
-      - name: Run Playwright competition and WP acceptance
-        run: docker compose -f docker-compose.e2e.yml run --rm e2e-runner
-
-      - name: Collect E2E stack logs
-        if: always()
+          python -m pip install --no-index --find-links=sdk/dist ipc-sdk==0.1.0
+          python -m pip install -e ".[dev,docker]"
+      - name: Install and start PostgreSQL on the runner
         run: |
-          mkdir -p data/exports/e2e
-          sudo chown -R "$(id -u):$(id -g)" data/exports/e2e
-          docker compose -f docker-compose.e2e.yml ps -a > data/exports/e2e/compose-status.txt
-          docker compose -f docker-compose.e2e.yml logs --no-color > data/exports/e2e/compose.log
-
-      - name: Upload E2E diagnostics
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql
+          PG_CTL="$(ls -1 /usr/lib/postgresql/*/bin/pg_ctl | head -n 1)"
+          test -x "$PG_CTL"
+          echo "IPC_TEST_POSTGRES_EXECUTABLE=$PG_CTL" >> "$GITHUB_ENV"
+          sudo service postgresql start
+          for attempt in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 5432 && break; sleep 1; done
+          sudo -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE ipc WITH LOGIN SUPERUSER PASSWORD 'ipc';
+          CREATE DATABASE ipc_test OWNER ipc;
+          SQL
+      - name: Run the full suite with branch coverage
+        run: |
+          python scripts/check_coverage.py --begin
+          python -m pytest -q --require-postgres -n auto --timeout=300 \
+            --cov=backend --cov-branch \
+            --cov-report=term --cov-report=json \
+            --junitxml=data/exports/pytest-ci.xml
+      - name: Enforce coverage floors
+        run: python scripts/check_coverage.py
+      - name: Verify the temporary PostgreSQL isolation path
+        run: |
+          test -x "$IPC_TEST_POSTGRES_EXECUTABLE"
+          env -u IPC_TEST_DATABASE_URL -u IPC_DATABASE_URL \
+            python -m pytest -q tests/persistence/test_migration_smoke.py \
+              -k "worker_schema or reset_schema or unclosed_connection"
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ipc-e2e-diagnostics
-          path: data/exports/e2e
-
-      - name: Stop E2E stack
-        if: always()
-        run: docker compose -f docker-compose.e2e.yml down -v
+          name: ipc-test-diagnostics
+          path: |
+            coverage.json
+            data/exports/pytest-ci.xml
+          if-no-files-found: ignore
 
   required-checks:
+    name: required-checks
     if: always()
-    needs: [lint, test, package-smoke, e2e]
+    needs: [sdk-wheel, sdk-verify, sdk-contracts, lint, unit, integration]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Require every validation job to succeed
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
-        run: python -c "import json,os; results=json.loads(os.environ['JOB_RESULTS']); assert all(job['result']=='success' for job in results.values()), results"
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          results = json.loads(os.environ["JOB_RESULTS"])
+          failed = {name: job["result"] for name, job in results.items() if job["result"] != "success"}
+          assert not failed, failed
+          PY

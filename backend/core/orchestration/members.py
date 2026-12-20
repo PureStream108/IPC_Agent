@@ -8,7 +8,6 @@ from contextlib import suppress
 from time import monotonic
 from typing import Any
 
-from backend.blackboard import edge_store, graph_store, node_store
 from backend.core.curator import (
     CURATOR_ROLE,
     SUGILITE,
@@ -17,7 +16,7 @@ from backend.core.curator import (
     is_curator_project,
 )
 from backend.core.orchestration.support import (
-    IntentLease,
+    WorkLease,
     _recovery_logger,
 )
 from backend.members.base_member import MemberDeps
@@ -55,21 +54,6 @@ class MemberCoordinationMixin:
                 project_id,
                 sandbox_provider=self._curator_sandbox,
             )
-            if dedicated_seat:
-                with self.state.db.connect() as connection:
-                    graph_store.add_agent(
-                        connection, project_id, SUGILITE, CURATOR_ROLE, state="active"
-                    )
-                    connection.execute(
-                        "UPDATE agents SET role=%s,state=%s WHERE project_id=%s AND name=%s",
-                        (CURATOR_ROLE, "active", project_id, SUGILITE),
-                    )
-                    if not graph_store.link_exists(
-                        connection, project_id, "diamond", SUGILITE, "curate"
-                    ):
-                        graph_store.add_link(
-                            connection, project_id, "diamond", SUGILITE, "curate"
-                        )
         except Exception as exc:
             _recovery_logger.debug("curator start failed", exc_info=True)
             if curator is not None:
@@ -96,9 +80,6 @@ class MemberCoordinationMixin:
             curator = self._curators.pop(project_id, None)
         if curator is not None:
             curator.close()
-        if is_curator_project(self.state.db, project_id):
-            with suppress(Exception), self.state.db.connect() as connection:
-                graph_store.set_agent_state(connection, project_id, SUGILITE, state)
 
     def _tick_curators(self, summaries) -> None:
         """Let each project's Sugilite consume completed background jobs."""
@@ -165,55 +146,6 @@ class MemberCoordinationMixin:
             raise ValueError("recipient is not an active teammate on this challenge or message delivery is unavailable")
         return {"published": True, "receipts": receipts}
 
-    def _broadcast_fact(self, project_id: str, fact_id: str, source_member: str | None) -> None:
-        with self.state.db.connect() as conn:
-            facts = {fact.id: fact.description for fact in node_store.list_facts(conn, project_id)}
-        description = facts.get(fact_id)
-        if not description:
-            return
-        receipts = self._publish_competition_recon(
-            project_id,
-            source_member,
-            event_id=f"fact:{fact_id}:{hashlib.sha256(description.encode()).hexdigest()[:16]}",
-            payload={
-                "kind": "confirmed_fact",
-                "fact_id": fact_id,
-                "description": description,
-                "source_member": source_member,
-            },
-        )
-        delivered = {item["receiver"] for item in receipts}
-        insight = (
-            f"Confirmed fact {fact_id}"
-            + (f" from {source_member}" if source_member else "")
-            + f": {description}\n\n"
-            "Treat this as shared graph state. Anchor follow-up work to this fact when relevant, "
-            "and avoid re-running steps already covered by it."
-        )
-        with self._lock:
-            members = list(self._members.get(project_id, {}).values())
-        bumped: list[str] = []
-        for member in members:
-            if (source_member and member.name == source_member) or member.name in delivered:
-                continue
-            # Plan VI: a teammate fact is pushed as a structured delta and
-            # rendered at the next turn boundary. Members without the delta
-            # surface keep the legacy prose bump.
-            note = getattr(member, "note_facts", None)
-            if callable(note):
-                note([{"id": fact_id, "description": description}])
-            else:
-                member.bump(insight)
-            bumped.append(member.name)
-        if bumped:
-            self.state.logger.project(
-                "member_fact_broadcast",
-                project_id,
-                source=source_member,
-                fact=fact_id,
-                targets=bumped,
-            )
-
     def _member_config(self, name: str):
         for m in self.state.config.members:
             if m.name == name:
@@ -245,8 +177,55 @@ class MemberCoordinationMixin:
                 (project_id,),
             ).fetchone())
 
+    def _competition_pentest_dispatch(self, project_id: str) -> bool:
+        """True when this competition project was started in Pentest dispatch mode."""
+        try:
+            with self.state.db.connect() as connection:
+                row = connection.execute(
+                    """SELECT r.config_snapshot->>'dispatch_mode' AS dispatch_mode
+                       FROM competition_challenges c
+                       JOIN competition_run_challenges rc ON rc.challenge_id=c.id
+                       JOIN competition_runs r ON r.id=rc.run_id
+                       WHERE c.project_id=%s AND r.status NOT IN ('finished','stopped') LIMIT 1""",
+                    (project_id,),
+                ).fetchone()
+            return bool(row and str(row["dispatch_mode"] or "") == "pentest")
+        except Exception:
+            _recovery_logger.debug('Error handled in _competition_pentest_dispatch', exc_info=True)
+            return False
+
+    def _competition_pentest_dispatch_projects(self, project_ids) -> set[str]:
+        """Subset of active competition projects dispatched by START_MODE=pentest."""
+        ids = sorted({str(pid) for pid in project_ids if pid})
+        if not ids:
+            return set()
+        try:
+            with self.state.db.connect() as connection:
+                rows = connection.execute(
+                    """SELECT DISTINCT c.project_id
+                       FROM competition_challenges c
+                       JOIN competition_run_challenges rc ON rc.challenge_id=c.id
+                       JOIN competition_runs r ON r.id=rc.run_id
+                       WHERE c.project_id = ANY(%s)
+                         AND r.status NOT IN ('finished','stopped')
+                         AND r.config_snapshot->>'dispatch_mode' = 'pentest'""",
+                    (ids,),
+                ).fetchall()
+            return {row["project_id"] for row in rows}
+        except Exception:
+            _recovery_logger.debug('Error handled in _competition_pentest_dispatch_projects', exc_info=True)
+            return set()
+
     def _competition_members(self, project_id: str) -> set[str] | None:
-        """Return durable seats for a competition project, if one exists."""
+        """Return durable seats for a competition project, if one exists.
+
+        START_MODE=pentest competition projects deliberately have no
+        competition seat: they share the Pentest/Diamond worker pool
+        (max_members_per_project). Return None, which every seat filter
+        already treats as "no seat restriction".
+        """
+        if self._competition_pentest_dispatch(project_id):
+            return None
         try:
             with self.state.db.connect() as connection:
                 rows = connection.execute(
@@ -288,7 +267,7 @@ class MemberCoordinationMixin:
         try:
             with self.state.db.connect() as connection:
                 return connection.execute(
-                    """SELECT a.*,c.instance_generation FROM competition_assignments a
+                    """SELECT a.*,c.instance_generation,c.metadata AS challenge_metadata FROM competition_assignments a
                        JOIN competition_challenges c ON c.id=a.challenge_id
                        JOIN competition_runs r ON r.id=a.run_id
                        WHERE c.project_id=%s AND a.member=%s AND a.role<>'wp'
@@ -306,14 +285,18 @@ class MemberCoordinationMixin:
             for name in project_members
         }
 
-    def active_member_owners(self) -> dict[str, str]:
-        """Return a stable Member -> project snapshot for competition sync."""
+    def _project_active_members_locked(self, project_id: str) -> set[str]:
+        """Member names occupied by THIS project (per-project namespace)."""
+        return set(self._members.get(project_id, {}))
+
+    def active_member_owners(self) -> dict[str, set[str]]:
+        """Return Member -> set of projects currently holding that name."""
         with self._lock:
-            return {
-                name: project_id
-                for project_id, project_members in self._members.items()
-                for name in project_members
-            }
+            owners: dict[str, set[str]] = {}
+            for project_id, project_members in self._members.items():
+                for name in project_members:
+                    owners.setdefault(name, set()).add(project_id)
+            return owners
 
     def _throttled_log(
         self, event: str, project_id: str, key: str, **fields: Any
@@ -392,19 +375,40 @@ class MemberCoordinationMixin:
         if self._member_config(member_name) is None:
             return f"configured member is unavailable: {member_name}"
         with self._lock:
-            if member_name in self._global_active_members_locked():
+            if member_name in self._project_active_members_locked(project_id):
                 return (
-                    f"seat conflict: {member_name} is already running on another "
+                    f"seat conflict: {member_name} is already running on this "
                     "project"
                 )
-            if member_name in self._reserved_members:
+            if (project_id, member_name) in self._reserved_members:
                 return f"member start already reserved: {member_name}"
         return f"member launch was refused: {member_name}"
+
+    def _effective_member_category(self, project_id: str, category: str) -> str:
+        """Competition challenges use a regular CTF toolset, never Pentest mode.
+
+        A platform may label a challenge ``pentest`` (TSecBench bctf2026-09 did).
+        Inside a CompetitionRun the only judgement is the platform FLAG
+        verdict, so the Member must not receive the Pentest board actions
+        (pentest_register_asset/pentest_record_evidence/...): those actions
+        cannot advance a verified-flag challenge and only burn turns.  Treat
+        them as the generic web+pwn CTF toolset instead.
+        """
+        if (
+            category == "pentest"
+            and self._competition_project(project_id)
+            and self._competition_members(project_id) is not None
+        ):
+            return "web+pwn"
+        return category
 
     def _launch_member(
         self, project_id, member_name, intent_id, category, is_initial,
         *, reserved: bool = False,
+        worker=None,
     ) -> bool:
+        worker_mode = worker is not None
+        category = "pentest" if worker_mode else self._effective_member_category(project_id, category)
         if self._stop.is_set():
             return False
         if member_name == SUGILITE and is_curator_project(self.state.db, project_id):
@@ -418,41 +422,55 @@ class MemberCoordinationMixin:
         cfg = self._member_config(member_name)
         if cfg is None:
             return False
+        seat_key = (project_id, member_name)
         with self._lock:
-            occupied = self._global_active_members_locked()
+            occupied = self._project_active_members_locked(project_id)
             if member_name in occupied:
                 return False
             if not reserved:
-                if member_name in self._reserved_members:
+                if seat_key in self._reserved_members:
                     return False
-                self._reserved_members.add(member_name)
+                self._reserved_members.add(seat_key)
         try:
-            assignment = self._record_member_assignment(
-                project_id, member_name, intent_id
-            )
+            if worker_mode:
+                lease = dict(getattr(worker, "lease_state", {}) or {})
+                lease_owner = str(lease.get("lease_owner") or (
+                    f"{self.state.instance_id}:worker:{project_id}:{worker.slot}"
+                ))
+                lease_token = lease.get("lease_token") or None
+            else:
+                try:
+                    assignment = self._record_member_assignment(
+                        project_id, member_name, intent_id
+                    )
+                except Exception:
+                    if not reserved:
+                        with self._lock:
+                            self._reserved_members.discard(seat_key)
+                    raise
+                if assignment is None:
+                    if not reserved:
+                        with self._lock:
+                            self._reserved_members.discard(seat_key)
+                    return False
+                lease_owner, lease_token = assignment
+                with self._lock:
+                    self._work_leases[(project_id, intent_id)] = WorkLease(
+                        worker=member_name,
+                        owner=lease_owner,
+                        token=lease_token,
+                    )
         except Exception:
             if not reserved:
                 with self._lock:
-                    self._reserved_members.discard(member_name)
+                    self._reserved_members.discard(seat_key)
             raise
-        if assignment is None:
-            if not reserved:
-                with self._lock:
-                    self._reserved_members.discard(member_name)
-            return False
-        lease_owner, lease_token = assignment
-        with self._lock:
-            self._intent_leases[(project_id, intent_id)] = IntentLease(
-                worker=member_name,
-                owner=lease_owner,
-                token=lease_token,
-            )
         member = None
         try:
             sandbox = self.resources.sandbox_for(project_id, member_name)
             competition_assignment = (
                 self._competition_assignment(project_id, member_name)
-                if self._competition_project(project_id) else None
+                if (not worker_mode and self._competition_project(project_id)) else None
             )
             competition_store = None
             competition_service = getattr(self.state, "competition", None)
@@ -463,6 +481,7 @@ class MemberCoordinationMixin:
 
                 competition_store = CompetitionStore(self.state.db)
                 job_store = AgentJobStore(self.state.db)
+            runtime = getattr(self, "worker_runtime", None)
             deps = MemberDeps(
                 db=self.state.db,
                 logger=self.state.logger,
@@ -470,13 +489,8 @@ class MemberCoordinationMixin:
                 mcps=self.state.mcps,
                 registry=self.state.registry,
                 memory=self.state.memory,
-                on_fact=self._broadcast_fact,
                 evidence_dir=self.state.projects_dir / project_id / "evidence",
-                on_state=(
-                    (lambda reason, pid=project_id: self._pentest_refresh_state(pid, reason))
-                    if category == "pentest"
-                    else None
-                ),
+                on_state=None,
                 on_message=self._send_member_message,
                 on_flag=self.on_flag_found,
                 lease_owner=lease_owner,
@@ -499,6 +513,11 @@ class MemberCoordinationMixin:
                 runtime=self.state.config.runtime,
                 job_store=job_store,
                 skills=self.state.skills,
+                pentest_intent=None,
+                worker_service=runtime.service if worker_mode and runtime is not None else None,
+                worker_slot=worker.slot if worker_mode else None,
+                worker_id=worker.worker_id if worker_mode else None,
+                worker_generation=worker.generation if worker_mode else None,
             )
             script = self.scripts.get((project_id, member_name)) or self.scripts.get(member_name)
             member = create_member(cfg, deps, script=script)
@@ -507,43 +526,47 @@ class MemberCoordinationMixin:
                 if not stopping:
                     self._members.setdefault(project_id, {})[member_name] = member
                 if not reserved:
-                    self._reserved_members.discard(member_name)
+                    self._reserved_members.discard(seat_key)
             if stopping:
                 member.stop()
+                if not worker_mode:
+                    self._release_member_assignment(
+                        project_id,
+                        intent_id,
+                        lease_owner,
+                        lease_token,
+                    )
+                return False
+            future = self.executor.submit(
+                self._run_worker_turn if worker_mode else self._run_member,
+                project_id,
+                member,
+                intent_id,
+                category,
+                is_initial,
+                *(([worker] if worker_mode else [])),
+            )
+        except Exception:
+            with self._lock:
+                if not reserved:
+                    self._reserved_members.discard(seat_key)
+            if member is not None:
+                member.stop()
+                with self._lock:
+                    if self._members.get(project_id, {}).get(member_name) is member:
+                        self._members[project_id].pop(member_name, None)
+            if not worker_mode:
                 self._release_member_assignment(
                     project_id,
                     intent_id,
                     lease_owner,
                     lease_token,
                 )
-                return False
-            future = self.executor.submit(
-                self._run_member,
-                project_id,
-                member,
-                intent_id,
-                category,
-                is_initial,
-            )
-        except Exception:
-            with self._lock:
-                if not reserved:
-                    self._reserved_members.discard(member_name)
-            if member is not None:
-                member.stop()
-                with self._lock:
-                    if self._members.get(project_id, {}).get(member_name) is member:
-                        self._members[project_id].pop(member_name, None)
-            self._release_member_assignment(
-                project_id,
-                intent_id,
-                lease_owner,
-                lease_token,
-            )
             raise
         with self._lock:
             self._futures.setdefault(project_id, []).append(future)
-            self._task_index[(project_id, intent_id)] = future
+            if not worker_mode:
+                self._task_index[(project_id, intent_id)] = future
         return True
 
     def _record_member_assignment(
@@ -552,21 +575,10 @@ class MemberCoordinationMixin:
         lease_owner = (
             f"{self.state.instance_id}:{member_name}:{intent_id}:{uuid.uuid4().hex[:10]}"
         )
-        if self._foundation_project(project_id):
-            from backend.foundation import store as foundation_store
+        from backend.foundation import store as foundation_store
 
-            with self.state.db.connect() as conn:
-                token = foundation_store.claim_work(
-                    conn,
-                    project_id,
-                    intent_id,
-                    member_name,
-                    lease_owner=lease_owner,
-                    timeout=self.state.config.runtime.intent_timeout,
-                )
-            return (lease_owner, token) if token else None
         with self.state.db.connect() as conn:
-            lease_token = edge_store.claim_intent(
+            token = foundation_store.claim_work(
                 conn,
                 project_id,
                 intent_id,
@@ -574,35 +586,7 @@ class MemberCoordinationMixin:
                 lease_owner=lease_owner,
                 timeout=self.state.config.runtime.intent_timeout,
             )
-            if lease_token is None:
-                return None
-            rows = conn.execute(
-                "SELECT fact_id FROM intent_sources WHERE intent_id = %s AND project_id = %s ORDER BY fact_id",
-                (intent_id, project_id),
-            ).fetchall()
-            start_fact_id = "origin"
-            for row in rows:
-                if node_store.fact_exists(conn, project_id, row["fact_id"]):
-                    start_fact_id = row["fact_id"]
-                    break
-            graph_store.add_agent(
-                conn,
-                project_id,
-                member_name,
-                "member",
-                state="active",
-                start_fact_id=start_fact_id,
-            )
-            conn.execute(
-                "UPDATE agents SET state = 'active', start_fact_id = %s "
-                "WHERE project_id = %s AND name = %s",
-                (start_fact_id, project_id, member_name),
-            )
-            if not graph_store.link_exists(conn, project_id, "diamond", member_name, "assign"):
-                graph_store.add_link(conn, project_id, "diamond", member_name, "assign")
-            if not graph_store.link_exists(conn, project_id, member_name, f"intent:{intent_id}", "explore"):
-                graph_store.add_link(conn, project_id, member_name, f"intent:{intent_id}", "explore")
-        return lease_owner, lease_token
+        return (lease_owner, token) if token else None
 
     def _release_member_assignment(
         self,
@@ -612,23 +596,13 @@ class MemberCoordinationMixin:
         lease_token: str,
     ) -> None:
         with self._lock:
-            current = self._intent_leases.get((project_id, intent_id))
+            current = self._work_leases.get((project_id, intent_id))
             if current is not None and current.token == lease_token:
-                self._intent_leases.pop((project_id, intent_id), None)
-        if self._foundation_project(project_id):
-            from backend.foundation import store as foundation_store
+                self._work_leases.pop((project_id, intent_id), None)
+        from backend.foundation import store as foundation_store
 
-            with self.state.db.connect() as connection:
-                foundation_store.release_work(
-                    connection,
-                    project_id,
-                    intent_id,
-                    lease_owner=lease_owner,
-                    lease_token=lease_token,
-                )
-            return
         with self.state.db.connect() as connection:
-            edge_store.release_intent(
+            foundation_store.release_work(
                 connection,
                 project_id,
                 intent_id,
@@ -657,10 +631,40 @@ class MemberCoordinationMixin:
                 member.stop()
             with self._lock:
                 self._members.get(project_id, {}).pop(member.name, None)
-            with self.state.db.connect() as conn:
-                row = graph_store.get_project_row(conn, project_id)
-                if row is not None and row["status"] == "running":
-                    graph_store.set_agent_state(conn, project_id, member.name, "idle")
+
+    def _run_worker_turn(self, project_id, member, intent_id, category, is_initial, worker):
+        runtime = getattr(self, "worker_runtime", None)
+        completed = False
+        error = ""
+        try:
+            result = asyncio.run(
+                member.solve_async(project_id, intent_id, category, is_initial=is_initial)
+            )
+            completed = not self._stop.is_set()
+            if self._stop.is_set():
+                error = "orchestrator stopping"
+            return result
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            _recovery_logger.debug('Error handled in _run_worker_turn', exc_info=True)
+            self.state.logger.project(
+                "worker_turn_crash", project_id, member=member.name,
+                slot=worker.slot, error=error[:500],
+            )
+            return None
+        finally:
+            if runtime is not None:
+                with suppress(Exception):
+                    runtime.service.reconcile_outcomes(project_id)
+                with suppress(Exception):
+                    runtime.service.finish_turn(
+                        project_id, worker.slot, worker.generation,
+                        completed=completed, error=error[:500],
+                    )
+            with suppress(Exception):
+                member.stop()
+            with self._lock:
+                self._members.get(project_id, {}).pop(member.name, None)
 
     def stop_member(self, member_name: str) -> bool:
         """Cancel one Member's in-flight work without touching its project.

@@ -1,5 +1,5 @@
 # Run pytest-postgresql against its own temporary server as a non-root user.
-FROM ipc-ctfagent:latest
+FROM ipc-agent:latest
 RUN apt-get update \
     && apt-get install -y --no-install-recommends postgresql \
     && rm -rf /var/lib/apt/lists/*

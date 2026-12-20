@@ -248,12 +248,6 @@ MEMBER_TOOLS: tuple[dict[str, Any], ...] = (
     ),
 )
 
-# Planning is Diamond's job: the planner writes goals, work items and intents.
-# Members execute the intent they were dispatched on, so plan_work is not part
-# of the Member tool surface (the store still enforces the same rule).
-PLANNER_ONLY_OPERATIONS = frozenset({"plan_work"})
-_PLANNER_ONLY_OPERATIONS = PLANNER_ONLY_OPERATIONS
-
 PENTEST_TOOLS = (
     _tool("pentest_board", "Read this project's persistent objectives, scope, constraints, assets, findings, evidence and dependent work.", {}),
     *(_tool("pentest_" + operation, {
@@ -263,12 +257,10 @@ PENTEST_TOOLS = (
         "report_finding": "Register a candidate vulnerability with reproducible steps and existing evidence IDs. It still requires a separate validation intent.",
         "verify_finding": "Record a separate intent's actual validation of one candidate. Preserve inconclusive and negative results.",
         "prove_goal": "Prove one objective using existing evidence and confirmed findings. Platform tasks still require all platform flags; standalone tasks complete only when all required objectives are proven.",
-        "plan_work": "Persist a focused subtask with prerequisite work IDs, input evidence, priority and a concrete deliverable. Diamond dispatches it after prerequisites finish.",
         "record_coverage": "Record a specific asset test. Mark tested only with execution evidence; failures do not count as coverage.",
         "report_blocked": "Report a hard stop (missing credential, missing tool, out-of-scope need, operator decision) with the evidence you have instead of stalling silently.",
     }[operation], model.model_json_schema()["properties"], model.model_json_schema().get("required", []))
-      for operation, model in ACTION_MODELS.items()
-      if operation not in _PLANNER_ONLY_OPERATIONS),
+      for operation, model in ACTION_MODELS.items()),
     _tool(
         "pentest_repair_tool",
         "Repair one file of the in-container toolchain overlay "
@@ -282,6 +274,65 @@ PENTEST_TOOLS = (
 )
 TOOL_ACTIONS.update({tool["name"]: tool["name"] for tool in PENTEST_TOOLS})
 PARALLEL_SAFE_TOOLS = PARALLEL_SAFE_TOOLS | {"pentest_board"}
+
+_REFS = {"type": "array", "items": _STRING, "maxItems": 32}
+_CANDIDATES = {"type": "array", "items": {"type": "object", "properties": {
+    "claim": _STRING, "why": _STRING, "refs": _REFS,
+}, "required": ["claim", "why", "refs"], "additionalProperties": False}}
+_PLAN = {"type": "object", "properties": {
+    "action": _STRING, "expected_observation": _STRING, "success": _STRING,
+    "failure": _STRING, "stop_condition": _STRING,
+}, "required": ["action", "expected_observation", "success", "failure", "stop_condition"], "additionalProperties": False}
+_ARTIFACT = {"type": "object", "properties": {
+    "receipt": _STRING, "observation_refs": _REFS, "evidence_refs": _REFS,
+    "conclusion": {"type": "string", "enum": ["supported", "refuted", "inconclusive"]},
+    "impact": _STRING,
+}, "additionalProperties": True}
+
+WORKER_TOOLS = (
+    _tool("worker_state_get",
+          "Read your own four-phase worker state, Foundation gaps, the read-only project State, and unread advisor briefs. Start every turn here. expected_revision is the CAS value for your own state writes.",
+          {"thought": _STRING}),
+    _tool("worker_state_transition",
+          "Move your own worker through Explorer -> Plan -> Execute -> Research. PLAN -> EXPLORER and RESEARCH -> EXPLORER/PLAN are legal; Explorer -> Execute, Execute -> Execute and skipping Research are rejected. To enter PLAN supply at least two concrete candidates (claim, why, refs); to enter EXECUTE supply an executable plan. EXECUTE -> RESEARCH needs the actual action receipt and observation/evidence refs. Leaving RESEARCH needs conclusion, evidence_refs and impact.",
+          {"target": {"type": "string", "enum": ["EXPLORER", "PLAN", "EXECUTE", "RESEARCH"]},
+           "expected_revision": _INTEGER, "artifact": _ARTIFACT, "candidates": _CANDIDATES, "plan": _PLAN,
+           "focus_question": _STRING, "next_action": _STRING,
+           "exit_conditions": {"type": "array", "items": _STRING}, "thought": _STRING},
+          ["target", "expected_revision"]),
+    _tool("worker_state_focus",
+          "Update your own focus, next action, candidates, plan or exit conditions without changing phase. Use the latest expected_revision returned by worker_state_get.",
+          {"expected_revision": _INTEGER, "focus_question": _STRING, "next_action": _STRING,
+           "exit_conditions": {"type": "array", "items": _STRING}, "candidates": _CANDIDATES, "plan": _PLAN, "thought": _STRING},
+          ["expected_revision"]),
+    _tool("worker_state_status",
+          "Report whether your own worker is active, waiting (name the concrete external condition) or blocked (name the operator decision needed). You cannot mark yourself stalled or needs_operator; trusted outcomes and the advisor decide that.",
+          {"status": {"type": "string", "enum": ["active", "waiting", "blocked"]}, "reason": _STRING,
+           "expected_revision": _INTEGER, "thought": _STRING},
+          ["status", "reason", "expected_revision"]),
+    _tool("worker_attempt_record",
+          "Record a durable attempt in the project State: the concrete question, method, result, calibrated conclusion and supporting evidence/State refs. Negative and inconclusive attempts are valid. This does not write a Foundation judgment or reset trusted outcomes.",
+          {"question": _STRING, "method": _STRING, "result": _STRING,
+           "conclusion": {"type": "string", "enum": ["supported", "refuted", "inconclusive"]},
+           "evidence_refs": _REFS, "state_refs": _REFS, "dedupe_key": _STRING, "thought": _STRING},
+          ["question", "method", "result", "conclusion", "evidence_refs"]),
+    _tool("worker_work_claim",
+          "Lease a claimable Foundation work item for this worker and return its id and question. Omit work_id to take the next available item. Holding Foundation work is optional: you may explore on your own question without one.",
+          {"work_id": _INTEGER, "thought": _STRING}),
+    _tool("worker_work_release",
+          "Release your current Foundation work item back to the open queue after recording what you learned. An optional exploration does not need a work item.",
+          {"thought": _STRING}),
+    _tool("worker_work_heartbeat",
+          "Renew the lease on your current Foundation work item during a long turn. A false result means the lease was lost; stop using the old lease and claim again.",
+          {"thought": _STRING}),
+    _tool("worker_brief_decide",
+          "Decide an unread advisor brief for your own worker. accepted needs no reason; declined, continue_own and replaced_question need a concrete reason. An accepted initial direction becomes your own focus, not a Foundation fact or global goal. This is advice, never an ordered action.",
+          {"inbox_id": _INTEGER, "decision": {"type": "string", "enum": ["accepted", "declined", "continue_own", "replaced_question"]},
+           "reason": _STRING, "expected_revision": _INTEGER, "initial_question": _STRING, "next_action": _STRING, "thought": _STRING},
+          ["inbox_id", "decision"]),
+)
+TOOL_ACTIONS.update({tool["name"]: tool["name"] for tool in WORKER_TOOLS})
+PARALLEL_SAFE_TOOLS = PARALLEL_SAFE_TOOLS | {"worker_state_get"}
 
 
 _MCP_DEBUG_TOOL = _tool(
@@ -309,8 +360,10 @@ def mcp_debug_tool_enabled() -> bool:
     return os.environ.get("IPC_ENABLE_MCP_TOOL", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def tools_for_category(category):
+def tools_for_category(category, *, worker: bool = False):
     tools = list((*MEMBER_TOOLS, *PENTEST_TOOLS) if category == "pentest" else MEMBER_TOOLS)
+    if worker:
+        tools.extend(WORKER_TOOLS)
     if mcp_debug_tool_enabled():
         tools.append(_MCP_DEBUG_TOOL)
     return tools
@@ -380,6 +433,7 @@ __all__ = [
     "PARALLEL_SAFE_TOOLS",
     "TERMINAL_TOOLS",
     "TOOL_ACTIONS",
+    "WORKER_TOOLS",
     "action_payload",
     "is_parallel_safe",
     "is_terminal",

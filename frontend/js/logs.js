@@ -1,6 +1,16 @@
 function ipcLogs() {
   return {
-      async toggleLog(){ await this.api("PUT","/logs/status",{enabled:this.logEnabled}); },
+      savingLog:false, globalLogError:"", logCatalogToken:0, logLastSuccess:"",
+      async toggleLog(){
+        if(this.savingLog) return;
+        this.savingLog=true;
+        const enabled=this.logEnabled;
+        try{ this.logEnabled=(await this.api("PUT","/logs/status",{enabled})).enabled; }
+        catch(error){
+          this.logEnabled=!enabled;
+          try{ this.logEnabled=(await this.api("GET","/logs/status")).enabled; }catch{}
+        }finally{ this.savingLog=false; }
+      },
       async toggleWP(){
         try{
           await this.api("PUT","/wp/status",{enabled:this.wpEnabled});
@@ -17,6 +27,9 @@ function ipcLogs() {
           const l=await this.api("GET","/logs/"+id+"?kind=llm&limit=80");
           if(id!==this.selectedId) return;
           this.logEntries=p.entries||[]; this.llmEntries=l.entries||[];
+          const replay=await this.api("GET","/projects/"+encodeURIComponent(id)+"/replay");
+          if(id!==this.selectedId) return;
+          this.replayEvents=Array.isArray(replay?.events)?replay.events:[];
         }finally{
           if(this._loadingLog===id) this._loadingLog=null;
         }
@@ -34,22 +47,28 @@ function ipcLogs() {
         return (this.competitions||[]).filter(item=>(item.project_ids||[]).length>0);
       },
       async logCompetitionFilterChanged(){
-        try{
-          await this.loadGlobalLogCatalog();
-        }catch(error){
-          this.globalLogs=[]; this.selectedLogProjectId=null; this.globalLogEntries=[];
-        }
+        this.globalLogs=[]; this.selectedLogProjectId=null; this.globalLogEntries=[];
+        this._logCursor=null; this._logCursorKey=""; this.logLastSuccess="";
+        await this.loadGlobalLogCatalog();
+      },
+      logRefreshFailed(){
+        this.globalLogError="日志刷新失败"+(this.logLastSuccess?"，上次成功："+this.logLastSuccess:"");
       },
       async loadGlobalLogCatalog(){
-        const params=new URLSearchParams({include_entries:"false"});
-        if(this.logCompetitionFilterId) params.set("competition_id", this.logCompetitionFilterId);
-        const r=await this.api("GET","/logs/projects?"+params.toString());
-        const logs=r?.logs||[];
-        this.globalLogs=logs;
-        const still=logs.find(item=>item.project_id===this.selectedLogProjectId);
-        this.selectedLogProjectId=(still||logs[0]||{}).project_id||null;
-        this.globalLogKind=this.defaultLogKind(this.selectedLogProject());
-        await this.loadSelectedLogEntries();
+        const token=++this.logCatalogToken, filter=this.logCompetitionFilterId;
+        this.globalLogToken++; this.globalLogLoading=false;
+        const query=filter ? "?competition_id="+encodeURIComponent(filter) : "";
+        try{
+          const r=await this.api("GET","/logs/projects"+query);
+          if(token!==this.logCatalogToken || filter!==this.logCompetitionFilterId) return;
+          const logs=r?.logs||[];
+          this.globalLogs=logs;
+          const still=logs.find(item=>item.project_id===this.selectedLogProjectId);
+          this.selectedLogProjectId=(still||logs[0])?.project_id||null;
+          if(!still || !this.logKindCount(still,this.globalLogKind)) this.globalLogKind=this.defaultLogKind(this.selectedLogProject());
+          this.globalLogError="";
+          await this.loadSelectedLogEntries();
+        }catch(error){ if(token===this.logCatalogToken) this.logRefreshFailed(); }
       },
       defaultLogKind(item){
         if(!item) return "project_log";
@@ -68,39 +87,40 @@ function ipcLogs() {
       },
       async loadSelectedLogEntries(){
         const item=this.selectedLogProject();
-        if(!item){ this.globalLogEntries=[]; this._logCursor=null; this._logCursorKey=""; return; }
+        if(!item){ this.globalLogToken++; this.globalLogLoading=false; this.globalLogEntries=[]; this._logCursor=null; this._logCursorKey=""; return; }
         const token=++this.globalLogToken;
         this.globalLogLoading=true;
         const kind=String(this.globalLogKind).replace(/_log$/,"");
         const key=item.project_id+"|"+kind;
-        if(this._logCursorKey!==key){ this._logCursorKey=key; this._logCursor=null; this.globalLogEntries=[]; }
+        if(this._logCursorKey!==key){ this.logLastSuccess=""; this.globalLogError=""; this._logCursorKey=key; this._logCursor=null; this.globalLogEntries=[]; }
         try{
           const params=new URLSearchParams({kind, limit:"400"});
           const cursor=this._logCursor;
-          if(cursor){ params.set("after", String(cursor.offset)); if(cursor.fileId) params.set("file_id", cursor.fileId); }
+          if(cursor){ params.set("after", String(cursor.offset)); if(cursor.fileId) params.set("file_id", cursor.fileId); if(cursor.fingerprint) params.set("fingerprint",cursor.fingerprint); }
           const r=await this.api("GET","/logs/"+encodeURIComponent(item.project_id)+"?"+params.toString());
           if(token!==this.globalLogToken) return;
           const incoming=r?.entries||[];
           const offset=typeof r?.next_offset==="number" ? r.next_offset : null;
           const fileId=r?.file_id||"";
-          const stale=Boolean(cursor) && ((fileId && cursor.fileId && fileId!==cursor.fileId) || (offset!==null && offset<cursor.offset));
+          const stale=!!r?.reset || Boolean(cursor) && ((fileId && cursor.fileId && fileId!==cursor.fileId) || (offset!==null && offset<cursor.offset));
           let entries;
           if(!cursor || stale){ entries=incoming.slice(); this._logSeq=0; }
           else { entries=this.globalLogEntries.concat(incoming); }
           for(const entry of entries){ if(entry._k===undefined) entry._k=++this._logSeq; }
           if(entries.length>400) entries=entries.slice(-400);
+          this.logLastSuccess=new Date().toLocaleTimeString(); this.globalLogError="";
           this.globalLogEntries=entries;
           this._logEpoch=(this._logEpoch||0)+1;
-          this._logCursor = offset===null ? null : {offset, fileId};
+          this._logCursor = offset===null ? null : {offset, fileId, fingerprint:r?.fingerprint};
         }catch(error){
-          if(token===this.globalLogToken) this._logCursor=null;
+          if(token===this.globalLogToken) this.logRefreshFailed();
         }finally{
           if(token===this.globalLogToken) this.globalLogLoading=false;
         }
       },
       logKinds(){ return ["project_log","llm_log","tool_log","memory_log"]; },
-      logKindCount(item, kind){ const value=item?.[kind]; if(!value) return 0; return typeof value.count==="number" ? value.count : (value.entries?.length||0); },
-      logEntryCount(item){ return typeof item?.entry_count==="number" ? item.entry_count : this.logKinds().reduce((count, kind)=>count+this.logKindCount(item, kind), 0); },
+      logKindCount(item, kind){ return item?.[kind]?.count ?? 0; },
+      logEntryCount(item){ return item?.entry_count ?? 0; },
       selectedLogProject(){ return this.globalLogs.find(x=>x.project_id===this.selectedLogProjectId)||this.globalLogs[0]||null; },
       selectedProjectLogFilename(item){ return item?.[this.globalLogKind]?.filename || item?.project_log?.filename || ""; },
       selectedLogEntries(){
@@ -126,6 +146,11 @@ function ipcLogs() {
         if(entry.error) parts.push("error="+entry.error);
         return (parts.join("\n\n") || this.logSummary(entry) || JSON.stringify(entry, null, 2)).trim();
       },
-      async deriveLogs(){ const r=await this.api("POST","/logs/derive"); this.flash("exported: "+r.dir); },
+      async deriveLogs(){
+        const id=this.logCompetitionFilterId;
+        const query=id ? "?competition_id="+encodeURIComponent(id) : "";
+        const r=await this.api("POST","/logs/derive"+query);
+        this.flash("exported: "+r.dir);
+      },
   };
 }

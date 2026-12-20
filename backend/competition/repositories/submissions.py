@@ -49,11 +49,14 @@ class SubmissionRepositoryMixin:
             ).fetchone()
 
     def queue_recovered_candidate(
-        self, run_id: str, challenge_id: str, flag: str, evidence: str
+        self, run_id: str, challenge_id: str, flag: str, evidence: str,
+        *, source: str = "", unseated: bool = False,
     ) -> dict:
         """Bridge a durable candidate produced by the legacy Project runtime.
 
-        The latest solver assignment determines authorship and session.  This
+        The latest solver assignment determines authorship and session; a
+        Pentest-dispatched run has no assignments, so ``unseated`` authors the
+        candidate against an unseated session for the submitting Member.  This
         path is coordinator-only; public callers must use ``queue_candidate``
         so their live lease and instance generation are fenced.
         """
@@ -77,7 +80,35 @@ class SubmissionRepositoryMixin:
                 (run_id, challenge_id),
             ).fetchone()
             if assignment is None:
-                raise CompetitionConflict("candidate has no solver session")
+                # START_MODE=pentest dispatches through the Pentest pipeline
+                # and deliberately has no primary/helper competition seat.
+                # Its Members still submit Flags through submit_flag, so the
+                # ledger authors the candidate against an unseated session for
+                # that Member (never an assignment).
+                if not unseated:
+                    raise CompetitionConflict("candidate has no solver session")
+                member = str(source or "").removeprefix("member:").strip()
+                if not member:
+                    raise CompetitionConflict("candidate has no author member")
+                session = connection.execute(
+                    """SELECT id FROM competition_sessions
+                       WHERE run_id=%s AND challenge_id=%s AND member=%s
+                       ORDER BY created_at LIMIT 1""",
+                    (run_id, challenge_id, member),
+                ).fetchone()
+                if session is None:
+                    session_id = new_id()
+                    connection.execute(
+                        """INSERT INTO competition_sessions (id,run_id,challenge_id,member)
+                           VALUES (%s,%s,%s,%s)""",
+                        (session_id, run_id, challenge_id, member),
+                    )
+                    self._ensure_agent_session(
+                        connection, session_id, run_id, challenge_id, role="primary",
+                    )
+                else:
+                    session_id = session["id"]
+                assignment = {"session_id": session_id, "member": member}
             return connection.execute(
                 """INSERT INTO competition_submissions
                    (id,challenge_id,run_id,session_id,member,candidate,candidate_hash,

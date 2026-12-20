@@ -14,8 +14,7 @@ from urllib.parse import quote
 import requests
 
 from backend.agent.session import AgentSessionStore
-from backend.blackboard import graph_store
-from backend.foundation.runtime import engine_for
+from backend.projects import store as project_store
 from backend.core.state import AppState
 from backend.members.adapters import health_check
 from backend.ops.agent_bridge import (
@@ -410,7 +409,7 @@ class OpsAgentService:
     def compact_session(
         self, *, session_id: str, instructions: str = ""
     ) -> dict[str, Any]:
-        """Summarize this conversation now, like Codex's /compact.
+        """Summarize this conversation now as a manual compaction.
 
         The runtime already compacts on its own once the context budget is
         nearly spent; this is the manual trigger an operator uses to hand the
@@ -613,6 +612,8 @@ class OpsAgentService:
                 result = runtime.run(latest or None)
             except requests.RequestException as exc:
                 raise OpsAgentUpstreamError(_llm_error_message(exc)) from exc
+            except InterruptedError as exc:
+                raise _OpsRunInterrupted(str(exc) or "IPC interrupted by operator") from exc
         finally:
             stop_polling.set()
             if watcher is not None:
@@ -1132,6 +1133,7 @@ class OpsAgentService:
                 "team_id": spec.team_id,
                 "ends_at": spec.ends_at,
                 "remote_concurrency": spec.remote_concurrency,
+                "duration_minutes": spec.duration_minutes,
                 "remote_instance_limit": spec.remote_instance_limit,
                 "challenges": challenge_view,
                 "submit": submit_view,
@@ -1195,6 +1197,7 @@ class OpsAgentService:
         select: list[str] | None,
         *,
         run_id: str | None = None,
+        category_override: str | None = None,
     ) -> dict[str, Any]:
         adapter = self._adapter(workflow_id, spec)
         challenges = adapter.fetch_challenges()
@@ -1245,17 +1248,18 @@ class OpsAgentService:
                             origin = (
                                 f"{origin}\n\n[attachments unavailable] {blocked}"
                             )
-                        project_id = graph_store.create_project(
-                            connection, challenge.title, origin, "capture the flag", challenge.category,
+                        project_id = project_store.create_project(
+                            connection, challenge.title, origin, "capture the flag",
+                            category_override or challenge.category,
                             external_id=challenge.external_id, platform=spec.challenges.platform,
-                            engine=engine_for(self.state.config),
+                            policy_override="goals" if category_override == "pentest" else None,
                         )
                         created.append(project_id)
                         destination = self.state.attachments_dir(project_id)
                         for path in staged[challenge.external_id]:
                             target = destination / path.name
                             path.replace(target)
-                            graph_store.create_attachment(connection, project_id, target.name, str(target))
+                            project_store.create_attachment(connection, project_id, target.name, str(target))
                         if run_id is None:
                             connection.execute(
                                 "INSERT INTO workflow_challenges (workflow_id,external_id,project_id) VALUES (%s,%s,%s)",
@@ -1346,7 +1350,7 @@ class OpsAgentService:
 
     def _project_flag(self, project_id: str) -> tuple[str, str]:
         with self.state.db.connect() as connection:
-            row = graph_store.get_project_row(connection, project_id)
+            row = project_store.get_project_row(connection, project_id)
         if row is None:
             raise KeyError(project_id)
         external_id = row["external_id"]

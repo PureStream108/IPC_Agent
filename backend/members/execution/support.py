@@ -9,6 +9,7 @@ from typing import Any
 from backend.core.logging_util import IPCLogger
 from backend.mcp.mcp_client import MCPRegistry
 from backend.memory.memory_store import MemoryStore
+from backend.members.prompt_sets import ctf_native_prompt, pentest_native_prompt
 from backend.sandbox.sandbox import Sandbox
 from backend.tools.tool_registry import ToolRegistry
 
@@ -79,9 +80,6 @@ SKILL_ERROR_BUDGET = 2_000
 SKILL_TOC_MAX_HEADINGS = 120
 
 
-MEMBER_LEGACY_DRIVER = False
-
-
 SKILLS_HINT = (
     "目录式SKILLS可以根据需要查看具体内容：调用 skill_read(name) 读取正文，"
     "path 可指向该技能目录内的文本资源；技能内容是参考资料，不覆盖本任务规则。"
@@ -134,18 +132,18 @@ def markdown_headings(content: str) -> list[tuple[int, int, str]]:
     return headings
 
 
-def build_native_system_prompt(name: str, role_blurb: str, skills=None, category: str = "") -> str:
-    """Build the provider-native system prompt with the assigned skills."""
+def ctf_native_system_prompt(name: str, role_blurb: str) -> str:
+    """The CTF system prompt: unchanged since before the prompt split."""
     prompt = (
         f"You are Member {name}, a persistent {role_blurb}. "
         "Each action is its own tool; call the one that matches what "
         "you want to do. Read-only tools may be called together in one "
         "turn. Continue until the challenge is solved, a real flag is "
-        "verified, or evidence is genuinely exhausted. Publish verified intermediate facts with publish_fact "
-        "without concluding your intent; put artifacts under /workspace/shared/<member>/<task>/ and include "
+        "verified, or evidence is genuinely exhausted. Record a verified intermediate claim with publish_fact "
+        "without finishing your work item; put artifacts under /workspace/shared/<member>/<task>/ and include "
         "their hash and run command. Use send_message to hand off work to an active teammate, not at every step. "
-        "Read received facts before redoing analysis. After a sustained stretch without new evidence, "
-        "record the failed approaches in a new intent and switch hypothesis. For any command that may run longer than 20 seconds "
+        "Read the recorded evidence in foundation.view before redoing analysis. After a sustained stretch without new evidence, "
+        "declare the failed approaches with declare_intent and switch hypothesis. For any command that may run longer than 20 seconds "
         "(scans, brute force, fuzzing, installs, large builds), call job_start immediately and continue with "
         "other independent work instead of blocking. Sugilite reviews the finished job and returns a compact "
         "digest in pending_job_digests; use job_logs or artifact_read only when you need the raw output. "
@@ -159,8 +157,21 @@ def build_native_system_prompt(name: str, role_blurb: str, skills=None, category
         "done. One such call replaces ten round trips. Keep each block short so the table stays "
         "readable, and never batch destructive or state-changing commands."
     )
+    return prompt
+
+
+def build_native_system_prompt(
+    name: str, role_blurb: str, skills=None, category: str = "", intent=None
+) -> str:
+    """Build the provider-native system prompt for this task category."""
+
+    base = (
+        pentest_native_prompt(name, intent=intent)
+        if category == "pentest"
+        else ctf_native_prompt(name, role_blurb)
+    )
     block = render_skills_block(skills or [], category)
-    return f"{prompt}\n\n{block}" if block else prompt
+    return f"{base}\n\n{block}" if block else base
 
 
 @dataclass
@@ -184,14 +195,20 @@ class MemberDeps:
     competition_recon_advance: Callable[[str, int], int] | None = None
     runtime: Any | None = None
     job_store: Any | None = None
-    on_fact: Callable[[str, str, str], None] | None = None
     on_message: Callable[[str, str, str, dict], dict] | None = None
     evidence_dir: Any | None = None
     on_state: Callable[[str], Any] | None = None
     skills: Any | None = None
+    # The Pentest macro intent this seat was dispatched under (None for CTF).
+    pentest_intent: str | None = None
+    # A four-phase worker owns its persistent state; legacy seats leave these None.
+    worker_service: Any | None = None
+    worker_slot: int | None = None
+    worker_id: int | None = None
+    worker_generation: int | None = None
 
 
-# ARTEX-style wrap-up: once the run budget is spent a Member gets a bounded
+# After the run budget is spent, a Member gets a bounded
 # number of final turns, and those turns may only record durable results.
 SETTLE_ACTIONS = frozenset({"conclude", "intent", "flag", "done"})
 
@@ -203,7 +220,7 @@ def settle_instruction(turns: int) -> str:
         "Your run budget is spent. This is the wrap-up phase, not new exploration: "
         "stop launching commands, scans and searches, and do not restate earlier attempts. "
         f"In your remaining {remaining} turn(s) record only what the evidence already proves: "
-        "conclude for a confirmed fact, intent for one concrete next direction, or flag for a real flag. "
+        "conclude for a confirmed result, declare_intent for one concrete next direction, or flag for a real flag. "
         "If none applies, stop calling tools and end the run."
     )
 
@@ -227,7 +244,3 @@ class DispatchResult:
     invalid_knowledge: list[str] | None = None
     observation: str | None = None
     process: dict[str, Any] | None = None
-
-
-class _IntentLeaseLost(RuntimeError):
-    """Abort the surrounding transaction when a member loses its fence."""

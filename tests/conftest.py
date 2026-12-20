@@ -4,39 +4,30 @@ import importlib.util
 import os
 import shutil
 import subprocess
-import time
 import uuid
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import pytest
-from alembic import command
-from alembic.config import Config
 
-POSTGRES_TEST_MODULES = {
-    "test_api.py",
-    "test_auth.py",
-    "test_blackboard.py",
-    "test_catalog.py",
-    "test_frontend.py",
-    "test_goal_intent_postgres.py",
-    "test_lifecycle.py",
-    "test_members.py",
-    "test_member_driver.py",
-    "test_memory.py",
-    "test_ops_agent.py",
-    "test_ops_stream.py",
-    "test_optional_startup.py",
-    "test_orchestration.py",
-    "test_platform.py",
-    "test_platform_verdict.py",
-    "test_ui_state.py",
-    "test_wp_live.py",
-    "test_wp_writer.py",
-}
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _default_start_mode_for_tests(request, monkeypatch):
+    """Existing suites describe the CTF/competition dispatch baseline.
+
+    In production START_MODE defaults to Pentest (per normalize_start_mode).
+    Pin the historical suite to ctf unless a test sets START_MODE itself.
+    The start-mode unit test must still observe the unprefixed environment.
+    """
+    if "test_start_mode" in getattr(request.module, "__name__", ""):
+        return
+    if "START_MODE" not in os.environ:
+        monkeypatch.setenv("START_MODE", "ctf")
 
 
 def _native_pg_ctl() -> str | None:
+    """Locate a usable pg_ctl for the pytest-postgresql managed cluster."""
     if importlib.util.find_spec("pytest_postgresql") is None:
         return None
     if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -47,7 +38,9 @@ def _native_pg_ctl() -> str | None:
     pg_config = shutil.which("pg_config")
     if pg_config:
         try:
-            result = subprocess.run([pg_config, "--bindir"], capture_output=True, text=True, timeout=5, check=True)
+            result = subprocess.run(
+                [pg_config, "--bindir"], capture_output=True, text=True, timeout=5, check=True
+            )
         except (subprocess.SubprocessError, OSError):
             return None
         executable = Path(result.stdout.strip()) / ("pg_ctl.exe" if os.name == "nt" else "pg_ctl")
@@ -60,11 +53,20 @@ NATIVE_PG_CTL = _native_pg_ctl()
 if NATIVE_PG_CTL:
     from pytest_postgresql.factories import postgresql_proc
 
-    ipc_postgresql_proc = postgresql_proc(executable=NATIVE_PG_CTL, host="127.0.0.1", port=None, user="postgres", dbname="ipc_test_native")
+    ipc_postgresql_proc = postgresql_proc(
+        executable=NATIVE_PG_CTL, host="127.0.0.1", port=None, user="postgres", dbname="ipc_test_native"
+    )
 
 
 @pytest.fixture(scope="session")
 def postgres_test_dsn(request):
+    """A PostgreSQL DSN for database-backed tests.
+
+    A configured IPC_TEST_DATABASE_URL always wins; otherwise a managed native
+    cluster is started once per session. Tests that need a database carry the
+    "postgres" marker, and the whole run fails collection with
+    --require-postgres when neither is available (see CI).
+    """
     configured = os.environ.get("IPC_TEST_DATABASE_URL", "").strip()
     if configured:
         yield configured
@@ -75,86 +77,128 @@ def postgres_test_dsn(request):
     from urllib.parse import quote
 
     password = f":{quote(process.password, safe='')}" if process.password else ""
-    dsn = f"postgresql://{quote(process.user, safe='')}{password}@{process.host}:{process.port}/{getattr(process, 'maintenance_dbname', 'postgres')}"
+    dsn = (
+        f"postgresql://{quote(process.user, safe='')}{password}@"
+        f"{process.host}:{process.port}/"
+        f"{getattr(process, 'maintenance_dbname', 'postgres')}"
+    )
     with pytest.MonkeyPatch.context() as environment:
         environment.setenv("IPC_TEST_DATABASE_URL", dsn)
         yield dsn
 
 
+@pytest.fixture(scope="session")
+def postgres_worker_schema(postgres_test_dsn):
+    """One migrated schema per worker, shared by all of its database tests.
+
+    Every database test used to create its own schema and replay all Alembic
+    migrations, which dominated the suite's runtime. The schema is migrated
+    once per worker instead; per-test isolation comes from reset_schema().
+    """
+    # Imported here, not at module scope: every worker imports this file even
+    # for database-free runs, and alembic/sqlalchemy are only needed by the
+    # handful of tests that carry the postgres marker.
+    from tests.support.postgres import (
+        create_schema,
+        drop_schema,
+        migrate,
+        schema_dsn,
+        table_names,
+    )
+
+    schema = "ipc_test_" + uuid.uuid4().hex[:12]
+    dsn = schema_dsn(postgres_test_dsn, schema)
+    create_schema(postgres_test_dsn, schema)
+    try:
+        migrate(dsn)
+        from backend.persistence.database import Database
+
+        Database(dsn, min_size=1, max_size=2).configure().close()
+        yield {
+            "base": postgres_test_dsn,
+            "dsn": dsn,
+            "schema": schema,
+            "tables": table_names(dsn),
+        }
+    finally:
+        drop_schema(postgres_test_dsn, schema)
+
+
 @pytest.fixture(autouse=True)
 def allow_local_sandbox(monkeypatch):
-    """Tests run without Docker, so they opt into the host-backed sandbox.
+    """Tests run without containers, so they opt into the host-backed sandbox.
 
-    Production refuses ``sandbox_backend: local`` unless this flag is set, which
+    Production refuses sandbox_backend: local unless this flag is set, which
     keeps solver commands inside the task container. See
-    tests/test_sandbox_containment.py for that guard.
+    tests/sandbox/test_command_guard.py for that guard.
     """
     monkeypatch.setenv("IPC_ALLOW_LOCAL_SANDBOX", "1")
     monkeypatch.delenv("IPC_ARTIFACT_ROOT", raising=False)
 
 
-def _docker_available() -> bool:
-    executable = shutil.which("docker")
-    if executable is None:
-        return False
-    try:
-        result = subprocess.run(
-            [executable, "info"], capture_output=True, text=True, timeout=15, check=False
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0
-
-
 def pytest_addoption(parser):
-    parser.addoption("--require-postgres", action="store_true", default=False,
-                     help="fail collection instead of skipping unavailable PostgreSQL integration tests")
-    parser.addoption("--require-docker", action="store_true", default=False,
-                     help="run Docker integration tests and require a working Docker engine")
+    parser.addoption(
+        "--require-postgres",
+        action="store_true",
+        default=False,
+        help="fail instead of skipping when PostgreSQL is unavailable",
+    )
 
 
 def pytest_collection_modifyitems(config, items) -> None:
+    has_database = (
+        bool(os.environ.get("IPC_TEST_DATABASE_URL", "").strip()) or NATIVE_PG_CTL is not None
+    )
+    if config.getoption("--require-postgres") and not has_database:
+        raise pytest.UsageError(
+            "PostgreSQL integration is required: set IPC_TEST_DATABASE_URL or install native PostgreSQL"
+        )
+    if has_database:
+        return
     unavailable = pytest.mark.skip(
         reason="install native PostgreSQL or set IPC_TEST_DATABASE_URL"
     )
-    has_database = bool(os.environ.get("IPC_TEST_DATABASE_URL", "").strip()) or NATIVE_PG_CTL is not None
-    has_docker = config.getoption("--require-docker") and _docker_available()
-    docker_opt_in = pytest.mark.skip(reason="pass --require-docker to run Docker integration tests")
     for item in items:
-        if item.get_closest_marker("docker"):
-            if not config.getoption("--require-docker"):
-                item.add_marker(docker_opt_in)
-            elif not has_docker:
-                raise pytest.UsageError("Docker integration is required: start the Docker engine")
-            continue
-        if (
-            Path(str(item.fspath)).name not in POSTGRES_TEST_MODULES
-            and item.get_closest_marker("postgres") is None
-        ):
-            continue
-        item.add_marker("postgres")
-        if not has_database:
-            if config.getoption("--require-postgres"):
-                raise pytest.UsageError("PostgreSQL integration is required: install native PostgreSQL or set IPC_TEST_DATABASE_URL")
+        if item.get_closest_marker("postgres") is not None:
             item.add_marker(unavailable)
 
 
 @pytest.fixture(autouse=True)
+def fast_password_hashing(monkeypatch):
+    """Keep the administrator KDF at test speed.
+
+    Production derives 600k PBKDF2 rounds per password; every client fixture
+    would pay that cost for a hash no test inspects. 100k is the floor the
+    loader itself accepts, so credentials still validate across instances and
+    login tests keep their real code path.
+    """
+    from backend.auth import manager as auth_manager
+
+    monkeypatch.setattr(auth_manager, "_PASSWORD_ITERATIONS", 100_000)
+
+
+@pytest.fixture(autouse=True)
 def isolated_postgres(request, monkeypatch):
+    """Give every database-backed test a clean, already-migrated schema.
+
+    The worker schema is created and migrated once (postgres_worker_schema);
+    this fixture empties its data before the test and closes any pool the test
+    opened, so a leak fails here instead of contaminating the next case.
+    """
     if request.node.get_closest_marker("postgres") is None:
         yield
         return
 
-    dsn = request.getfixturevalue("postgres_test_dsn")
+    from tests.support.postgres import assert_no_connections, reset_schema
 
-    schema = "test_" + uuid.uuid4().hex
-    _create_schema(dsn, schema)
-    isolated_dsn = _with_search_path(dsn, schema)
-    monkeypatch.setenv("IPC_DATABASE_URL", isolated_dsn)
+    postgres = request.getfixturevalue("postgres_worker_schema")
+    dsn = postgres["dsn"]
+    monkeypatch.setenv("IPC_DATABASE_URL", dsn)
     monkeypatch.setenv("IPC_DB_POOL_MIN", "1")
     monkeypatch.setenv("IPC_DB_POOL_MAX", "4")
 
     from backend.persistence.database import Database
+
     databases = []
     original_init = Database.__init__
 
@@ -163,57 +207,39 @@ def isolated_postgres(request, monkeypatch):
         databases.append(database)
 
     monkeypatch.setattr(Database, "__init__", tracked_init)
+    reset_schema(dsn, postgres["tables"])
     try:
-        config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-        config.attributes["ipc_database_url"] = isolated_dsn
-        command.upgrade(config, "head")
-        database = Database(isolated_dsn, min_size=1, max_size=4).configure()
-        database.close()
         yield
     finally:
         try:
             for database in databases:
                 database.close()
-            _assert_no_connections(dsn, schema)
+            # The check must come from a connection that is not itself tagged
+            # with the schema's application_name.
+            assert_no_connections(postgres["base"], postgres["schema"])
         finally:
-            _drop_schema(dsn, schema)
+            databases.clear()
 
 
-def _create_schema(dsn: str, schema: str) -> None:
-    import psycopg
-    from psycopg import sql
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    """Authenticated app client rooted in tmp_path with an all-mock config.
 
-    with psycopg.connect(dsn, autocommit=True) as connection:
-        connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    Tests that need an unauthenticated or specially bootstrapped app define
+    their own client fixture and shadow this one.
+    """
+    from fastapi.testclient import TestClient
 
+    from backend.server.app import create_app
+    from tests.support.auth import setup_test_auth
+    from tests.support.config import write_mock_config
 
-def _drop_schema(dsn: str, schema: str) -> None:
-    import psycopg
-    from psycopg import sql
-
-    with psycopg.connect(dsn, autocommit=True) as connection:
-        connection.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
-        assert connection.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (schema,)).fetchone() is None
-
-
-def _assert_no_connections(dsn: str, schema: str) -> None:
-    import psycopg
-
-    with psycopg.connect(dsn, autocommit=True) as connection:
-        until = time.monotonic() + 2
-        while True:
-            remaining = connection.execute(
-                "SELECT pid,state FROM pg_stat_activity WHERE application_name=%s", (schema,),
-            ).fetchall()
-            if not remaining or time.monotonic() >= until:
-                break
-            time.sleep(0.05)
-    assert not remaining, f"test schema {schema} retained connections after pool teardown: {remaining}"
-
-
-def _with_search_path(dsn: str, schema: str) -> str:
-    parts = urlsplit(dsn)
-    query = dict(parse_qsl(parts.query, keep_blank_values=True))
-    query["options"] = f"-csearch_path={schema}"
-    query["application_name"] = schema
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+    config_dir = write_mock_config(tmp_path / "config")
+    monkeypatch.setenv("IPC_ROOT", str(tmp_path))
+    app = create_app(root=tmp_path)
+    with TestClient(app) as test_client:
+        setup_test_auth(test_client)
+        state = test_client.app.state.ipc
+        state.config_dir = config_dir
+        state.reload_config()
+        yield test_client

@@ -27,6 +27,7 @@ OBS_FINDING_REJECTED = "finding_rejected"
 OBS_MEMBER_CLAIM = "member_claim"
 OBS_WORK_PROPOSAL = "work_proposal"
 OBS_OPERATOR_VERDICT = "operator_verdict"
+OBS_OPERATOR_HINT = "operator_hint"
 OBS_CONTRACT_REVISED = "contract_revised"
 OBS_RUN_STARTED = "run_started"
 OBS_RUN_RESULT = "run_result"
@@ -42,8 +43,7 @@ WORK_CLAIMED = "claimed"
 WORK_DONE = "done"
 WORK_DROPPED = "dropped"
 
-ENGINE_LEGACY = "legacy"
-ENGINE_FOUNDATION = "foundation"
+TASK_ENGINE = "foundation"
 
 
 @dataclass(frozen=True)

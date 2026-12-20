@@ -13,7 +13,14 @@ def safe_stem(name: str, fallback: str = "file", max_length: int = 120) -> str:
     cleaned = cleaned.strip().rstrip(".")
     if len(cleaned) > max_length:
         cleaned = cleaned[:max_length].strip().rstrip(".")
-    return cleaned or fallback
+    # Leave room for a unique suffix, extension and atomic-write staging name.
+    stem = (cleaned or fallback).encode("utf-8")[:180].decode("utf-8", "ignore").rstrip(" .") or "file"
+    head = stem.split(".", 1)[0].rstrip().upper()
+    if head in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or (
+        len(head) == 4 and head[:3] in {"COM", "LPT"} and head[-1] in "123456789¹²³"
+    ):
+        return "_" + stem
+    return stem
 
 
 def numbered_filename(

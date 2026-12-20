@@ -5,10 +5,10 @@ from __future__ import annotations
 from backend.foundation import store
 from backend.foundation.contracts import work_question
 from backend.foundation.evaluator import aggregate, evaluate, open_required_items
-from backend.foundation.models import SUPPORTED
+from backend.foundation.models import SUPPORTED, TASK_ENGINE
 
 
-def recompute(conn, project_id: str) -> dict:
+def _snapshot(conn, project_id: str) -> dict:
     contract, items = store.current_contract(conn, project_id)
     if contract is None:
         return {
@@ -21,9 +21,7 @@ def recompute(conn, project_id: str) -> dict:
         }
     observations = store.observations(conn, project_id)
     judgments = evaluate(contract, items, observations)
-    store.save_judgments(conn, project_id, judgments, contract_version=contract.version)
     verdict = aggregate(items, judgments)
-    store.set_verdict(conn, project_id, verdict)
     return {
         "contract": contract,
         "items": items,
@@ -32,6 +30,18 @@ def recompute(conn, project_id: str) -> dict:
         "supported": [j.item_key for j in judgments if j.result == SUPPORTED],
         "open": open_required_items(items, judgments),
     }
+
+
+def recompute(conn, project_id: str) -> dict:
+    state = _snapshot(conn, project_id)
+    if state["contract"] is not None:
+        store.save_judgments(
+            conn, project_id, state["judgments"], contract_version=state["contract"].version
+        )
+        store.set_verdict(
+            conn, project_id, state["verdict"], contract_version=state["contract"].version
+        )
+    return state
 
 
 def ensure_work(conn, project_id: str, state: dict | None = None) -> list[int]:
@@ -69,13 +79,13 @@ def close_ready(conn, project_id: str) -> bool:
     return state["verdict"] == SUPPORTED
 
 
-def summary(conn, project_id: str) -> dict:
-    state = recompute(conn, project_id)
+def summary(conn, project_id: str, *, read_only: bool = False) -> dict:
+    state = _snapshot(conn, project_id) if read_only else recompute(conn, project_id)
     contract = state["contract"]
     from backend.foundation.context import item_description
 
     return {
-        "engine": store.engine(conn, project_id),
+        "engine": TASK_ENGINE,
         "verdict": state["verdict"],
         "version": contract.version if contract else None,
         "policy": contract.policy if contract else None,
@@ -96,5 +106,17 @@ def summary(conn, project_id: str) -> dict:
             }
             for item in state["items"]
         ],
-        "work": store.counts(conn, project_id),
+        "work": [
+            {
+                "id": int(work.id),
+                "item": work.item_key,
+                "kind": work.kind,
+                "status": work.status,
+                "question": work.question,
+                "member": work.member,
+                "attempts": work.attempts,
+            }
+            for work in store.work_rows(conn, project_id)
+        ],
+        "work_counts": store.counts(conn, project_id),
     }

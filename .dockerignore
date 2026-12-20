@@ -1,4 +1,10 @@
 .git
+sdk/target
+sdk/dist
+sdk/**/.venv
+sdk/**/*.pyd
+sdk/**/*.so
+sdk/docs/
 # Unanchored so nested caches are excluded too. A bare "__pycache__" only
 # matches the repository root, which let bytecode for deleted modules (a stale
 # claude_runner.pyc, for one) ride into the image alongside the real sources.
@@ -23,3 +29,5 @@ memory/
 exports/
 ipc_check.js
 log.txt
+TestLog_backup/
+experi/

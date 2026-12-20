@@ -9,10 +9,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from backend.blackboard.ids import utcnow
 from backend.foundation.models import (
-    ENGINE_FOUNDATION,
-    ENGINE_LEGACY,
     WORK_DONE,
     WORK_OPEN,
     Contract,
@@ -21,6 +18,7 @@ from backend.foundation.models import (
     Observation,
     Work,
 )
+from backend.projects.ids import utcnow
 
 
 def _json(value: Any, default: Any):
@@ -94,17 +92,12 @@ def _work(row: dict) -> Work:
     )
 
 
-def engine(conn, project_id: str) -> str:
-    row = conn.execute("SELECT engine FROM projects WHERE id = %s", (project_id,)).fetchone()
-    return (row or {}).get("engine") or ENGINE_LEGACY
+def _mirror(conn, project_id: str) -> None:
+    """Project this project's work rows into the SDK shadow ledger."""
 
+    from backend.foundation import shadow
 
-def set_engine(conn, project_id: str, value: str) -> None:
-    conn.execute("UPDATE projects SET engine = %s WHERE id = %s", (value, project_id))
-
-
-def is_foundation(conn, project_id: str) -> bool:
-    return engine(conn, project_id) == ENGINE_FOUNDATION
+    shadow.mirror(conn, project_id)
 
 
 def create_contract(
@@ -167,7 +160,6 @@ def create_contract(
                 now,
             ),
         )
-    set_engine(conn, project_id, ENGINE_FOUNDATION)
     return Contract(
         project_id=project_id,
         version=version,
@@ -280,7 +272,28 @@ def record(
             key,
         ),
     ).fetchone()
-    return int(row["id"]) if row else None
+    result = int(row["id"]) if row else None
+    if result is not None:
+        from backend.workers.attribution import link_observation
+
+        link_observation(conn, project_id, result)
+        from backend.foundation import shadow
+
+        shadow.mirror_observation(
+            project_id,
+            key,
+            kind,
+            {
+                "source_kind": source_kind,
+                "source_ref": source_ref,
+                "item_key": item_key,
+                "condition": condition or {},
+                "artifact_ref": artifact_ref,
+                "digest": digest,
+                "payload": data,
+            },
+        )
+    return result
 
 
 def observations(conn, project_id: str, *, item_key: str | None = None, after: int = 0, limit: int | None = None) -> list[Observation]:
@@ -296,14 +309,26 @@ def observations(conn, project_id: str, *, item_key: str | None = None, after: i
     return [_observation(row) for row in conn.execute(statement, tuple(params)).fetchall()]
 
 
-def save_judgments(conn, project_id: str, judgments: list[Judgment], *, contract_version: int = 0) -> None:
+def save_judgments(conn, project_id: str, judgments: list[Judgment], *, contract_version: int) -> None:
+    """Persist one evaluation, ignoring any result computed for an older contract.
+
+    Both halves are version-guarded: an older computation can neither overwrite
+    a newer judgment (the ``ON CONFLICT`` predicate) nor insert a judgment the
+    current contract does not own (the ``WHERE`` on the INSERT).
+    """
+
     now = utcnow()
     for judgment in judgments:
         conn.execute(
             """
             INSERT INTO foundation_judgments (
                 project_id, item_key, contract_version, result, refs, gaps, watermark, evaluated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ) SELECT %s, %s, %s, %s, %s, %s, %s, %s
+            WHERE %s >= (
+                SELECT COALESCE(max(version), 0)
+                FROM foundation_contracts
+                WHERE project_id = %s
+            )
             ON CONFLICT (project_id, item_key) DO UPDATE SET
                 contract_version = EXCLUDED.contract_version,
                 result = EXCLUDED.result,
@@ -311,6 +336,7 @@ def save_judgments(conn, project_id: str, judgments: list[Judgment], *, contract
                 gaps = EXCLUDED.gaps,
                 watermark = EXCLUDED.watermark,
                 evaluated_at = EXCLUDED.evaluated_at
+            WHERE foundation_judgments.contract_version <= EXCLUDED.contract_version
             """,
             (
                 project_id,
@@ -321,8 +347,13 @@ def save_judgments(conn, project_id: str, judgments: list[Judgment], *, contract
                 _json(list(judgment.gaps), []),
                 int(judgment.watermark),
                 now,
+                contract_version,
+                project_id,
             ),
         )
+    from backend.foundation import shadow
+
+    shadow.mirror_judgments(project_id, judgments)
 
 
 def judgments(conn, project_id: str) -> list[Judgment]:
@@ -342,13 +373,47 @@ def judgments(conn, project_id: str) -> list[Judgment]:
     ]
 
 
-def set_verdict(conn, project_id: str, value: str | None) -> None:
-    conn.execute("UPDATE projects SET verdict = %s WHERE id = %s", (value, project_id))
+def set_verdict(
+    conn, project_id: str, value: str | None, *, contract_version: int | None = None
+) -> None:
+    """Persist the project verdict.
+
+    When ``contract_version`` is given the write only lands while that contract
+    is still the current one, so a computation that finished after a newer
+    contract was committed cannot publish a stale conclusion.
+    """
+
+    if contract_version is None:
+        conn.execute("UPDATE projects SET verdict = %s WHERE id = %s", (value, project_id))
+        return
+    conn.execute(
+        """
+        UPDATE projects SET verdict = %s
+        WHERE id = %s
+          AND %s >= (
+              SELECT COALESCE(max(version), 0)
+              FROM foundation_contracts
+              WHERE project_id = %s
+          )
+        """,
+        (value, project_id, contract_version, project_id),
+    )
 
 
 def verdict(conn, project_id: str) -> str | None:
     row = conn.execute("SELECT verdict FROM projects WHERE id = %s", (project_id,)).fetchone()
     return (row or {}).get("verdict")
+
+
+def release_all_work(conn, project_id: str) -> int:
+    """Return every claimed work unit to the open pool (project stop)."""
+
+    return conn.execute(
+        "UPDATE foundation_work SET status = 'open', member = NULL, lease_owner = NULL, "
+        "lease_token = NULL, lease_expires_at = NULL, updated_at = %s "
+        "WHERE project_id = %s AND status = 'claimed'",
+        (utcnow(), project_id),
+    ).rowcount
 
 
 def ensure_work(
@@ -372,7 +437,9 @@ def ensure_work(
         """,
         (project_id, item_key, kind, question, _json(delivery, {}), _json(budget, {}), now, now),
     ).fetchone()
-    return int(row["id"]) if row else None
+    result = int(row["id"]) if row else None
+    _mirror(conn, project_id)
+    return result
 
 
 def work_row(conn, project_id: str, work_id) -> Work | None:
@@ -381,6 +448,26 @@ def work_row(conn, project_id: str, work_id) -> Work | None:
         (project_id, int(work_id)),
     ).fetchone()
     return _work(row) if row else None
+
+
+def work_for_item(conn, project_id: str, item_key: str) -> Work | None:
+    """Latest foundation work mirror for a planner/pentest work item key."""
+
+    row = conn.execute(
+        """SELECT * FROM foundation_work
+           WHERE project_id = %s AND item_key = %s
+           ORDER BY id DESC LIMIT 1""",
+        (project_id, str(item_key)),
+    ).fetchone()
+    return _work(row) if row else None
+
+
+def work_rows(conn, project_id: str) -> list[Work]:
+    rows = conn.execute(
+        "SELECT * FROM foundation_work WHERE project_id = %s ORDER BY id",
+        (project_id,),
+    ).fetchall()
+    return [_work(row) for row in rows]
 
 
 def open_work(conn, project_id: str) -> list[Work]:
@@ -425,6 +512,7 @@ def claim_work(conn, project_id: str, work_id, member: str, *, lease_owner: str,
         """,
         (member, lease_owner, token, max(1, int(timeout)), project_id, int(work_id)),
     ).fetchone()
+    _mirror(conn, project_id)
     return token if row else None
 
 
@@ -480,6 +568,7 @@ def finish_work(conn, project_id: str, work_id, *, status: str = WORK_DONE, forc
         statement += " AND lease_token = %s"
         params.append(lease_token)
     row = conn.execute(statement + " RETURNING id", tuple(params)).fetchone()
+    _mirror(conn, project_id)
     return row is not None
 
 

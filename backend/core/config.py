@@ -9,6 +9,9 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.core.start_mode import normalize_start_mode
+from backend.core.yaml_util import load_yaml
+
 CATEGORIES: tuple[str, ...] = (
     "pwn", "reverse", "crypto", "web", "misc", "ai", "osint", "pentest", "web+pwn",
 )
@@ -78,8 +81,6 @@ class RuntimeConfig(BaseModel):
     interval: int = Field(default=2, gt=0)
     intent_timeout: int = Field(default=30, ge=5)
     reason_timeout: int = Field(default=30, ge=5)
-    foundation_enabled: bool = True
-    foundation_member_agents: int = Field(default=1, ge=1, le=2)
     max_members_per_challenge: int = Field(default=3, gt=0)
     sandbox_backend: Literal["local", "docker"] = "docker"
     sandbox_backend_forced: bool = False
@@ -94,7 +95,7 @@ class RuntimeConfig(BaseModel):
     rotate_after_compactions_without_progress: int = Field(default=2, ge=0)
     keep_recent_messages: int = Field(default=8, ge=2, le=64)
     max_turns: int = Field(default=0, ge=0)
-    # ARTEX-style wrap-up: after max_turns is reached a Member gets this many
+    # After max_turns is reached a Member gets this many
     # final turns to record a proven fact, intent or flag before the run is
     # reported as exhausted. 0 disables the wrap-up entirely.
     member_settle_turns: int = Field(default=2, ge=0, le=10)
@@ -105,18 +106,18 @@ class RuntimeConfig(BaseModel):
     context_bytes: int = Field(default=1_000_000, ge=16384, le=16_000_000)
     compaction_timeout: int = Field(default=30, ge=1, le=120)
     compaction_max_output_tokens: int = Field(default=2048, ge=256, le=8192)
-    diamond_pentest_mode: bool = Field(default=False)
-    diamond_actions_per_tick: int = Field(default=2, ge=1, le=8)
-    ladder_help_minutes: int = Field(default=10, ge=1, le=600)
-    ladder_upgrade_minutes: int = Field(default=25, ge=1, le=600)
-    ladder_park_minutes: int = Field(default=40, ge=1, le=1440)
-    # Pentest planning is LLM-driven: Diamond merges ARTEX's planner and goals
-    # roles. A project never seats more than this many Members, plan rounds are
-    # rate-limited to one per interval and woken at least once per heartbeat.
     max_members_per_project: int = Field(default=3, gt=0, le=10)
-    diamond_plan_min_interval: int = Field(default=30, ge=0, le=3600)
-    diamond_plan_heartbeat_seconds: int = Field(default=600, ge=60, le=86400)
-    diamond_plan_timeout: int = Field(default=90, ge=5, le=600)
+    worker_capacity: int = Field(default=3, ge=1, le=10)
+    worker_stall_seconds: int = Field(default=1800, ge=1, le=86400)
+    worker_stall_turns: int = Field(default=6, ge=1, le=1000)
+    worker_stall_cooldown_seconds: int = Field(default=1800, ge=0, le=86400)
+    worker_stall_episodes: int = Field(default=3, ge=1, le=100)
+    worker_work_lease_seconds: int = Field(default=1800, ge=30, le=86400)
+    worker_advisor_lease_seconds: int = Field(default=300, ge=10, le=3600)
+    worker_advisor_retry_seconds: int = Field(default=15, ge=0, le=3600)
+    # Diamond has its own read-only checkpoint and compacts at its own ratio.
+    diamond_compaction_trigger_ratio: float = Field(default=0.60, gt=0.0, le=0.95)
+    diamond_context_window_tokens: int = Field(default=0, ge=0)
     # Scheduling fairness. aging_fix switches the queue from the positional
     # (parked_rank first) ordering to the cooling -> starvation -> value one.
     scheduler_aging_fix_enabled: bool = Field(default=True)
@@ -133,7 +134,7 @@ class RuntimeConfig(BaseModel):
     # window or the competition end, never a local constant that stops early.
     run_deadline_guard_minutes: int = Field(default=0, ge=0, le=10080)
     state_write_ratio: float = Field(default=0.85, gt=0.0, le=0.99)
-    # Park lifecycle (plan IV). A parked project is terminal in
+    # A parked project is terminal in
     # projects.status until the scheduler explicitly re-dispatches it; the
     # reaper reclaims a running project whose seats have been gone this long.
     # The floor is 5 minutes: one turn p90 is 58s and the longest observed
@@ -141,11 +142,11 @@ class RuntimeConfig(BaseModel):
     reap_idle_minutes: int = Field(default=15, ge=5, le=1440)
     park_settle_seconds: int = Field(default=30, ge=5, le=600)
     park_join_timeout_seconds: int = Field(default=30, ge=1, le=300)
-    # Drain-then-finish (plan V): after the run gate closes, stop every owned
+    # Drain-then-finish: after the run gate closes, stop every owned
     # instance concurrently and write run.drain_summary before run.finished.
     run_drain_budget_seconds: int = Field(default=300, ge=0, le=1800)
     run_drain_concurrency: int = Field(default=10, ge=1, le=32)
-    # Dispatch-time fact injection (plan VI). Facts are pushed to a member
+    # Dispatch-time fact injection. Facts are pushed to a member
     # and never queried: the first dispatch carries a snapshot capped in
     # characters and items, and every later turn a small [facts] delta.
     facts_inject_budget_chars: int = Field(default=2000, ge=200, le=20000)
@@ -154,6 +155,10 @@ class RuntimeConfig(BaseModel):
     facts_delta_max_chars: int = Field(default=300, ge=80, le=4000)
     graph_idle_empty_plans: int = Field(default=6, ge=0, le=50)
     graph_idle_job_progress_seconds: int = Field(default=300, ge=0, le=3600)
+    # Empty turns and hangs rotate a seat; slow progress asks for a new direction before graph_idle.
+    no_progress_nudge_plans: int = Field(default=3, ge=0, le=50)
+    empty_turn_limit: int = Field(default=5, ge=0, le=50)
+    hang_streak_limit: int = Field(default=2, ge=0, le=50)
     plan_ledger_max_items: int = Field(default=8, ge=1, le=8)
     plan_ledger_budget_chars: int = Field(default=800, ge=80, le=8000)
     plan_bind_refresh_misses: int = Field(default=3, ge=1, le=20)
@@ -163,14 +168,26 @@ class RuntimeConfig(BaseModel):
     memory_recall_limit: int = Field(default=3, ge=1, le=8)
     memory_recall_item_chars: int = Field(default=120, ge=20, le=400)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_retired_planner_keys(cls, data):
+        if isinstance(data, dict):
+            retired = sorted(set(data) & {
+                "diamond_pentest_mode", "diamond_actions_per_tick",
+                "ladder_help_minutes", "ladder_upgrade_minutes", "ladder_park_minutes",
+                "diamond_plan_min_interval", "diamond_plan_heartbeat_seconds",
+                "diamond_plan_timeout", "pattern_enabled", "pattern_min_dwell_rounds",
+                "feedback_ledger_enabled", "feedback_budget_chars",
+            })
+            if retired:
+                raise ValueError(
+                    "retired central pentest planner settings: " + ", ".join(retired)
+                    + "; remove them and use the worker loop settings"
+                )
+        return data
+
     @model_validator(mode="after")
     def _check_ladder_order(self) -> RuntimeConfig:
-        ladder = (self.ladder_help_minutes, self.ladder_upgrade_minutes, self.ladder_park_minutes)
-        if not ladder[0] < ladder[1] < ladder[2]:
-            raise ValueError(
-                "ladder thresholds must increase: help < upgrade < park "
-                f"(got {ladder[0]} / {ladder[1]} / {ladder[2]})"
-            )
         if self.state_write_ratio <= self.compaction_trigger_ratio:
             raise ValueError(
                 "state_write_ratio must be above compaction_trigger_ratio so STATE is "
@@ -322,7 +339,7 @@ class AppConfig(BaseModel):
 def _load_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return load_yaml(path.read_text(encoding="utf-8")) or {}
 
 
 def _apply_models_defaults(cfg: AppConfig, models: dict[str, Any]) -> None:
@@ -346,6 +363,7 @@ def _apply_models_defaults(cfg: AppConfig, models: dict[str, Any]) -> None:
 
 _LEGACY_LIMIT_KEYS = ("total_memory_gb", "total_disk_gb", "per_agent_memory_gb")
 _LEGACY_RUNTIME_KEYS = (
+    "member_agents",
     "browser_event_limit",
     "browser_console_limit",
     "browser_error_limit",
@@ -386,17 +404,20 @@ def _strip_legacy_limits(limits: dict[str, Any]) -> dict[str, Any]:
 
 
 def _strip_legacy_runtime(runtime: dict[str, Any]) -> dict[str, Any]:
-    """Drop settings retired with the browser MCP.
+    """Drop retired settings while keeping older config files loadable.
 
-    Older deployments still have these keys in config.yaml. RuntimeConfig
-    forbids extras, so silently dropping them keeps upgrades from failing at
-    startup while ensuring they are not saved back by the next write.
+    Older deployments still have these keys in config.yaml (including the
+    former separate member_agents cap, now unified under
+    max_members_per_project). RuntimeConfig forbids extras, so silently
+    dropping them keeps upgrades from failing at startup while ensuring they
+    are not saved back by the next write.
     """
     return {k: v for k, v in runtime.items() if k not in _LEGACY_RUNTIME_KEYS}
 
 
 def load_config(config_dir: Path | None = None) -> AppConfig:
     """Load and merge config.yaml + models.yaml + limits.yaml."""
+    normalize_start_mode()  # fail fast on an invalid deployment mode
     base = config_dir or CONFIG_DIR
     raw = _load_yaml(base / "config.yaml")
     limits = _load_yaml(base / "limits.yaml")

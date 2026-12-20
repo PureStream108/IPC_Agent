@@ -46,4 +46,17 @@ def close(connection, project_id: str) -> dict:
             (project_id,),
         )
     enqueue_postprocess(connection, project_id)
+    flag = str(row["flag"] or "").strip()
+    if contract.policy != "goals" and flag:
+        from backend.projects.store import add_broadcast
+
+        title_row = connection.execute(
+            "SELECT title FROM projects WHERE id = %s", (project_id,)
+        ).fetchone()
+        add_broadcast(
+            connection,
+            project_id,
+            str((title_row or {}).get("title") or project_id),
+            flag,
+        )
     return {"closed": True, "verdict": verdict, "policy": contract.policy, "flag": row["flag"]}

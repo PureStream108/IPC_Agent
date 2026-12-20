@@ -225,12 +225,20 @@ def aggregate(items: list[Item], judgments: list[Judgment]) -> str:
 
 
 def supported_items(items: list[Item], judgments: list[Judgment]) -> list[str]:
+    """Keys of required items backed by an explicit SUPPORTED judgment.
+
+    A missing judgment is an open gap, never support: this helper and
+    ``open_required_items`` must agree so the same item cannot be queued for
+    work and reported as proven at the same time.
+    """
+
     by_key = {judgment.item_key: judgment for judgment in judgments}
-    return [
-        item.key
-        for item in items
-        if item.required and (by_key.get(item.key) is None or by_key[item.key].result == SUPPORTED)
-    ]
+    supported: list[str] = []
+    for item in items:
+        judgment = by_key.get(item.key)
+        if item.required and judgment is not None and judgment.result == SUPPORTED:
+            supported.append(item.key)
+    return supported
 
 
 def open_required_items(items: list[Item], judgments: list[Judgment]) -> list[Item]:

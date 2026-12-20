@@ -1,12 +1,12 @@
 """Copy the sources the hosted TSecBench image needs into a build context.
 
-The hosted image (see IPC_TsecBench/Dockerfile.hosted) is built from a separate
-directory so the 3 GB upload never sees tests, data or git history. This script
+The hosted image's Dockerfile.hosted lives in a separate bundle directory so
+the 3 GB upload never sees tests, data or git history. This script
 keeps that directory honest: it mirrors the source tree, removes files that no
 longer exist upstream, and refuses to carry a live backend/config/config.yaml
 because that file holds real API keys.
 
-    python scripts/sync_tsecbench_bundle.py D:/Desktop/Codex/IPC_CTFAgent/IPC_TsecBench
+    python scripts/sync_tsecbench_bundle.py <path/to/IPC_TsecBench>
     python scripts/sync_tsecbench_bundle.py <target> --check   # drift only
 
 --check exits 1 when the target differs from the source, which is what a build

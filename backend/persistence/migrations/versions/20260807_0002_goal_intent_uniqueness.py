@@ -235,7 +235,17 @@ def _reports_table_present() -> bool:
     return bool(scalar)
 
 
+def _intents_table_present() -> bool:
+    """A fresh install no longer creates the blackboard, so this revision is a no-op there."""
+
+    bind = op.get_bind()
+    scalar = bind.execute(sa.text("SELECT to_regclass('public.intents') IS NOT NULL")).scalar()
+    return bool(scalar)
+
+
 def upgrade() -> None:
+    if not _intents_table_present():
+        return
     report_ids = REPORT_IDS_QUERY if _reports_table_present() else "NULL"
     for statement in GOAL_INTENT_UNIQUENESS_UPGRADE_STATEMENTS:
         if statement is UPDATE_REPORTS_KNOWLEDGE and report_ids == "NULL":

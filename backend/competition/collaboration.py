@@ -34,9 +34,9 @@ def participants(conn, project_id: str) -> list[dict]:
            JOIN agent_sessions s ON s.id=m.session_id AND s.state='active'
            JOIN agent_session_writers w ON w.session_id=m.session_id AND w.owner=m.owner
              AND w.epoch=m.writer_epoch AND w.lease_expires_at>now()
-           JOIN intents i ON i.project_id=m.project_id AND i.id=m.intent_id
-             AND i.worker=m.member AND i.lease_owner=m.owner AND i.lease_token=m.lease_token
-             AND i.lease_expires_at>now() AND i.to_fact_id IS NULL AND i.concluded_at IS NULL
+           JOIN foundation_work fw ON fw.project_id=m.project_id AND fw.id::text=m.intent_id
+             AND fw.member=m.member AND fw.lease_owner=m.owner AND fw.lease_token=m.lease_token
+             AND fw.lease_expires_at>now() AND fw.status='claimed'
            JOIN projects p ON p.id=m.project_id AND p.status IN ('created','running')
              AND p.runtime_phase<>'parked'
            WHERE m.project_id=%s""",
@@ -92,7 +92,7 @@ def publish_to_project(
         None,
     )
     if source is not None and sender is None:
-        raise ValueError("sender session or intent lease is not active")
+        raise ValueError("sender session or work lease is not active")
     receipts = []
     for target in sorted(live, key=lambda item: item["session_id"]):
         if (

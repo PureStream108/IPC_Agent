@@ -7,8 +7,10 @@ from typing import Any
 
 from backend.agent.runtime import AgentRuntime
 from backend.agent.session import SessionConflict, SessionNeedsRebuild
-from backend.competition.conversation import ConversationAdapter
+# Member turns run on the SDK adapter; the name stays patchable for tests.
+from backend.ops.sdk_adapter import SdkConversationAdapter as ConversationAdapter
 from backend.competition.runtime import SessionRunner
+from backend.competition.stall_guard import is_empty_turn
 from backend.competition.store import CompetitionConflict
 from backend.core.ipc import FlagConflictError
 from backend.mcp.mcp_client import MCPRegistrySession
@@ -26,6 +28,13 @@ from backend.members.member_tools import (
     is_terminal,
     tools_for_category,
 )
+from backend.workers.instructions import WORKER_TURN_PREFIX
+
+WORKER_SETTLE_ACTIONS = frozenset({
+    "worker_state_transition", "worker_state_focus", "worker_state_status",
+    "worker_attempt_record", "worker_brief_decide", "worker_work_release",
+    "worker_work_heartbeat",
+})
 
 
 class NativeExecutionMixin:
@@ -128,7 +137,11 @@ class NativeExecutionMixin:
         settle_turns = max(0, int(getattr(runtime_config, "member_settle_turns", 0) or 0))
         kwargs = {
             "system": build_native_system_prompt(
-                self.name, self.role_blurb, skills, category
+                self.name,
+                self.role_blurb,
+                skills,
+                category,
+                getattr(self.deps, "pentest_intent", None),
             ),
             "tools": tools,
             "cancel": self._stop,
@@ -183,6 +196,8 @@ class NativeExecutionMixin:
     def _state_writer(self):
         """T2 handoff: refresh the project's STATE document on demand."""
 
+        if getattr(self.deps, "worker_slot", None) is not None:
+            return None
         callback = getattr(self.deps, "on_state", None)
         if not callable(callback):
             return None
@@ -214,6 +229,33 @@ class NativeExecutionMixin:
         except (TypeError, ValueError):
             return 0
 
+    async def _solve_with_mcp(
+        self,
+        project_id: str,
+        intent_id: str,
+        category: str,
+        is_initial: bool,
+        mcp_session: MCPRegistrySession,
+    ) -> SolveResult:
+        """Restore this attempt's checkpoint and drive the provider-native session."""
+
+        self._restore_progress(project_id, intent_id)
+        self.deps.logger.project(
+            "member_start",
+            project_id,
+            member=self.name,
+            intent=intent_id,
+            initial=is_initial,
+            restored_observations=len(self.observations),
+        )
+        return await self._solve_with_native_session(
+            project_id,
+            intent_id,
+            category,
+            is_initial,
+            mcp_session,
+        )
+
     async def _solve_with_native_session(
         self,
         project_id: str,
@@ -224,16 +266,16 @@ class NativeExecutionMixin:
     ) -> SolveResult:
         """Drive a real provider tool-call stream through the durable runner.
 
-        The legacy graph dispatcher remains the side-effect implementation. A
-        provider-native call is translated into the same ``MemberAction`` and
-        passes through the same lease/flag/WP transactions, so changing the
-        conversation surface cannot bypass existing fencing rules.
+        A provider-native call is translated into a ``MemberAction`` and passes
+        through the same lease/flag/finish transactions, so the conversation
+        surface cannot bypass the work fence.
         """
         if not self._claim(project_id, intent_id):
             self.deps.logger.project(
                 "intent_claim_lost", project_id, member=self.name, intent=intent_id
             )
             return SolveResult(status="stalled", steps=0, error="intent lease unavailable")
+        worker_mode = getattr(self.deps, "worker_slot", None) is not None
         await asyncio.to_thread(self._seed_tool_inventory, project_id)
         await asyncio.to_thread(self._prime_tool_context, project_id, intent_id, category)
         state: dict[str, Any] = {
@@ -247,7 +289,7 @@ class NativeExecutionMixin:
         tool = self._native_action_tool()
         try:
             runner = self._make_native_runner(
-                tools_for_category(category),
+                tools_for_category(category, worker=worker_mode),
                 project_id,
                 intent_id,
                 category=category,
@@ -289,6 +331,7 @@ class NativeExecutionMixin:
                 if (
                     getattr(runner, "settling", False)
                     and action.kind not in SETTLE_ACTIONS
+                    and not (worker_mode and action.kind in WORKER_SETTLE_ACTIONS)
                 ):
                     # Wrap-up turns record results; they do not explore.
                     return {
@@ -421,7 +464,13 @@ class NativeExecutionMixin:
             # The native system prompt already carries the skill catalogue;
             # keep the initial context JSON from repeating it.
             context.pop("skills", None)
-            if is_initial:
+            if worker_mode:
+                initial = (
+                    WORKER_TURN_PREFIX.format(slot=getattr(self.deps, "worker_slot", 0))
+                    + "\n"
+                    + json.dumps(context, ensure_ascii=False)
+                )
+            elif is_initial:
                 initial = (
                     f"Begin the {category} challenge for intent {intent_id}. "
                     "Persist useful evidence and choose the next action.\n"
@@ -510,7 +559,7 @@ class NativeExecutionMixin:
                 status="stalled", steps=state["steps"], error=state["error"],
             )
         if native_result.status == "turn_budget":
-            # ARTEX semantics: the run budget is exhausted, not completed.
+            # The run budget is exhausted, not completed.
             # Whatever the wrap-up managed to record is already on the board.
             self._release(project_id, intent_id)
             self.deps.logger.project(
@@ -535,9 +584,10 @@ class NativeExecutionMixin:
             getattr(native_result, "settled", False)
             and not state["graph_actions"]
             and status == "done"
+            and not worker_mode
         ):
             # A wrap-up that produced nothing is a spent budget, not a
-            # conclusion: never fabricate a fact out of it.
+            # conclusion: never fabricate a claim out of it.
             self._release(project_id, intent_id)
             self.deps.logger.project(
                 "member_task_exhausted", project_id, member=self.name,
@@ -550,7 +600,25 @@ class NativeExecutionMixin:
                 error="run budget exhausted",
                 error_kind="turn_budget",
             )
-        if status == "done" and not state["graph_actions"]:
+        if is_empty_turn(
+            status=native_result.status,
+            steps=state["steps"],
+            text=native_result.text,
+            graph_actions=state["graph_actions"],
+        ) and not worker_mode:
+            self._release(project_id, intent_id)
+            self.deps.logger.project(
+                "member_empty_turn", project_id, member=self.name,
+                intent=intent_id, steps=0,
+                text_len=len((native_result.text or "").strip()),
+                runtime="provider-native",
+            )
+            return SolveResult(
+                status="stalled", steps=0,
+                error="empty turn: no tool action and minimal text (idle)",
+                retryable=True, error_kind="empty_turn",
+            )
+        if status == "done" and not state["graph_actions"] and not worker_mode:
             self._conclude_with_description(
                 project_id,
                 intent_id,

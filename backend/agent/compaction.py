@@ -4,6 +4,8 @@ import json
 import logging
 from typing import Any
 
+from backend.agent.tool_pairs import declared_calls, is_tool_result, result_call_ids
+
 _recovery_logger = logging.getLogger(__name__)
 
 SUMMARY_SCHEMA_HINT = {
@@ -182,25 +184,22 @@ def _balanced_tail(
 def _is_orphaned_tool_result(
     message: dict[str, Any], tail: list[dict[str, Any]]
 ) -> bool:
+    """Whether a tail starting with this message would begin with a tool result
+    whose declaring call is absent.
+
+    Recognise every provider wire message kept by the runtime: Chat Completions
+    (role=tool), Responses (top-level function_call_output), and Anthropic
+    (user content tool_result blocks).
+    """
     if not isinstance(message, dict):
         return False
-    call_id = message.get("tool_call_id")
-    if message.get("role") == "tool" and call_id:
-        return not any(
-            isinstance(other, dict)
-            and any(
-                isinstance(call, dict) and call.get("id") == call_id
-                for call in other.get("tool_calls") or []
-            )
-            for other in tail
-        )
-    content = message.get("content")
-    if message.get("role") == "user" and isinstance(content, list):
-        return any(
-            isinstance(block, dict) and block.get("type") == "tool_result"
-            for block in content
-        )
-    return False
+    result_ids = set(result_call_ids(message))
+    if not is_tool_result(message):
+        return False
+    if not result_ids:
+        return True
+    declared = {call.id for other in tail for call in declared_calls(other)}
+    return not (result_ids & declared)
 
 
 def summarize(

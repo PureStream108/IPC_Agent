@@ -4,7 +4,7 @@ import json
 import re
 import time
 
-from backend.blackboard import edge_store
+
 from backend.core.validation import InputValidationError
 from backend.foundation import store as foundation_store
 from backend.members.execution.support import (
@@ -15,140 +15,85 @@ from backend.sandbox.output import clip
 
 
 class MemberProgressMixin:
-    """Intent leases, checkpoint restore and throttled progress persistence.
+    """Work leases, checkpoint restore and throttled progress persistence.
 
     Uses the facade-owned state and locks; do not instantiate separately.
     """
 
     def _claim(self, project_id, intent_id) -> bool:
+        if getattr(self.deps, "worker_slot", None) is not None:
+            # The worker loop owns the turn and its Foundation lease is optional.
+            return True
         if self.deps.lease_owner is None:
             self.deps.lease_owner = self.name
-        if self._foundation_project(project_id):
-            with self.deps.db.connect() as conn:
-                token = foundation_store.adopt_work(
-                    conn,
-                    project_id,
-                    intent_id,
-                    self.name,
-                    lease_owner=self.deps.lease_owner,
-                ) or foundation_store.claim_work(
-                    conn,
-                    project_id,
-                    intent_id,
-                    self.name,
-                    lease_owner=self.deps.lease_owner,
-                    timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
-                )
-            if token:
-                self.deps.lease_token = token
-                return True
-            return False
         with self.deps.db.connect() as conn:
-            token = edge_store.claim_intent(
+            token = foundation_store.adopt_work(
                 conn,
                 project_id,
                 intent_id,
                 self.name,
                 lease_owner=self.deps.lease_owner,
-                lease_token=self.deps.lease_token,
+            ) or foundation_store.claim_work(
+                conn,
+                project_id,
+                intent_id,
+                self.name,
+                lease_owner=self.deps.lease_owner,
+                timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
             )
         if token:
             self.deps.lease_token = token
-            if self._plan_task is not None and intent_id not in self._plan_task["claimed_intents"]:
-                self._plan_task["claimed_intents"].append(intent_id)
             return True
         return False
 
     def _heartbeat(self, project_id, intent_id) -> bool:
-        """Renew the assigned intent and report whether this worker is fenced in.
+        """Renew the work lease and report whether this worker is still fenced in."""
 
-        Returning ``False`` for a missing/concluded intent, an expired lease, or
-        a database failure lets the solve loop stop before dispatching a model
-        action.  The fencing token check lives in ``claim_intent``; merely
-        seeing the same worker name is not sufficient because a replacement
-        worker may have reclaimed the intent.
-        """
-
-        if self._foundation_project(project_id):
-            with self.deps.db.connect() as conn:
-                renewed = foundation_store.heartbeat_work(
-                    conn,
-                    project_id,
-                    intent_id,
-                    lease_owner=self.deps.lease_owner or self.name,
-                    lease_token=self.deps.lease_token or "",
-                    timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
-                )
-            return bool(renewed)
-        try:
-            with self.deps.db.connect() as conn:
-                row = edge_store.get_intent(conn, project_id, intent_id)
-                if row is None or row["to_fact_id"] is not None:
-                    return False
-                token = edge_store.claim_intent(
-                    conn,
-                    project_id,
-                    intent_id,
-                    self.name,
-                    lease_owner=self.deps.lease_owner,
-                    lease_token=self.deps.lease_token,
-                )
-            if token:
-                self.deps.lease_token = token
-                return True
-        except Exception as exc:
-            _recovery_logger.debug('Error handled in _heartbeat', exc_info=True)
-            self.deps.logger.project(
-                "intent_heartbeat_failed",
+        if getattr(self.deps, "worker_slot", None) is not None and self.deps.worker_service is not None:
+            return bool(self.deps.worker_service.heartbeat_work(project_id, int(self.deps.worker_slot), int(self.deps.worker_generation)))
+        with self.deps.db.connect() as conn:
+            renewed = foundation_store.heartbeat_work(
+                conn,
                 project_id,
-                member=self.name,
-                intent=intent_id,
-                error=f"{type(exc).__name__}: {exc}",
+                intent_id,
+                lease_owner=self.deps.lease_owner or self.name,
+                lease_token=self.deps.lease_token or "",
+                timeout=int(getattr(self.deps.runtime, "intent_timeout", 30) or 30),
             )
-        return False
+        return bool(renewed)
 
     def _release(self, project_id, intent_id):
-        if self._foundation_project(project_id):
-            with self.deps.db.connect() as conn:
-                foundation_store.release_work(
-                    conn,
-                    project_id,
-                    intent_id,
-                    lease_owner=self.deps.lease_owner or self.name,
-                    lease_token=self.deps.lease_token or "",
-                )
-            self.deps.lease_token = None
+        if getattr(self.deps, "worker_slot", None) is not None:
+            # A worker may carry its Foundation lease into its next turn.
             return
         with self.deps.db.connect() as conn:
-            row = edge_store.get_intent(conn, project_id, intent_id)
-            if row is not None and row["to_fact_id"] is None and row["worker"] == self.name:
-                edge_store.release_intent(
-                    conn,
-                    project_id,
-                    intent_id,
-                    lease_owner=self.deps.lease_owner,
-                    lease_token=self.deps.lease_token,
-                    worker=self.name,
-                )
+            foundation_store.release_work(
+                conn,
+                project_id,
+                intent_id,
+                lease_owner=self.deps.lease_owner or self.name,
+                lease_token=self.deps.lease_token or "",
+            )
         self.deps.lease_token = None
 
     def _restore_progress(self, project_id: str, intent_id: str) -> None:
-        """Load observations and the injected-fact id set from the checkpoint.
-
-        The plan VI format is {"observations": [...], "injected_fact_ids":
-        [...]}.  An older checkpoint is a bare JSON list of observations and
-        is migrated in place on the next save; a missing injected key means
-        the member starts with an empty set, so the first re-dispatch injects
-        the whole snapshot once (idempotent, plan VI 6.3).
-        """
-        safe_intent = re.sub(r"[^A-Za-z0-9_.-]+", "_", intent_id).strip("._") or "intent"
+        """Load the checkpointed observations and plan-ledger watermark."""
+        if getattr(self.deps, "worker_slot", None) is not None:
+            self._progress_path = None
+            self._progress_project_id = project_id
+            self._progress_intent_id = intent_id
+            self._progress_save_error_reported = False
+            self._progress_pending = False
+            self.observations = []
+            self._plans_injected_seq = 0
+            self._plans_injected_version = ()
+            return
+        safe_intent = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(intent_id)).strip("._") or "intent"
         self._progress_path = f".ipc/progress/{safe_intent}.json"
         self._progress_project_id = project_id
         self._progress_intent_id = intent_id
         self._progress_save_error_reported = False
         self.observations = []
-        self.injected_fact_ids = set()
-        self._facts_snapshot_done = False
         self._plans_injected_seq = 0
         self._plans_injected_version = ()
         try:
@@ -156,17 +101,15 @@ class MemberProgressMixin:
             parsed = json.loads(raw) if raw else None
             if parsed is None:
                 observations: object = []
-                injected: object = []
-            elif isinstance(parsed, list):
-                observations, injected = parsed, []  # pre-plan-VI checkpoint
             elif isinstance(parsed, dict):
                 observations = parsed.get("observations") or []
-                injected = parsed.get("injected_fact_ids") or []
                 self._plans_injected_seq = int(parsed.get("plans_injected_seq") or 0)
-                self._plans_injected_version = tuple(tuple(v) for v in parsed.get("plans_injected_version") or [])
+                self._plans_injected_version = tuple(
+                    tuple(v) for v in parsed.get("plans_injected_version") or []
+                )
             else:
                 raise InputValidationError(
-                    "progress checkpoint must be a JSON array or object"
+                    "progress checkpoint must be a JSON object"
                 )
             if not isinstance(observations, list):
                 raise InputValidationError(
@@ -181,12 +124,6 @@ class MemberProgressMixin:
                 for item in observations
                 if str(item).strip()
             ][-8:]
-            if isinstance(injected, list):
-                self.injected_fact_ids = {
-                    fact_id
-                    for fact_id in (str(item).strip() for item in injected)
-                    if fact_id
-                }
         except Exception as exc:
             _recovery_logger.debug('Error handled in _restore_progress', exc_info=True)
             self.deps.logger.project(
@@ -197,33 +134,25 @@ class MemberProgressMixin:
                 error=f"{type(exc).__name__}: {exc}",
             )
             self.observations = []
-            self.injected_fact_ids = set()
             return
-        if self.observations or self.injected_fact_ids:
+        if self.observations:
             self.deps.logger.project(
                 "member_progress_restored",
                 project_id,
                 member=self.name,
                 intent=intent_id,
                 observations=len(self.observations),
-                injected_facts=len(self.injected_fact_ids),
             )
 
     def _persist_progress(self) -> None:
         if self._progress_path is None:
             return
         try:
-            # Plan VI checkpoint: observations plus the fact ids already
-            # injected into this session's prompt.  Sorted so the file is
-            # deterministic and diffable.
-            with self._state_lock:
-                injected_fact_ids = sorted(self.injected_fact_ids)
             self.deps.sandbox.write_file(
                 self._progress_path,
                 json.dumps(
                     {
                         "observations": self.observations[-8:],
-                        "injected_fact_ids": injected_fact_ids,
                         "plans_injected_seq": self._plans_injected_seq,
                         "plans_injected_version": self._plans_injected_version,
                     },

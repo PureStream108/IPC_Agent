@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import itertools
+import threading
 
 from backend.core.config import LLMConfig
 from backend.members.adapters import BaseAdapter, MemberAction
@@ -8,6 +10,11 @@ from backend.members.member_tools import tool_call_for_action
 
 
 class MockAdapter(BaseAdapter):
+    # The runtime keys persisted tool calls by call ID. Each member turn builds a
+    # fresh adapter, so IDs must not restart at zero on every turn.
+    _call_ids = itertools.count()
+    _call_ids_lock = threading.Lock()
+
     def __init__(self, config: LLMConfig, name: str = "agent", script: list[dict] | None = None):
         super().__init__(config, name=name)
         self._script = list(script) if script else None
@@ -67,8 +74,10 @@ class MockAdapter(BaseAdapter):
             action = self._stream_script.pop(0)
             name, arguments = tool_call_for_action(action)
             thought = arguments.get("thought", "")
+            with self._call_ids_lock:
+                serial = next(self._call_ids)
             call = ToolCall(
-                id=f"mock-{self._stream_calls}", name=name, arguments=arguments
+                id=f"mock-{serial}", name=name, arguments=arguments
             )
             self._stream_calls += 1
             if thought:
@@ -102,7 +111,8 @@ class MockAdapter(BaseAdapter):
 
     def _default(self, context: dict) -> MemberAction:
         step = context.get("step", 1)
-        intent_desc = context.get("assigned_intent", {}).get("description", "explore")
+        assigned = (context.get("foundation") or {}).get("assigned_work") or {}
+        work_desc = assigned.get("question") or "explore"
         category = context.get("category", "misc")
         is_initial = context.get("is_initial", False)
 
@@ -111,21 +121,21 @@ class MockAdapter(BaseAdapter):
                                 args={"command": f"echo recon on {category} challenge"})
         if step == 2:
             return MemberAction(kind="memory", thought="recall past experience",
-                                args={"query": f"{category} {intent_desc}"})
+                                args={"query": f"{category} {work_desc}"})
         if is_initial and step >= 3:
             return MemberAction(
                 kind="flag",
                 thought="assembled the exploit, captured the flag",
                 args={
                     "flag": context.get("expected_flag") or "flag{mock_solved}",
-                    "description": f"Captured flag via '{intent_desc}'.",
+                    "description": f"Captured flag via '{work_desc}'.",
                 },
             )
         if step == 3:
             return MemberAction(
                 kind="conclude",
                 thought="confirmed a concrete result for the assigned intent",
-                args={"description": f"Confirmed result while exploring '{intent_desc}' ({category})."},
+                args={"description": f"Confirmed result while exploring '{work_desc}' ({category})."},
             )
         return MemberAction(kind="done", thought="nothing further to explore",
                             args={"reason": "exploration exhausted"})

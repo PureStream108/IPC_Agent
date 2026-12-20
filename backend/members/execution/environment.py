@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 
-from backend.blackboard import edge_store, node_store
+
+from backend.foundation import store as foundation_store
 from backend.members.adapters import MemberAction
 from backend.members.execution.support import (
     _CLI_PROBE_TOOLS,
@@ -64,13 +65,16 @@ class MemberEnvironmentMixin:
     def _prime_tool_context(self, project_id: str, intent_id: str, category: str) -> None:
         try:
             with self.deps.db.connect() as conn:
-                row = edge_store.get_intent(conn, project_id, intent_id)
-                goal = next(
-                    (fact.description for fact in node_store.list_facts(conn, project_id) if fact.id == "goal"),
-                    "",
-                )
-            intent_desc = row["description"] if row is not None else ""
-            query = " ".join(part for part in (category, intent_desc, goal) if part).strip()
+                if getattr(self.deps, "worker_slot", None) is not None:
+                    worker_state = self.deps.worker_service.get_state(project_id, int(self.deps.worker_slot))
+                    work = (foundation_store.work_row(conn, project_id, int(worker_state.current_work_id))
+                            if worker_state.current_work_id else None)
+                else:
+                    work = foundation_store.work_row(conn, project_id, intent_id)
+                contract, _ = foundation_store.current_contract(conn, project_id)
+            work_question = work.question if work is not None else ""
+            goal = contract.objective if contract is not None else ""
+            query = " ".join(part for part in (category, work_question, goal) if part).strip()
             if not query:
                 return
             tools = self.deps.registry.search(
@@ -242,6 +246,8 @@ class MemberEnvironmentMixin:
             return match.group(1)
         for match in _COMMAND_NOT_FOUND_RE.finditer(text):
             candidate = match.group(1)
+            if candidate.startswith("NET_REASON"):
+                return None
             if candidate not in {"line", "bash", "sh"}:
                 return candidate
         if "not found" in text.lower() or "command not found" in text.lower():

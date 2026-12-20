@@ -10,10 +10,10 @@ _WINDOWS_DRIVE = re.compile(rf"{_DRIVE_START}[A-Za-z]:[\\/](?![%])")
 _MSYS_DRIVE = re.compile(r"(?<![A-Za-z0-9_./])/[a-zA-Z]/(?:Users|Windows|Program|Language|Desktop)\b")
 _HOST_MOUNT = re.compile(r"(?<![A-Za-z0-9_./])/host(?:/|\b)")
 
-# PHP/pickle-style serialization uses s:<n>:"<value>" and the printf form
-# s:%d:"%s". A drive-looking token directly inside that prefix is data, not a
-# path, so the drive rule is skipped for that match (the /host and deployment
-# rules still apply).
+# PHP or pickle serialization uses s:<n>:"<value>" and the printf form
+# s:%d:"%s". A drive-looking token inside that prefix is data, not a path, so
+# the drive rule is skipped for that match; the /host and deployment rules
+# still apply.
 _SERIALIZED_PREFIX = re.compile(r"s:(?:\d+|%d):\\?['\"]?\\?$")
 
 _DEPLOYMENT_PATHS = re.compile(

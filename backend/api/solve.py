@@ -4,14 +4,14 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from backend.api.deps import get_state
 from backend.api.project_ownership import project_ownership_for
-from backend.blackboard import edge_store, graph_store, node_store
-from backend.blackboard.models import (
+from backend.projects import store as project_store
+from backend.projects.models import (
     Broadcast,
     CompleteRequest,
-    Intent,
 )
 from backend.competition.store import CompetitionConflict
 from backend.core.ipc import FlagConflictError, submit_flag_candidate
+from backend.foundation import store as foundation_store
 from backend.core.postprocess_store import enqueue_postprocess
 from backend.core.redaction import redact_flag
 from backend.core.state import AppState
@@ -74,7 +74,7 @@ def start_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
             "this challenge is scheduled by its competition run; control the run instead",
         )
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
         if row["status"] in {"solved", "completed"}:
@@ -106,7 +106,7 @@ def start_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
 @router.post("/projects/{project_id}/reopen")
 def reopen_project(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
         if row["status"] in {"solved", "completed"}:
@@ -124,19 +124,14 @@ def stop_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
             "stopping one run-owned challenge would end its competition run; use the run control",
         )
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
         if row["status"] in {"solved", "completed"}:
             raise HTTPException(409, "Solved projects cannot be stopped")
-        graph_store.set_status(conn, project_id, "stopped")
-        conn.execute(
-            "UPDATE intents SET worker = NULL, lease_owner = NULL, lease_token = NULL, "
-            "lease_expires_at = NULL, last_heartbeat_at = NULL "
-            "WHERE project_id = %s AND concluded_at IS NULL",
-            (project_id,),
-        )
-        graph_store.clear_reason(conn, project_id)
+        project_store.set_status(conn, project_id, "stopped")
+        foundation_store.release_all_work(conn, project_id)
+        project_store.clear_reason(conn, project_id)
     if state.orchestrator is not None:
         state.orchestrator.stop_project(project_id)
     state.logger.project("stopped", project_id)
@@ -154,7 +149,7 @@ def pause_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
         )
     result = stop_solving(project_id, state)
     with state.db.connect() as conn:
-        graph_store.set_runtime_phase(conn, project_id, "paused")
+        project_store.set_runtime_phase(conn, project_id, "paused")
     return {**result, "phase": "paused"}
 
 
@@ -207,13 +202,13 @@ def resume_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
             "this challenge is scheduled by its competition run; resume the run instead",
         )
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
         if row["status"] not in ("stopped", "timeout", "infra_error", "failed"):
             raise HTTPException(409, "Only stopped or failed projects can resume")
         if row["status"] != "stopped":
-            graph_store.set_status(conn, project_id, "stopped")
+            project_store.set_status(conn, project_id, "stopped")
     errors = state.config.startup_errors()
     if errors:
         raise HTTPException(400, "; ".join(errors))
@@ -241,30 +236,16 @@ def resume_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
     }
 
 
-@router.post("/projects/{project_id}/complete", response_model=Intent)
+@router.post("/projects/{project_id}/complete")
 def complete_project(project_id: str, body: CompleteRequest, state: AppState = _GET_STATE_DEPENDENCY):
-    """Mark a flag found (IPC verification entry). Creates the goal edge."""
+    """Operator flag entry: records the candidate and lets the verdict gate close."""
     with state.db.connect() as conn:
-        row = graph_store.get_project_row(conn, project_id)
+        row = project_store.get_project_row(conn, project_id)
         if row is None:
             raise HTTPException(404, "Project not found")
-        if str(row.get("engine") or "legacy") == "foundation":
-            raise HTTPException(
-                409,
-                "foundation projects accept flags through their work items and "
-                "the platform verdict; the blackboard completion entry is closed",
-            )
-        for fid in body.from_:
-            if not node_store.fact_exists(conn, project_id, fid):
-                raise HTTPException(404, f"Fact {fid} not found")
-        if "goal" in body.from_:
-            raise HTTPException(400, "goal cannot be used in from")
         if not body.flag:
             raise HTTPException(400, "A flag is required to complete a project")
         try:
-            intent = edge_store.complete_goal_intent(
-                conn, project_id, body.from_, body.description, body.worker, body.worker
-            )
             candidate = submit_flag_candidate(
                 conn,
                 project_id,
@@ -273,10 +254,6 @@ def complete_project(project_id: str, body: CompleteRequest, state: AppState = _
             )
             if candidate["mode"] == "verified":
                 enqueue_postprocess(conn, project_id)
-            graph_store.add_link(conn, project_id, f"fact:{body.from_[0]}", "flag", "flag")
-            intent_model = edge_store.intent_to_model(
-                conn, edge_store.get_intent(conn, project_id, intent.id), project_id
-            )
         except FlagConflictError as exc:
             raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
@@ -284,11 +261,11 @@ def complete_project(project_id: str, body: CompleteRequest, state: AppState = _
     state.logger.project("flag_found", project_id, worker=body.worker, flag=body.flag)
     if state.orchestrator is not None:
         state.orchestrator.on_flag_found(project_id)
-    return intent_model
+    return candidate
 
 
 @router.get("/broadcasts", response_model=list[Broadcast])
 def list_broadcasts(state: AppState = _GET_STATE_DEPENDENCY):
     with state.db.connect() as conn:
-        rows = graph_store.list_broadcasts(conn)
+        rows = project_store.list_broadcasts(conn)
     return [item.model_copy(update={"flag": redact_flag(item.flag) or ""}) for item in rows]

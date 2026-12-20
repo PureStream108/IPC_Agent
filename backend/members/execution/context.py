@@ -5,11 +5,12 @@ import re
 import time
 from typing import Any
 
-from backend.blackboard import graph_store, node_store
+from backend.projects import store as project_store
+from backend.foundation import controller as foundation_controller
 from backend.foundation import store as foundation_store
-from backend.foundation.context import strip_legacy
+from backend.foundation.context import member_view, strip_legacy
+from backend.foundation.models import OBS_OPERATOR_HINT
 from backend.core.flag_stats import FlagAccount, flag_account, rejection_notes
-from backend.members import facts as fact_injection
 from backend.members.plan_ledger import ledger_version, render_ledger
 from backend.members.execution.support import (
     MEMBER_OBSERVE_BUDGET,
@@ -23,6 +24,8 @@ from backend.tools.tool_inventory import (
     member_tool_inventory_path,
 )
 from backend.tools.tool_registry import LANGUAGES, PUBLIC_MCPS
+from backend.workers import projector as worker_projector
+from backend.workers.instructions import WORKER_LOOP_CONTRACT
 
 
 FOUNDATION_TASK_CONTRACT = (
@@ -34,8 +37,21 @@ FOUNDATION_TASK_CONTRACT = (
 )
 
 
+def goal_with_platform_flag_count(goal: str, challenge_metadata: Any) -> str:
+    """Return the member-facing goal including the platform-reported flag count."""
+    if not isinstance(challenge_metadata, dict):
+        return goal
+    try:
+        count = int(challenge_metadata.get("flag_count"))
+    except (TypeError, ValueError):
+        return goal
+    if count <= 0:
+        return goal
+    return f"{goal} (platform flag count: {count}; submit all flags)".strip()
+
+
 class MemberContextMixin:
-    """Fact injection and shared context at execution turn boundaries.
+    """Foundation context injection and shared updates at execution turn boundaries.
 
     Uses the facade-owned state and locks; do not instantiate separately.
     """
@@ -44,9 +60,8 @@ class MemberContextMixin:
         """Return the skills assigned to this category for the current task.
 
         The catalogue is read once per solve and cached: the native runner puts
-        it in the system prompt, while the legacy context includes the same
-        list on every turn. Selection follows the Skill browser's folders, so
-        moving or uploading a skill changes the next assignment.
+        it in the system prompt. Selection follows the Skill browser's folders,
+        so moving or uploading a skill changes the next assignment.
         """
         category = str(category or "misc")
         cached = getattr(self, "_skill_catalog_cache", None)
@@ -85,10 +100,10 @@ class MemberContextMixin:
         return bumps
 
     def _drain_before_turn(self, runner, project_id: str) -> list[dict[str, Any]]:
-        """Deliver teammate updates, Sugilite digests and new facts to a turn.
+        """Deliver teammate updates and Sugilite digests to a turn.
 
-        Facts land last so they are the newest trailing user message; the
-        prefix of the conversation is never rewritten (plan VI 2.2).
+        They land last so they are the newest trailing user message; the
+        prefix of the conversation is never rewritten.
         """
         messages = list(self._drain_competition_recon(runner) or [])
         for text in self._consume_bumps():
@@ -108,16 +123,14 @@ class MemberContextMixin:
                     ),
                 }
             )
-        fact_message = self._drain_pending_facts(runner)
-        if fact_message is not None:
-            messages.append(fact_message)
-        ledger = self._plan_ledger_context()
-        if ledger:
-            message = {"role": "user", "content": ledger}
-            record = getattr(runner, "record_provider_message", None)
-            if callable(record):
-                record(message, event_key="plans:ledger:" + hashlib.sha256(ledger.encode()).hexdigest()[:16])
-            messages.append(message)
+        if getattr(self.deps, "worker_slot", None) is None:
+            ledger = self._plan_ledger_context()
+            if ledger:
+                message = {"role": "user", "content": ledger}
+                record = getattr(runner, "record_provider_message", None)
+                if callable(record):
+                    record(message, event_key="plans:ledger:" + hashlib.sha256(ledger.encode()).hexdigest()[:16])
+                messages.append(message)
         if self._plans_injected_version:
             # The initial context was durably bootstrapped before before_turn.
             self._persist_progress()
@@ -138,225 +151,54 @@ class MemberContextMixin:
             self._plans_injected_seq = max(p["seq"] for p in plans)
         return rendered
 
-    # --- Dispatch-time fact injection (plan VI) ---------------------------
-
-    def note_facts(self, entries) -> None:
-        """Queue framework-pushed facts for this member's next turn.
-
-        Thread-safe and idempotent by fact id.  The orchestrator's broadcast
-        hook calls this from another thread while this member may be turning;
-        facts already queued or already injected are ignored.  Nothing is
-        persisted here - ids are checkpointed only after a render delivers
-        them, so a failed or budget-deferred turn re-queues them.
-        """
-        if not entries:
-            return
-        if isinstance(entries, dict):
-            entries = [entries]
-        with self._state_lock:
-            injected = self.injected_fact_ids
-            queued = {entry["id"] for entry in self.pending_facts}
-            for raw in entries:
-                fact = fact_injection.normalize_entry(raw)
-                if fact is None or fact.id in injected or fact.id in queued:
-                    continue
-                queued.add(fact.id)
-                self.pending_facts.append(
-                    {"id": fact.id, "description": fact.description}
-                )
-            overflow = len(self.pending_facts) - fact_injection.PENDING_QUEUE_LIMIT
-            if overflow > 0:
-                self.pending_facts = self.pending_facts[overflow:]
-
-    def _fact_render_config(self) -> dict[str, int]:
-        """Resolve the plan VI budgets from RuntimeConfig with safe defaults."""
-        runtime = getattr(self.deps, "runtime", None)
-
-        def budget(name: str, default: int) -> int:
-            try:
-                value = int(getattr(runtime, name, default) or default)
-            except (TypeError, ValueError):
-                value = default
-            return max(1, value)
-
-        return {
-            "budget_chars": budget(
-                "facts_inject_budget_chars",
-                fact_injection.DEFAULT_FACTS_INJECT_BUDGET_CHARS,
-            ),
-            "max_items": budget(
-                "facts_inject_max_items",
-                fact_injection.DEFAULT_FACTS_INJECT_MAX_ITEMS,
-            ),
-            "item_chars": budget(
-                "facts_inject_item_chars",
-                fact_injection.DEFAULT_FACTS_INJECT_ITEM_CHARS,
-            ),
-            "delta_max_chars": budget(
-                "facts_delta_max_chars",
-                fact_injection.DEFAULT_FACTS_DELTA_MAX_CHARS,
-            ),
-        }
-
-    def _snapshot_facts_context(
-        self, entries, config: dict[str, int] | None = None
-    ) -> dict[str, Any]:
-        """Render the first-dispatch facts segments used by _build_context.
-
-        The first build of an attempt honours the persisted injected ids, so
-        a re-dispatch carries only the new facts.  Later builds of the same
-        attempt (the legacy per-step context) render the full snapshot again,
-        because that surface is rebuilt from scratch every step and keeps no
-        transcript prefix to protect.
-        """
-        config = config or self._fact_render_config()
-        first = not self._facts_snapshot_done
-        with self._state_lock:
-            injected_snapshot = frozenset(self.injected_fact_ids)
-        snapshot = fact_injection.render_snapshot(
-            entries,
-            injected_ids=injected_snapshot if first else frozenset(),
-            budget_chars=config["budget_chars"],
-            max_items=config["max_items"],
-            item_chars=config["item_chars"],
-            handoff_budget_chars=fact_injection.DEFAULT_HANDOFF_BUDGET_CHARS,
-        )
-        short_circuit = (
-            first
-            and not snapshot.ids
-            and not snapshot.handoff_ids
-            and bool(injected_snapshot)
-        )
-        if first:
-            new_ids = set(snapshot.ids) | set(snapshot.handoff_ids)
-            if new_ids:
-                with self._state_lock:
-                    self.injected_fact_ids.update(new_ids)
-                self._persist_progress()
-            self._facts_snapshot_done = True
-        return {
-            "facts": fact_injection.NO_NEW_FACTS_TEXT if short_circuit else snapshot.facts,
-            "handoff": "" if short_circuit else snapshot.handoff,
-            "first": first,
-            "short_circuit": short_circuit,
-            "snapshot": snapshot,
-        }
-
-    def _drain_pending_facts(self, runner) -> dict[str, Any] | None:
-        """Render queued facts as one trailing [facts] message, if any.
-
-        Only rendered entries leave the queue (budget overflow keeps the rest
-        pending); rendered ids are checkpointed so the next turn - or a
-        rebuilt session - never injects them again.
-        """
-        with self._state_lock:
-            pending = self.pending_facts
-            self.pending_facts = []
-            injected = set(self.injected_fact_ids)
-        if not pending:
-            return None
-        fresh = [entry for entry in pending if entry["id"] not in injected]
-        if not fresh:
-            return None
-        config = self._fact_render_config()
-        delta = fact_injection.render_delta(
-            fresh,
-            injected_ids=injected,
-            max_chars=config["delta_max_chars"],
-            item_chars=config["item_chars"],
-        )
-        rendered_ids = set(delta.ids)
-        deferred = [entry for entry in fresh if entry["id"] not in rendered_ids]
-        if deferred:
-            with self._state_lock:
-                self.pending_facts = deferred + self.pending_facts
-                overflow = len(self.pending_facts) - fact_injection.PENDING_QUEUE_LIMIT
-                if overflow > 0:
-                    self.pending_facts = self.pending_facts[overflow:]
-        if not delta.text:
-            self._log_facts_skipped("budget")
-            return None
-        message = {"role": "user", "content": delta.text}
-        record = getattr(runner, "record_provider_message", None)
-        if callable(record):
-            try:
-                record(
-                    message,
-                    event_key="facts:delta:" + hashlib.sha1(
-                        "|".join(delta.ids).encode("utf-8")
-                    ).hexdigest()[:16],
-                )
-            except Exception:
-                _recovery_logger.debug("facts delta record failed", exc_info=True)
-        with self._state_lock:
-            self.injected_fact_ids.update(rendered_ids)
-        self._persist_progress()
-        self._log_facts_injected("delta", delta.event_payload())
-        return message
-
-    def _log_facts_injected(self, mode: str, payload: dict[str, Any]) -> None:
-        """Record facts.injected for this dispatch; never fail the turn."""
-        try:
-            self.deps.logger.project(
-                "facts.injected",
-                self._progress_project_id or "unknown",
-                member=self.name,
-                mode=mode,
-                **payload,
-            )
-        except Exception:
-            _recovery_logger.debug("facts.injected log failed", exc_info=True)
-        assignment = getattr(self.deps, "competition_assignment", None)
-        run_id = assignment.get("run_id") if isinstance(assignment, dict) else None
-        store = getattr(self.deps, "competition_store", None)
-        append = getattr(store, "append_run_event", None)
-        if not run_id or not callable(append):
-            return
-        try:
-            append(str(run_id), "facts.injected", {"mode": mode, **payload})
-        except Exception:
-            _recovery_logger.debug("facts.injected run event failed", exc_info=True)
-
-    def _log_facts_skipped(self, reason: str) -> None:
-        """Record why no facts were injected; never fail the turn."""
-        try:
-            self.deps.logger.project(
-                "facts.injection_skipped",
-                self._progress_project_id or "unknown",
-                member=self.name,
-                reason=reason,
-            )
-        except Exception:
-            _recovery_logger.debug("facts.injection_skipped log failed", exc_info=True)
-
     def _build_context(self, project_id, intent_id, category, step, is_initial, settling=False) -> dict:
         d = self.deps
-        config = self._fact_render_config()
+        worker_mode = getattr(d, "worker_slot", None) is not None
+        worker_state = None
+        project_state = None
+        worker_inbox = []
+        if worker_mode:
+            worker_state = d.worker_service.get_state(project_id, d.worker_slot)
         with d.db.connect() as conn:
-            detail = graph_store.project_detail(conn, project_id)
+            detail = project_store.project_detail(conn, project_id)
             if detail is None:
-                snapshot_entries: list[Any] = []
-            else:
-                try:
-                    snapshot_entries = node_store.fact_snapshot(
-                        conn, project_id, config["max_items"]
-                    )
-                except Exception:
-                    _recovery_logger.debug(
-                        "fact snapshot query failed, using project detail", exc_info=True
-                    )
-                    snapshot_entries = list(detail.facts)
-        if detail is None:
-            raise RuntimeError(f"project {project_id} not found")
-        facts_context = self._snapshot_facts_context(snapshot_entries, config)
-        if facts_context["first"]:
-            if facts_context["short_circuit"]:
-                self._log_facts_skipped("no-new")
-            else:
-                self._log_facts_injected(
-                    "snapshot", facts_context["snapshot"].event_payload()
+                raise RuntimeError(f"project {project_id} not found")
+            state = foundation_controller.recompute(conn, project_id)
+            if state["contract"] is None:
+                raise RuntimeError(f"project {project_id} has no acceptance contract")
+            if worker_mode:
+                work = (
+                    foundation_store.work_row(conn, project_id, worker_state.current_work_id)
+                    if worker_state.current_work_id else None
                 )
-        assigned = next((i for i in detail.intents if i.id == intent_id), None)
+                project_state = worker_projector.get_state(conn, project_id)
+                worker_inbox = d.worker_service.inbox(project_id, d.worker_slot, conn=conn)
+            else:
+                work = foundation_store.work_row(conn, project_id, intent_id)
+            observations = foundation_store.observations(conn, project_id)
+            platform_row = conn.execute(
+                "SELECT platform, external_id FROM projects WHERE id = %s", (project_id,)
+            ).fetchone()
+            challenge_row = conn.execute(
+                "SELECT metadata FROM competition_challenges WHERE project_id = %s LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        challenge_metadata = (challenge_row["metadata"] if challenge_row is not None else None)
+        foundation_view = member_view(state, observations, work=work)
+        platform_judged = bool(
+            platform_row and platform_row["platform"] and platform_row["external_id"]
+        )
+        hints = [
+            {
+                "ref": observation.ref,
+                "content": str((observation.payload or {}).get("content") or "")[:1200],
+                "creator": observation.source_ref,
+            }
+            for observation in observations
+            if observation.kind == OBS_OPERATOR_HINT
+        ]
+        if hints:
+            foundation_view["hints"] = hints
         available_mcps = self._available_mcp_names()
         exposed = [
             tool.to_dict()
@@ -396,16 +238,6 @@ class MemberContextMixin:
                 + "."
             ),
         ]
-        park_handoffs = [f for f in detail.facts if f.description.startswith("【park 交接")]
-        if park_handoffs:
-            attempt = len(park_handoffs) + 1
-            runtime_notes.insert(
-                0,
-                f"【第 {attempt} 次接手】This challenge was already attempted and parked "
-                f"{len(park_handoffs)} time(s). 先读 【park 交接】 facts 与 recent_observations："
-                "they list what is confirmed, what was ruled out and the exact next commands. "
-                "Do not repeat a direction or command they mark as failed.",
-            )
         if category in {"pwn", "web+pwn"}:
             runtime_notes.append(
                 "Deserialization and template targets: identify the engine and version first "
@@ -437,7 +269,6 @@ class MemberContextMixin:
             _recovery_logger.debug('Error handled in _build_context', exc_info=True)
             account = FlagAccount(0, 0, 0, 0, (), ())
         runtime_notes.extend(rejection_notes(account, legacy_values=legacy_rejected))
-        pentest_state = ""
         never_block: list[str] | None = None
         denylist: list[str] = []
         if category == "pentest":
@@ -449,79 +280,40 @@ class MemberContextMixin:
             )
             from backend.pentest import guard
 
-            pentest_state = self._load_state_doc(d)
             denylist = guard.merge_denylist(self._pentest_denylist(project_id))
             never_block = guard.never_block(denylist)
-        foundation_view = None
-        try:
-            with d.db.connect() as conn:
-                if foundation_store.is_foundation(conn, project_id):
-                    from backend.foundation import controller as foundation_controller
-                    from backend.foundation.context import member_view
-
-                    state = foundation_controller.recompute(conn, project_id)
-                    work = foundation_store.work_row(conn, project_id, intent_id)
-                    observations = foundation_store.observations(conn, project_id)
-                    foundation_view = member_view(state, observations, work=work)
-        except Exception:
-            _recovery_logger.debug('foundation context failed', exc_info=True)
         payload = {
             "role": self.name,
             "role_blurb": self.role_blurb,
             "category": category,
             "pentest_contract": (
                 "Write all pentest record text in Simplified Chinese; keep technical identifiers verbatim. "
-                "Use pentest_board first. Respect scope/constraints. Before any network call, re-read the never_block "
+                "Respect scope/constraints. Before any network call, re-read the never_block "
                 "rules and prefix the command with NET_REASON: <cve|docs|dependency|fingerprint>; searching for a "
                 "writeup, a solution, or a flag list is forbidden even when it looks faster. "
-                "Decompose explicit objectives with pentest_add_goal. "
                 "Record discovered assets and actual artifact evidence, register candidate findings, plan a separate validation "
-                "intent, then prove objectives with verified evidence. Do not plan: the planner owns goals, work items and "
-                "Member dispatch, so execute only the intent you were assigned and publish negative results; do not repeat "
-                "failed routes. Existing jobs, bash, MCP and model configuration remain the execution harness. "
-                "Platform flags must still be submitted through submit_flag; a goal proof cannot substitute for platform completion."
+                "intent, then prove objectives with verified evidence. You own your plan: no planner gives you a fresh "
+                "intent each turn. Publish negative results with real receipts and do not repeat a failed route unchanged. "
+                "Existing jobs, bash, MCP and model configuration remain the execution harness. "
+                + (
+                    "此部署的 pentest 模式没有平台 flag 判题：所有 goal 都是「获取 FLAG」。取得 FLAG 后立即把证据落盘并用 pentest_record_evidence 归档（evidence_ids），用 pentest_report_finding 登记候选发现并完成独立 verify_finding 复核，然后调用 pentest_prove_goal（带 goal_id、evidence_ids、finding_ids）结案；不要调用 flag/submit_flag 动作，它会被 FlagConflictError 拒绝。"
+                    if not platform_judged else
+                    "本 TSecBench 题按 START_MODE=pentest 走 Pentest 流水线（目标+证据+复核），FLAG 仍由平台判题：拿到 FLAG 后照常用 submit_flag 提交（平台 verdict），并用 pentest 记录工具登记证据链与复核。"
+                )
                 if category == "pentest" else None
             ),
             "step": step,
-            "task_contract": (
-                "A flag is not submitted by writing it in conclude text. Whenever you have a flag, you MUST call "
-                "submit_flag with the exact candidate and evidence before concluding; conclude text alone is never "
-                "a submission. Continue this challenge session until there is a verified result, an operator cancellation, "
-                "a lost lease, or concrete evidence that a different direction is required. "
-                "There is no artificial action or step budget. Do not repeat previous attempts."
-            ),
+            "task_contract": FOUNDATION_TASK_CONTRACT,
             "never_block": never_block,
             "denylist": denylist,
-            "state_doc": pentest_state,
             "requested_language": "Simplified Chinese" if category == "pentest" else None,
             "sandbox_backend": getattr(d.sandbox, "__class__", type(d.sandbox)).__name__,
             "runtime_notes": runtime_notes,
             "settling": settling,
             "is_initial": is_initial,
             "expected_flag": d.expected_flag,
-            "challenge_description": next(
-                (f.description for f in detail.facts if f.id == "origin"), ""
-            ),
+            "challenge_description": str(foundation_view["contract"]["scope"] or ""),
             "external_id": detail.project.external_id,
-            "goal": next((f.description for f in detail.facts if f.id == "goal"), ""),
-            "assigned_intent": {"id": intent_id, "description": assigned.description if assigned else ""},
-            "assigned_intent_sources": assigned.from_ if assigned else ["origin"],
-            "latest_fact_id": detail.facts[-1].id if detail.facts else "origin",
-            "facts": facts_context["facts"],
-            "handoff": facts_context["handoff"],
-            **({"plan_ledger": ledger} if (ledger := self._plan_ledger_context()) else {}),
-            **(
-                {"facts_snapshot": facts_context["facts"]}
-                if facts_context["short_circuit"] else {}
-            ),
-            "hints": [
-                {"id": h.id, "content": h.content, "creator": h.creator, "created_at": h.created_at}
-                for h in detail.hints
-            ],
-            "open_intents": [
-                {"id": i.id, "description": i.description}
-                for i in detail.intents if i.to is None
-            ],
             "exposed_tools": exposed,
             "skills": self._skill_catalog(category),
             "member_tool_inventory": member_tool_inventory(),
@@ -553,12 +345,27 @@ class MemberContextMixin:
             "pending_job_digests": pending_job_digests,
             "bump_insights": pending_bumps,
         }
-        if foundation_view is not None:
-            strip_legacy(payload)
-            payload["foundation"] = foundation_view
-            payload["task_contract"] = FOUNDATION_TASK_CONTRACT
-            payload["goal"] = str(foundation_view["contract"]["objective"] or "")
-            payload["challenge_description"] = str(foundation_view["contract"]["scope"] or "")
+        if ledger := self._plan_ledger_context():
+            payload["plan_ledger"] = ledger
+        strip_legacy(payload)
+        if worker_mode:
+            payload.pop("plan_ledger", None)
+            payload["worker_state"] = worker_state.as_dict()
+            payload["project_state"] = project_state
+            payload["worker_inbox"] = worker_inbox
+            payload["worker_loop_contract"] = WORKER_LOOP_CONTRACT
+        assignment = getattr(d, "competition_assignment", None) or {}
+        assignment_metadata = (
+            assignment.get("challenge_metadata")
+            if isinstance(assignment, dict)
+            else getattr(assignment, "challenge_metadata", None)
+        )
+        if not assignment_metadata:
+            assignment_metadata = challenge_metadata
+        payload["goal"] = goal_with_platform_flag_count(
+            str(foundation_view["contract"]["objective"] or ""), assignment_metadata
+        )
+        payload["foundation"] = foundation_view
         return payload
 
     def _observe(self, text: str) -> None:

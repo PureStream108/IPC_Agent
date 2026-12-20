@@ -14,7 +14,7 @@ class ReasonCheckpoint:
 
 
 @dataclass(slots=True)
-class IntentLease:
+class WorkLease:
     worker: str
     owner: str
     token: str

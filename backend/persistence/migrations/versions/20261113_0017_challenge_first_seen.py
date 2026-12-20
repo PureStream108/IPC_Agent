@@ -1,10 +1,8 @@
 """Anchor the starvation clock to the first time the run saw a challenge.
 
-ready_at lives in challenge metadata and every platform sync rewrote it, so
-value_density's aging term was permanently zero: 37 of 37 challenges in the
-reference run carried the timestamp of the last sync, the median first dispatch
-arrived 131 minutes late, and 29 of 37 waited more than an hour. first_seen_at
-is written once at registration and never touched again.
+ready_at lives in challenge metadata and platform sync can rewrite it, which
+leaves value_density's aging term at zero. first_seen_at is written once at
+registration and never touched again.
 """
 
 from alembic import op

@@ -122,7 +122,7 @@ Cairn 式黑板用 Fact、Intent 和 goal 边描述工作：Fact 是成员写入
 
 各步的落点：
 
-1. **建契约**：`graph_store.create_project(engine='foundation')` 写入契约和验收项，不写 origin/goal Fact（`backend/blackboard/graph_store.py:142`、`:177`-`194`）。
+1. **建契约**：`project_store.create_project` 写入契约和验收项，不写 Fact（`backend/projects/store.py`）。
 2. **判定**：`controller.recompute` 读最新契约和全部观测，调用纯函数 `evaluate`，把逐项判断 upsert 到 `foundation_judgments`，并把总体结果写回 `projects.verdict`（`backend/foundation/controller.py:11`-`34`）。
 3. **排工作**：`controller.ensure_work` 遍历未 supported 的必需项（包括 `contradicted` 与 `insufficient`），每项最多保留一个 `open` 或 `claimed` 工作单元（`backend/foundation/controller.py:37`-`53`；唯一索引见 `backend/foundation/schema.py:86`）。
 4. **派发**：调度 tick 或项目启动进入 `_dispatch_foundation`；先 `expire_work` 回收过期租约，再 `settle`（判 + 排队），若已 `supported` 直接尝试结案；否则把 `open_work` 派给空闲成员（`backend/core/orchestration/dispatch.py:320`-`372`）。派发时由 `_record_member_assignment` 用 `claim_work` 取得租约（`backend/core/orchestration/members.py:549`-`567`），成员进程用 `adopt_work`/`claim_work` 接管（`backend/members/execution/progress.py:30`-`52`）。
@@ -200,45 +200,51 @@ Cairn 式黑板用 Fact、Intent 和 goal 边描述工作：Fact 是成员写入
 
 观测只追加、不修改；判断会在每次重算时被覆盖。本模块没有“撤证/重新打开”的流程：已经写入 `solved` / `completed` 的项目不会被 foundation 代码改回运行态；后续即使出现反证，也只会让下一次 `close` 返回未通过，而不会回滚状态，也没有入口改变已结案结果。
 
-## 6. 引擎切换与旧项目
+## 6. 唯一引擎、迁移与备份
 
-### 6.1 选择方式
+### 6.1 只有一个引擎
 
-`projects.engine` 在迁移中默认 `legacy`（`backend/foundation/schema.py:90`）。新项目由创建入口决定：
+`projects.task_engine` 恒为 `foundation`（`backend/foundation/schema.py`）。代码里不再有 `legacy` 分支：
+没有 `engine_for` / `project_engine` / `project_is_foundation`，也没有 `if foundation ... else ...`；
+`backend/blackboard/` 与黑板六张表（`facts`、`intents`、`intent_sources`、`hints`、`agents`、`agent_links`）已删除。
 
-| 创建入口 | 选引擎 | 落契约/落 Fact |
-| --- | --- | --- |
-| Web API `POST /projects`（`backend/api/project.py:120`-`150`） | `engine_for(config)`（`:144`） | 见下 |
-| 平台导入（`backend/api/platform.py:115`） | `engine_for(config)` | 同上 |
-| Ops / MCP 建题（`backend/ops/service.py:1251`、`backend/ops/ipc_mcp.py:409`） | `engine_for(config)` | 同上 |
+创建入口（Web API `POST /projects`、平台导入、Ops / MCP 建题）统一调用
+`backend/projects/store.py` 的 `create_project`：只创建契约，不写 Fact / Intent。
+`runtime.max_members_per_project`（默认 3）是单个项目同时运行的成员数的唯一上限；自动派发、planner 直派和手工派发共用它。旧的 `runtime.member_agents` 字段已移除，旧配置中的该键加载时忽略。
 
-`engine_for` 读 `runtime.foundation_enabled`（默认 `true`）；为 `true` 时新项目走 foundation，为 `false` 时继续创建 legacy 项目（`backend/foundation/runtime.py:10`-`13`、`backend/core/config.py:81`）。`foundation_member_agents` 控制单个 foundation 项目同时运行的成员数（1–2，`backend/core/config.py:82`）。
+### 6.2 迁移 `20261212_0024`
 
-### 6.2 两条创建分支
+升级做三件事，且都不可逆：
 
-- **foundation**：`create_project` 不写 Fact，改为创建契约：普通题目生成 flag 项，带 `Setup` 的渗透项目从目标列表生成 goal 项，然后 `create_contract` 把 `engine` 置为 `foundation`（`backend/blackboard/graph_store.py:172`-`194`）。
-- **legacy**：保持原逻辑，写 `origin` / `goal` Fact（`backend/blackboard/graph_store.py:195`-`197`），由 Intent 调度和 goal 边完成判定。
+1. 建 `foundation_*` 五张表，加 `projects.task_engine` / `projects.verdict` 两列，删掉成员消息表对 `intents` 的旧外键。
+2. `TRUNCATE competition_challenges, competition_runs CASCADE` 后 `DELETE FROM projects`：旧项目、竞赛历史与它们的会话/记忆归属一并清空。
+3. `DROP TABLE` 黑板六表。
 
-foundation 项目不使用 `facts` / `intents` 表：成员的事实动作写 `member_claim` 观测，方向动作写 `work_proposal` 观测，工作通过 `foundation_work` 派发（测试 `tests/test_foundation_flow.py` 对此有断言）。
+降级只重建空的黑板表并删掉 foundation 表，不恢复数据；数据只能从备份恢复。
+新装库不会创建黑板表，因此 `0002` / `0023` 这两个历史迁移对缺失的黑板表做了跳过处理。
 
-### 6.3 旧项目兼容
+### 6.3 备份与恢复
 
-- **不迁移历史**：迁移 `20261212_0024` 只做结构变更（建 foundation 表、加 `projects.engine` / `projects.verdict` 列、清理一条旧的成员消息外键），不回填旧项目、不导入 Fact/Intent、不生成契约；`scripts/migrate_legacy_data.py` 也没有 foundation 分支。
-- **不删表**：黑板表（`facts`、`intents`、`intent_sources` 等）继续存在；foundation 表只随项目删除级联清理。
-- **不改旧判定**：legacy 项目继续走 `verify_flag`（必须有 goal 边）和 `accept_verified_flag`（同样检查 goal 边），foundation 项目才跳过 goal 边检查（`backend/core/ipc.py:84`-`106`、`109`-`131`、`:93`-`96`）。
-- **只读兼容**：foundation 相关代码对 legacy 项目只读取 `projects.engine` 做分支，不写 foundation 表；legacy 项目继续由黑板引擎调度。配置注释也写明 legacy 项目保持黑板引擎并保持可读（`backend/config/config.example.yml:35`-`38`）。
-- **不提供切换入口**：已有项目的 `engine` 在创建时固定，没有 API、命令或迁移把它改成另一种引擎；`foundation_enabled=false` 只影响之后新建的项目。
+升级前必须备份。仓库提供 `scripts/backup_db.sh`（在 postgres 容器内执行）：
 
-> 注意：`projects.engine` 是“任务引擎”；`backend/core/engine_lease.py` 里的 engine lease 是项目执行所有权，两者不是同一概念。
+- `pg_dump -Fc` 自定义格式整库、`pg_dump -Fp` 明文 SQL；
+- 每张表导出一份 JSONL 打进 `legacy-export-<ts>.tar.gz`，并附 `_rowcounts.txt`。
+
+恢复：`pg_restore -d <新库> ipc-<ts>.dump`；JSONL 用 `COPY ... FROM` 或逐行回灌。
+2026-12-12 的替换备份在 `data/backups/`（在 `.gitignore` 内），校验以该目录的行数文件为准。
+
+> 注意：`projects.engine_kind` 是调度所有权租约（`solo` / `competition`，见 `backend/core/engine_lease.py`），与任务引擎无关。
 
 ## 7. 文件索引与关键函数
+
+> 行号基于 2026-12-12「移除黑板引擎」之后的快照；若与代码不符，以文件名与符号名为准。
 
 ### 7.1 `backend/foundation/`
 
 | 文件:行 | 关键符号 | 职责 |
 | --- | --- | --- |
 | `backend/foundation/models.py:50` | `Contract`；`:65` `Item`；`:77` `Observation`；`:97` `Judgment`；`:106` `Work` | 数据类；结果、kind、观测类型、来源、工作状态、引擎名常量 |
-| `backend/foundation/schema.py:3` | `FOUNDATION_SCHEMA` | 5 张表、索引、`projects.engine` / `projects.verdict` 兼容语句（`:89`-`94`） |
+| `backend/foundation/schema.py` | `FOUNDATION_SCHEMA`、`FOUNDATION_COMPATIBILITY_STATEMENTS` | 5 张表与索引；`projects.task_engine` / `projects.verdict` 兼容语句 |
 | `backend/foundation/store.py:110` | `create_contract`；`:186` `current_contract`；`:241` `record`；`:299` `save_judgments`；`:354` `ensure_work`；`:410` `claim_work`；`:431` `adopt_work`；`:445` `heartbeat_work`；`:459` `release_work`；`:471` `finish_work`；`:486` `expire_work` | 契约版本、观测去重追加、判断 upsert、工作租约与计数 |
 | `backend/foundation/evaluator.py:168` | `evaluate`；`:212` `aggregate`；`:32` `_flag`；`:80` `_goal`；`:149` `_objective`；`:236` `open_required_items` | 纯函数判定与总体判定 |
 | `backend/foundation/contracts.py:17` | `flag_items`；`:30` `goal_items`；`:53` `work_question`；`:12` `item_key_for_goal` | 按项目类型生成验收项和工作问题 |
@@ -246,16 +252,16 @@ foundation 项目不使用 `facts` / `intents` 表：成员的事实动作写 `m
 | `backend/foundation/controller.py:11` | `recompute`；`:37` `ensure_work`；`:56` `settle`；`:67` `close_ready`；`:72` `summary` | 控制循环入口与项目摘要 |
 | `backend/foundation/completion.py:12` | `close` | 唯一结案门 |
 | `backend/foundation/context.py:73` | `member_view`；`:131` `planner_view`；`:67` `strip_legacy`；`:12` `RULES` | 成员上下文与规划看板；剥离黑板字段 |
-| `backend/foundation/runtime.py:10` | `engine_for`；`:16` `project_engine`；`:24` `project_is_foundation`；`:98` `record_flag`；`:133` `record_platform_receipt` | 编排/API 胶水；当前生产接线主要使用 `engine_for` / `project_is_foundation` |
+| `backend/foundation/runtime.py` | `bootstrap`、`judge`、`member_context`、`record_flag`、`record_platform_receipt`、`supported` | 编排/API 胶水；生产路径多数直接调用 store / controller / ledger |
 | `backend/foundation/pentest_bridge.py:13` | `ensure_goal_item`；`:41` `record_evidence`；`:53` `record_finding`；`:72` `record_proof` | 渗透域记录 → 验收项/观测 |
 
 ### 7.2 接线点
 
 | 位置 | 关键符号 | 作用 |
 | --- | --- | --- |
-| `backend/blackboard/graph_store.py:142` | `create_project`；`:172` 引擎分支；`:186` 建契约 | 建题分流：foundation 写契约，legacy 写 Fact |
+| `backend/projects/store.py` | `create_project`、`project_detail`、`project_summaries`、`list_members` | 项目存储层：建题只写契约，成员席位由工作租约派生 |
 | `backend/api/project.py:70` | `_foundation_payload`；`:120` `create_project`；`:150`/`:192` 详情附加 | 建题响应与项目详情的只读投影（会触发重算） |
-| `backend/api/graph.py:66` | `_foundation_review` | 终态项目复盘：判断 → checks，观测 → events |
+| `backend/core/review.py` | `review`、`event_page`、`timeline` | 终态项目复盘：判断 → checks，观测 → events；`backend/api/graph.py` 只做 HTTP 适配 |
 | `backend/core/orchestration/dispatch.py:320` | `_dispatch_foundation`；`:295` `_close_foundation`；`:328`-`329` 回收租约并 settle | 调度：结案检查、工作回收与派发 |
 | `backend/core/orchestration/completion.py:67` | `_finalize_foundation`；`:302` `_record_platform_observation`；`:319` 回执；`:329` 拒绝 | 平台判题观测与完成中枢接线 |
 | `backend/core/orchestration/members.py:549` | `_record_member_assignment`；`:559` `claim_work`；`:607` `_release_member_assignment`；`:622` `release_work` | 成员席位 ↔ 工作租约 |
@@ -269,11 +275,11 @@ foundation 项目不使用 `facts` / `intents` 表：成员的事实动作写 `m
 | `backend/members/execution/progress.py:30` | `_claim`；`:35` adopt/claim；`:69` `_heartbeat`；`:81` 续租；`:117` `_release`；`:120` 释放 | 执行期间的工作租约 |
 | `backend/members/execution/context.py:28` | `FOUNDATION_TASK_CONTRACT`；`:455` 构建 foundation 视图；`:558` 注入 | 成员轮次上下文 |
 | `backend/pentest/store.py:182` | `_foundation_bridge`；`:188` `_foundation_recompute`；`:275` `record_proof`；`:279` `foundation_close` | 渗透域写入后镜像观测并结案 |
-| `backend/blackboard/models.py:122` | `ProjectDetail.foundation` | API 投影字段 |
-| `backend/core/config.py:81` | `foundation_enabled`；`:82` `foundation_member_agents` | 新项目引擎与并发成员数 |
+| `backend/projects/models.py` | `ProjectDetail.foundation`、`MemberSeat` | API 投影字段；成员席位由工作租约派生 |
+| `backend/core/config.py` | `runtime.max_members_per_project` | 单项目并发成员数（唯一上限，默认 3） |
 | `backend/persistence/schema.py:367` | `*FOUNDATION_SCHEMA` | 启动时建表 |
 | `backend/persistence/migrations/versions/20261212_0024_foundation.py:21` | `upgrade` | 迁移入口（`:22` 执行兼容语句与建表） |
-| `backend/api/platform.py:115`、`backend/ops/service.py:1251`、`backend/ops/ipc_mcp.py:409` | `engine_for(...)` | 其他建题入口 |
+| `backend/api/platform.py`、`backend/ops/service.py`、`backend/ops/ipc_mcp.py` | `create_project(...)` | 其他建题入口，统一写契约 |
 
 相关测试：`tests/test_foundation_evaluator.py`（判定规则）、`tests/test_foundation_store.py`（版本、去重、租约）、`tests/test_foundation_flow.py`（从建题到判断结案的完整流程，并断言 foundation 项目不写 Fact/Intent）。
 
@@ -286,5 +292,5 @@ foundation 项目不使用 `facts` / `intents` 表：成员的事实动作写 `m
 - 默认契约只生成 `flag` 与 `goal` 项；`objective` 类型只有判定分支，且没有生成入口。
 - 契约版本化机制存在，但当前只在建项目时创建 v1；没有改契约/撤项入口，渗透新增目标走 `add_item` 追加。
 - 工作单元类型目前只有 `investigate`，`delivery` 只带验收项 key 和 kind。
-- `backend/foundation/runtime.py` 除 `engine_for` / `project_engine` / `project_is_foundation` 外的封装函数（`bootstrap`、`judge`、`member_context`、`project_summary`、工作租约包装、`record_flag`、`record_platform_receipt`、`supported`）目前没有生产调用方；生产路径直接调用 store/controller/ledger。
-- 没有自动撤证、自动重新打开或状态回滚；没有历史数据迁移；没有把 legacy 项目转成 foundation 项目的入口。
+- `backend/foundation/runtime.py` 的封装函数（`bootstrap`、`judge`、`member_context`、`project_summary`、工作租约包装、`record_flag`、`record_platform_receipt`、`supported`）多数没有生产调用方；生产路径直接调用 store / controller / ledger。
+- 没有自动撤证、自动重新打开或状态回滚；迁移不保留旧项目数据，旧项目只能从备份恢复。

@@ -3,9 +3,12 @@ from __future__ import annotations
 from psycopg.types.json import Jsonb
 
 from backend.competition.plans import plan_outcome, progress_metadata
+from backend.competition.stall_guard import no_progress_directions
 from backend.competition.recall import recall_for_challenge
-from backend.memory.recall import format_method, recall_for_project
 from backend.competition.services.support import _timestamp
+from backend.foundation import store as foundation_store
+from backend.foundation.models import OBS_OPERATOR_HINT, SOURCE_OPERATOR
+from backend.memory.recall import format_method, recall_for_project
 
 
 class CompetitionPlanningMixin:
@@ -41,11 +44,15 @@ class CompetitionPlanningMixin:
                 continue
             runtime = getattr(self.state.config, "runtime", None)
             threshold = getattr(runtime, "graph_idle_empty_plans", 6)
+            nudge_at = int(getattr(runtime, "no_progress_nudge_plans", 3) or 0)
+            recall_at = threshold
+            if threshold and 0 < nudge_at < threshold:
+                recall_at = min(threshold, nudge_at)
             tactics = []
             if (
                 threshold
                 and not metadata.get("recall_before_exhausted")
-                and int(metadata.get("idle_plans", 0)) + len(events) >= threshold
+                and int(metadata.get("idle_plans", 0)) + len(events) >= recall_at
             ):
                 # Recall may acquire another pooled connection. Never do that while
                 # holding the run lock: fenced member writers can occupy the pool.
@@ -101,6 +108,7 @@ class CompetitionPlanningMixin:
     ):
         runtime = getattr(self.state.config, "runtime", None)
         threshold = getattr(runtime, "graph_idle_empty_plans", 6)
+        nudge_at = int(getattr(runtime, "no_progress_nudge_plans", 3) or 0)
         if connection is None and tactics is None:
             tactics = self._recall_tactics(challenge)
         with self.store.plan_transaction(run["id"], connection) as conn:
@@ -133,10 +141,26 @@ class CompetitionPlanningMixin:
                 exempt=exempt,
                 task_id=task_id,
             )
+            idle_plans = int(meta.get("idle_plans") or 0)
+            nudge_due = bool(
+                nudge_at
+                and nudge_at < threshold
+                and idle_plans >= nudge_at
+                and not meta.get("no_progress_nudged")
+            )
+            if nudge_due:
+                meta["no_progress_nudged"] = True
+                meta["no_progress_nudge_count"] = int(
+                    meta.get("no_progress_nudge_count") or 0
+                ) + 1
             row = conn.execute(
                 "UPDATE competition_challenges SET metadata=%s WHERE id=%s RETURNING *",
                 (Jsonb(meta), row["id"]),
             ).fetchone()
+            if nudge_due:
+                self._emit_no_progress_nudge(
+                    run, row, idle_plans, tactics or [], connection=conn,
+                )
             if int(meta.get("idle_plans", 0)) >= threshold:
                 if not meta.get("recall_before_exhausted"):
                     conn.execute(
@@ -153,8 +177,15 @@ class CompetitionPlanningMixin:
                             connection=conn,
                         )
                         row = conn.execute(
-                            "UPDATE competition_challenges SET metadata=metadata || '{\"idle_plans\":0}'::jsonb WHERE id=%s RETURNING *",
-                            (row["id"],),
+                            "UPDATE competition_challenges SET metadata=metadata || %s WHERE id=%s RETURNING *",
+                            (
+                                Jsonb({
+                                    "idle_plans": 0,
+                                    "no_progress_nudged": False,
+                                    "hang_streak": 0,
+                                }),
+                                row["id"],
+                            ),
                         ).fetchone()
                         self.store._plan_event(
                             conn,
@@ -171,21 +202,57 @@ class CompetitionPlanningMixin:
                 )
             return row
 
-    def _settle_plan(
-        self, run, challenge, plan, since_sig, turn_facts, *, connection=None
-    ):
-        after = turn_facts.get("signature") or self.store.progress_signature(
+    def _emit_no_progress_nudge(self, run, row, idle_plans, tactics, *, connection):
+        recalled = [format_method(p) for p in tactics if p]
+        directions = no_progress_directions(idle_plans, recalled)
+        count = int((row["metadata"] or {}).get("no_progress_nudge_count") or 0)
+        self.store.append_plan(
+            run["id"],
+            row["id"],
+            source="policy",
+            diagnosis=f"连续 {idle_plans} 个任务无进展 · 催换方向",
+            directions=directions,
+            evidence={
+                "no_progress_nudge": True,
+                "idle_plans": idle_plans,
+                "nudge_count": count,
+            },
+            connection=connection,
+        )
+        foundation_store.record(
+            connection,
+            row["project_id"],
+            kind=OBS_OPERATOR_HINT,
+            source_kind=SOURCE_OPERATOR,
+            source_ref="stall-guard",
+            payload={"content": directions[0], "creator": "stall-guard"},
+            dedupe_key=f"no_progress_nudge:{row['id']}:{count}",
+        )
+        self.store._plan_event(
+            connection,
+            run["id"],
+            "challenge.no_progress_nudged",
+            {
+                "challenge_id": row["id"],
+                "idle_plans": idle_plans,
+                "recalled": len(recalled),
+                "nudge_count": count,
+            },
+        )
+
+    def _settle_plan(self, run, challenge, plan, since_sig, turn, *, connection=None):
+        after = turn.get("signature") or self.store.progress_signature(
             challenge, connection=connection
         )
-        # A plan is assessed against its creation snapshot, not arbitrary prior graph history.
+        # A plan is assessed against its creation snapshot, not arbitrary prior history.
         before = (plan.get("evidence") or {}).get("progress_sig", since_sig)
-        outcome = plan_outcome(plan, before, after, turn_facts)
+        outcome = plan_outcome(plan, before, after, turn)
         runtime = getattr(self.state.config, "runtime", None)
         updated = self.store.settle_plan(
             plan,
             outcome,
             evidence={
-                "last_task_id": turn_facts.get("task_id"),
+                "last_task_id": turn.get("task_id"),
                 "last_signature": after,
             },
             refresh_misses=getattr(runtime, "plan_bind_refresh_misses", 3),
@@ -196,17 +263,22 @@ class CompetitionPlanningMixin:
         return updated
 
     def _reinject_binding(self, challenge, plan, *, connection=None):
-        from backend.blackboard import graph_store
-
         bans = plan.get("ban_repeats") or []
         text = f"【约束收紧 · 第 {plan['misses']} 次】"
         text += (
             "【约束】禁止重复：" + "；".join(bans)
             if bans
-            else "请认领并执行指定 Intent：" + "、".join(plan["must_intents"])
+            else "请认领并执行指定工作单元：" + "、".join(plan["must_intents"])
         )
         with self.store.plan_transaction(plan["run_id"], connection) as conn:
-            graph_store.create_hint(conn, challenge["project_id"], text, "diamond")
+            foundation_store.record(
+                conn,
+                challenge["project_id"],
+                kind=OBS_OPERATOR_HINT,
+                source_kind=SOURCE_OPERATOR,
+                source_ref="diamond",
+                payload={"content": text, "creator": "diamond"},
+            )
 
     def _cleanup_exhausted(self, run):
         for row in self.store.challenges(run["id"]):
@@ -241,8 +313,7 @@ class CompetitionPlanningMixin:
         must_intents=(),
         ban_repeats=(),
     ):
-        """Human steering creates a durable binding with validated intent ids."""
-        from backend.blackboard import edge_store
+        """Human steering creates a durable binding with validated work ids."""
         from backend.competition.store import CompetitionConflict
 
         with self._tick_lock, self.store.plan_transaction(run_id) as conn:
@@ -263,10 +334,14 @@ class CompetitionPlanningMixin:
             ).fetchone()
             if not challenge or challenge["state"] not in {"ready", "solving"}:
                 raise CompetitionConflict("challenge is not available for steering")
+            work_ids = {
+                str(item.id)
+                for item in foundation_store.open_work(conn, challenge["project_id"])
+            }
             for iid in must_intents:
-                if edge_store.get_intent(conn, challenge["project_id"], iid) is None:
+                if str(iid) not in work_ids:
                     raise ValueError(
-                        "must_intents must contain this challenge's intent ids"
+                        "must_intents must contain this challenge's open work ids"
                     )
             owner = conn.execute(
                 "SELECT member FROM competition_assignments WHERE challenge_id=%s AND role='primary' AND released_at IS NULL",

@@ -14,6 +14,7 @@ from backend.core.config import (
     SelectedReasoningEffort,
 )
 from backend.core.state import AppState
+from backend.core.start_mode import current_start_mode, workspace_modes
 
 router = APIRouter(tags=["config"])
 
@@ -36,6 +37,9 @@ class LimitsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     max_concurrent_tasks: int | None = None
     total_cpu: int | None = None
+    # Sandbox egress switch: False gives every container created from now on
+    # network_mode="none" without touching containers already running.
+    network: bool | None = None
 
 
 class ConfigUpdate(BaseModel):
@@ -68,7 +72,10 @@ def _config_view(state: AppState) -> dict:
     cfg = state.config
     shared = cfg.member or LLMConfig()
     backup = cfg.member_backup
+    mode = current_start_mode()
     return {
+        "start_mode": mode,
+        "workspace_modes": list(workspace_modes(mode)),
         "member_config_conflict": cfg.member_config_conflict,
         "member": {
             **shared.model_dump(exclude={"api_key"}),
@@ -179,6 +186,12 @@ def _apply(llm, upd: LLMUpdate) -> None:
 
 @router.put("/config")
 def update_config(body: ConfigUpdate, state: AppState = _GET_STATE_DEPENDENCY):
+    with state.config_lock:
+        state.save_config(_candidate_config(body, state))
+        return _config_view(state)
+
+
+def _candidate_config(body: ConfigUpdate, state: AppState) -> AppConfig:
     cfg = state.config.model_copy(deep=True)
     if body.remove_members:
         raise HTTPException(400, "The ten Member identities are fixed.")
@@ -235,14 +248,12 @@ def update_config(body: ConfigUpdate, state: AppState = _GET_STATE_DEPENDENCY):
                 for error in exc.errors(include_input=False, include_context=False, include_url=False)
             )
             raise HTTPException(400, detail) from exc
-    state.config = AppConfig.model_validate(cfg.model_dump())
-    state.save_config()
-    return _config_view(state)
+    return AppConfig.model_validate(cfg.model_dump())
 
 
 @router.post("/config/health")
 def health_check(state: AppState = _GET_STATE_DEPENDENCY):
-    """Validate each configured LLM endpoint (Seed.md 启动时需要校验每个 LLM 的 health)."""
+    """Validate the health of every configured LLM endpoint."""
     from backend.members.adapters import health_check as adapter_health
 
     results = {}

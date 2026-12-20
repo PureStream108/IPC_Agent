@@ -44,7 +44,7 @@ def wsrx_remotes(instance: dict[str, Any], client: Ret2ShellClient) -> list[str]
     """wsrx websocket URLs for one instance.
 
     Handles both shapes: explicit ``ws://``/``wss://`` entries inside
-    ``exposed_ports`` (GZCTF-style platform proxy) and the ret2shell shape
+    ``exposed_ports`` (platform proxy entries) and the ret2shell shape
     where the instance carries a ``traffic`` token plus ``ports``.
     """
 

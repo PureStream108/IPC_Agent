@@ -1,5 +1,8 @@
+name: ipc_agent
+
 services:
   ipc-postgres:
+    container_name: ipc-postgres
     image: postgres:16-alpine
     ports:
       - "15432:5432"
@@ -17,11 +20,13 @@ services:
     restart: unless-stopped
 
   ipc-task-image:
+    container_name: ipc-task-image
     build:
       context: .
       dockerfile: docker/member/Dockerfile
       args:
-        IPC_TOOLSET: ${IPC_TOOLSET:-full}
+        START_MODE: ${START_MODE:-Pentest}
+        IPC_TOOLSET: ${IPC_TOOLSET:-}
         IPC_TASK_BASE: ${IPC_TASK_BASE:-kalilinux/kali-rolling:latest}
         GITHUB_MIRROR: ${IPC_GITHUB_MIRROR:-https://github.com}
         GITHUB_RELEASE_PROXY: ${IPC_GITHUB_RELEASE_PROXY:-https://gh-proxy.com/}
@@ -29,7 +34,7 @@ services:
         PLAYWRIGHT_DOWNLOAD_HOST: ${IPC_PLAYWRIGHT_HOST:-https://cdn.playwright.dev}
         NPM_REGISTRY: ${IPC_NPM_REGISTRY:-https://registry.npmjs.org}
         NODE_MIRROR: ${IPC_NODE_MIRROR:-https://nodejs.org/dist}
-    image: ipc-task:latest
+    image: ipc-task:${START_MODE:-Pentest}
     command: ["true"]
     restart: "no"
 
@@ -38,14 +43,17 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
+        START_MODE: ${START_MODE:-Pentest}
         INSTALL_WSRX: ${IPC_INSTALL_WSRX:-1}
-    image: ipc-ctfagent:latest
+    image: ipc-agent:latest
     container_name: ipc-app
     ports:
       - "8000:8000"
     environment:
       - IPC_ROOT=/app
       - IPC_ARTIFACT_ROOT=/app/data/artifacts
+      - START_MODE=${START_MODE:-Pentest}
+      - IPC_TASK_IMAGE=ipc-task:${START_MODE:-Pentest}
       - IPC_DATABASE_URL=${IPC_DATABASE_URL:-postgresql://ipc:ipc@ipc-postgres:5432/ipc}
       # Optional ret2shell deployment defaults. The Member MCP is registered only
       # when BASE_URL, GAME_ID and USERNAME (or TOKEN) are all set; an IPC

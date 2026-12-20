@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-SIGNAL_KEYS = ("facts", "intents", "flags")
+SIGNAL_KEYS = ("observations", "work", "flags")
 
 
 def grew(before: dict, after: dict) -> bool:
@@ -40,6 +40,7 @@ def progress_metadata(
     previous = result.get("progress_sig")
     if previous is None or grew(previous, signature):
         result.update(idle_plans=0, progress_sig=signature, idle_since=None)
+        result.update(hang_streak=0, no_progress_nudged=False)
         if previous is not None:
             result["recall_before_exhausted"] = False
     elif not exempt and (not task_id or task_id not in seen):

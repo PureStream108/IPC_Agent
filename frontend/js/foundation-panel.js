@@ -1,9 +1,4 @@
-// Read-only "契约 / 验收" panel for foundation-engine projects.
-//
-// renderFoundationPanel(detail) is the single entry point used by the project
-// detail view. It is a pure function: it never touches the DOM and returns null
-// whenever the panel must stay invisible, so a backend that has not wired the
-// foundation field yet produces no markup at all -- never an empty shell.
+// Read-only "契约 / 验收" panel built from the project detail foundation payload.
 function foundationPanelValue(value) {
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -36,6 +31,17 @@ const FOUNDATION_POLICY_LABELS = {
 };
 
 const FOUNDATION_KIND_LABELS = {flag: 'FLAG', goal: '目标', objective: '总体目标'};
+
+const FOUNDATION_WORK_LABELS = {open: '待领取', claimed: '进行中', done: '已完成', dropped: '已放弃'};
+
+const FOUNDATION_WORK_CLASSES = {
+  open: 'bg-slate-100 text-slate-600',
+  claimed: 'bg-amber-50 text-amber-700',
+  done: 'bg-emerald-50 text-emerald-700',
+  dropped: 'bg-rose-50 text-rose-600',
+};
+
+const FOUNDATION_WORK_ORDER = ['open', 'claimed', 'done', 'dropped'];
 
 function foundationPanelDescription(item) {
   const candidates = [
@@ -73,25 +79,20 @@ function foundationPanelItem(item, index) {
   };
 }
 
-// The engine travels on the detail, on its project summary or inside the
-// foundation payload itself, depending on how far the backend wiring has gone.
-function foundationPanelEngine(detail, foundation) {
-  const candidates = [
-    detail.engine,
-    detail.project && typeof detail.project === 'object' ? detail.project.engine : '',
-    foundation && typeof foundation === 'object' ? foundation.engine : '',
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate) return candidate;
-  }
-  return '';
+function foundationPanelWork(counts) {
+  const raw = counts && typeof counts === 'object' && !Array.isArray(counts) ? counts : {};
+  return FOUNDATION_WORK_ORDER.filter(status => Number(raw[status]) > 0).map(status => ({
+    status,
+    label: FOUNDATION_WORK_LABELS[status],
+    class: FOUNDATION_WORK_CLASSES[status],
+    count: Number(raw[status]),
+  }));
 }
 
 function renderFoundationPanel(detail) {
   if (!detail || typeof detail !== 'object') return null;
   const foundation = detail.foundation;
   if (!foundation || typeof foundation !== 'object' || Array.isArray(foundation)) return null;
-  if (foundationPanelEngine(detail, foundation) !== 'foundation') return null;
 
   const version = foundationPanelValue(foundation.version).trim();
   const policy = foundationPanelValue(foundation.policy).trim();
@@ -99,9 +100,8 @@ function renderFoundationPanel(detail) {
   const objective = foundationPanelValue(foundation.objective).trim();
   const scope = foundationPanelValue(foundation.scope).trim();
   const items = (Array.isArray(foundation.items) ? foundation.items : []).map(foundationPanelItem);
-  // "foundation: {}" carries no contract version, item or scope yet; stay quiet
-  // instead of reserving an empty card while the backend field is being wired.
-  if (!version && !policy && !verdict && !objective && !scope && !items.length) return null;
+  const work = foundationPanelWork(foundation.work_counts);
+  if (!version && !policy && !verdict && !objective && !scope && !items.length && !work.length) return null;
 
   const meta = [];
   if (version) meta.push('契约 v' + version);
@@ -119,6 +119,7 @@ function renderFoundationPanel(detail) {
     objective,
     scope,
     items,
+    work,
   };
 }
 

@@ -14,6 +14,31 @@ _WARMED_IMAGES: set[str] = set()
 _WARM_LOCK = threading.Lock()
 
 
+def _inspect_via_socket(target: str) -> bool | None:
+    """Inspect an image over the Docker Engine socket; None means fall back."""
+    try:
+        import http.client
+        import socket
+        from urllib.parse import quote
+
+        class _UnixHTTPConnection(http.client.HTTPConnection):
+            def connect(self) -> None:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.settimeout(self.timeout)
+                self.sock.connect("/var/run/docker.sock")
+
+        connection = _UnixHTTPConnection("localhost", timeout=5)
+        try:
+            connection.request("GET", f"/images/{quote(target, safe='')}/json")
+            response = connection.getresponse()
+            response.read()
+            return response.status == 200
+        finally:
+            connection.close()
+    except Exception:
+        return None
+
+
 def _safe_segment(value: str) -> str:
     text = _SAFE_SEGMENT.sub("_", value).strip("._")
     return text or "workspace"
@@ -88,12 +113,17 @@ class ContainerPool:
         with _WARM_LOCK:
             if target in _WARMED_IMAGES:
                 return
-        try:
-            subprocess.run(
-                ["docker", "image", "inspect", "--format", "{{.Id}}", target],
-                capture_output=True, text=True, timeout=30, check=True,
-            )
-        except (OSError, subprocess.SubprocessError):
+        inspected = _inspect_via_socket(target)
+        if inspected is None:
+            try:
+                subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{.Id}}", target],
+                    capture_output=True, text=True, timeout=30, check=True,
+                )
+                inspected = True
+            except (OSError, subprocess.SubprocessError):
+                return
+        elif not inspected:
             return
         with _WARM_LOCK:
             _WARMED_IMAGES.add(target)

@@ -2,60 +2,133 @@ from __future__ import annotations
 
 import yaml
 
-from backend.blackboard.models import ProjectDetail
 from backend.core.redaction import redact_flag
+from backend.foundation import store as foundation_store
 
 
-def export_yaml(detail: ProjectDetail) -> str:
-    origin = next((f.description for f in detail.facts if f.id == "origin"), "")
-    goal = next((f.description for f in detail.facts if f.id == "goal"), "")
+def _load(db, project_id: str):
+    with db.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        row = conn.execute("SELECT * FROM projects WHERE id = %s", (project_id,)).fetchone()
+        if row is None:
+            return None
+        contract, items = foundation_store.current_contract(conn, project_id)
+        observations = foundation_store.observations(conn, project_id)
+        work = conn.execute(
+            "SELECT * FROM foundation_work WHERE project_id = %s ORDER BY id", (project_id,)
+        ).fetchall()
+    return row, contract, items, observations, work
+
+
+def export_yaml(db, project_id: str) -> str | None:
+    loaded = _load(db, project_id)
+    if loaded is None:
+        return None
+    row, contract, items, observations, work = loaded
     data: dict = {
-        "project": {"title": detail.project.title, "category": detail.project.category,
-                    "origin": origin, "goal": goal}
+        "project": {
+            "title": row["title"],
+            "category": row["category"],
+            "status": row["status"],
+            "verdict": row.get("verdict"),
+        }
     }
-    if detail.hints:
-        data["hints"] = [{"content": h.content, "creator": h.creator} for h in detail.hints]
-    data["facts"] = [{"id": f.id, "description": f.description} for f in detail.facts]
-    if detail.intents:
-        data["intents"] = [
-            {"from": i.from_, "to": i.to, "description": i.description,
-             "creator": i.creator, "worker": i.worker}
-            for i in detail.intents
+    if contract is not None:
+        data["contract"] = {
+            "version": contract.version,
+            "objective": contract.objective,
+            "scope": contract.scope,
+            "policy": contract.policy,
+            "items": [
+                {"key": item.key, "kind": item.kind, "required": item.required} for item in items
+            ],
+        }
+    data["observations"] = [
+        {
+            "id": observation.id,
+            "kind": observation.kind,
+            "source": observation.source_kind,
+            "item": observation.item_key,
+            "payload": observation.payload,
+        }
+        for observation in observations
+    ]
+    if work:
+        data["work"] = [
+            {"id": int(entry["id"]), "item": entry["item_key"], "status": entry["status"],
+             "member": entry["member"]}
+            for entry in work
         ]
     return yaml.dump(data, allow_unicode=True, sort_keys=False, default_flow_style=False)
 
 
-def build_timeline(detail: ProjectDetail) -> list[dict]:
-    events: list[dict] = []
-    p = detail.project
-    events.append({"ts": p.created_at, "kind": "project_created",
-                   "label": p.title, "detail": f"category={p.category}", "order": 0})
-
-    facts_by_id = {f.id: f.description for f in detail.facts}
-
-    events.extend(
-        {"ts": a.created_at, "kind": "member_joined",
-         "label": a.name, "detail": f"start={a.start_fact_id or 'origin'}", "order": 1}
-        for a in detail.agents
-        if a.role == "member" and a.created_at
-    )
-
-    for i in detail.intents:
-        events.append({"ts": i.created_at, "kind": "intent_declared",
-                       "label": i.id, "detail": i.description, "order": 2})
-        if i.concluded_at and i.to:
-            if i.to == "goal":
-                events.append({"ts": i.concluded_at, "kind": "flag_found",
-                               "label": redact_flag(p.flag) or "", "detail": i.description, "order": 3})
-            else:
-                events.append({"ts": i.concluded_at, "kind": "intent_concluded",
-                               "label": i.id, "detail": facts_by_id.get(i.to, ""), "order": 3})
-
-    if p.wp_path:
-        events.append({"ts": p.updated_at, "kind": "wp_written", "label": p.wp_path, "detail": "", "order": 4})
-    if p.status == "solved":
-        events.append({"ts": p.flag_verified_at or p.updated_at, "kind": "solved", "label": p.title,
-                       "detail": redact_flag(p.flag) or "", "order": 5})
-
-    events.sort(key=lambda e: (e["ts"], e["order"]))
+def build_timeline(db, project_id: str) -> list[dict] | None:
+    loaded = _load(db, project_id)
+    if loaded is None:
+        return None
+    row, contract, items, observations, work = loaded
+    events: list[dict] = [
+        {
+            "ts": row["created_at"],
+            "kind": "project_created",
+            "label": row["title"],
+            "detail": f"category={row['category']}",
+            "order": 0,
+        }
+    ]
+    if contract is not None:
+        events.append(
+            {
+                "ts": contract.created_at,
+                "kind": "contract_declared",
+                "label": f"v{contract.version}",
+                "detail": contract.objective,
+                "order": 1,
+            }
+        )
+    for entry in work:
+        events.append(
+            {
+                "ts": entry["created_at"],
+                "kind": "work_opened",
+                "label": f"w{entry['id']}",
+                "detail": entry["question"],
+                "order": 2,
+            }
+        )
+        if entry["status"] in ("done", "dropped"):
+            events.append(
+                {
+                    "ts": entry["updated_at"],
+                    "kind": "work_closed",
+                    "label": f"w{entry['id']}",
+                    "detail": entry["status"],
+                    "order": 3,
+                }
+            )
+    for observation in observations:
+        events.append(
+            {
+                "ts": observation.observed_at,
+                "kind": observation.kind,
+                "label": observation.ref,
+                "detail": observation.source_ref,
+                "order": 4,
+            }
+        )
+    if row["wp_path"]:
+        events.append(
+            {"ts": row["updated_at"], "kind": "wp_written", "label": row["wp_path"], "detail": "", "order": 5}
+        )
+    if row["status"] in ("solved", "completed"):
+        events.append(
+            {
+                "ts": row["flag_verified_at"] or row["updated_at"],
+                "kind": row["status"],
+                "label": row["title"],
+                "detail": redact_flag(row["flag"]) or "",
+                "order": 6,
+            }
+        )
+    events.sort(key=lambda event: (str(event["ts"] or ""), event["order"]))
     return events

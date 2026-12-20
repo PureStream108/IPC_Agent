@@ -10,8 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from backend.api.deps import get_state
-from backend.blackboard import graph_store
-from backend.foundation.runtime import engine_for
+from backend.projects import store as project_store
 from backend.core.state import AppState
 from backend.platform.adapter import PlatformAdapter
 from backend.platform.errors import PlatformError
@@ -104,7 +103,7 @@ def import_challenges(body: ImportRequest, state: AppState = _GET_STATE_DEPENDEN
                 origin = body.mapping.list_url
                 if challenge.description:
                     origin = f"{origin}\n\n{challenge.description}"
-                project_id = graph_store.create_project(
+                project_id = project_store.create_project(
                     conn,
                     challenge.title,
                     origin,
@@ -112,7 +111,6 @@ def import_challenges(body: ImportRequest, state: AppState = _GET_STATE_DEPENDEN
                     challenge.category,
                     external_id=challenge.external_id,
                     platform=body.mapping.platform,
-                    engine=engine_for(state.config),
                 )
                 created_project_ids.append(project_id)
                 attachment_dir = state.attachments_dir(project_id)
@@ -120,7 +118,7 @@ def import_challenges(body: ImportRequest, state: AppState = _GET_STATE_DEPENDEN
                 for path in staged.get(challenge.external_id, []):
                     target = attachment_dir / path.name
                     shutil.move(str(path), str(target))
-                    graph_store.create_attachment(
+                    project_store.create_attachment(
                         conn,
                         project_id,
                         target.name,

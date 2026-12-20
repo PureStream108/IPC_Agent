@@ -19,6 +19,7 @@ from backend.agent.context import (
     should_compact,
 )
 from backend.agent.session import SessionConflict, SessionNeedsRebuild
+from backend.agent.tool_pairs import declared_calls, result_call_ids
 from backend.competition.conversation import (
     CONTINUATION_INSTRUCTION,
     ToolCall,
@@ -111,7 +112,7 @@ class AgentSessionWriter:
     def renew(self) -> bool:
         """Extend this worker's lease so a long turn is not mistaken for death."""
         return bool(
-            self.store.renew_writer(self._session_id, self.owner, self.epoch)
+            self.store.renew_writer(self._session_id, self.owner, self.epoch, seconds=600)
         )
 
     def record_compaction(self, summary, *, token_estimate: int | None = None) -> None:
@@ -842,18 +843,22 @@ class AgentRuntime:
         seen = {call.id for call in known}
         found: list[ToolCall] = []
         for message in messages:
-            if not isinstance(message, dict) or message.get("role") != "assistant":
-                continue
-            for raw in message.get("tool_calls") or []:
-                if not isinstance(raw, dict):
+            for raw in declared_calls(message):
+                if raw.id in completed or raw.id in seen:
                     continue
-                call_id = str(raw.get("id") or "")
-                if not call_id or call_id in completed or call_id in seen:
-                    continue
-                function = raw.get("function") if isinstance(raw.get("function"), dict) else {}
-                found.append(ToolCall(call_id, str(function.get("name") or ""), {}))
-                seen.add(call_id)
+                found.append(ToolCall(raw.id, raw.name, {}))
+                seen.add(raw.id)
         return found
+
+    def _record_unknown_tool_result(self, call: ToolCall, *, reason: str) -> dict[str, Any]:
+        """Persist an unknown outcome for an offered call that has no result yet."""
+        unknown = {"status": "unknown", "reason": reason}
+        result_message = self.adapter.tool_result(call, unknown)
+        self._append(
+            f"tool-result:{call.id}", "tool_result",
+            {"id": call.id, "message": result_message},
+        )
+        return result_message
 
     def _restore_unknown_side_effects(
         self, messages: list[dict[str, Any]]
@@ -866,17 +871,9 @@ class AgentRuntime:
             messages, self._completed_call_ids(), pending
         )
         repaired = [*pending, *dangling]
+        reason = "worker restarted or cancelled before the side-effect result was persisted"
         for call in repaired:
-            unknown = {
-                "status": "unknown",
-                "reason": "worker restarted or cancelled before the side-effect result was persisted",
-            }
-            result_message = self.adapter.tool_result(call, unknown)
-            self._append(
-                f"tool-result:{call.id}", "tool_result",
-                {"id": call.id, "message": result_message},
-            )
-            messages.append(result_message)
+            messages.append(self._record_unknown_tool_result(call, reason=reason))
         if repaired:
             self.writer.save_checkpoint(
                 {"status": "unknown_side_effect", "calls": [call.id for call in repaired]}
@@ -889,35 +886,47 @@ class AgentRuntime:
     ) -> list[dict[str, Any]]:
         """Reattach tool results to the assistant turn that declared them.
 
-        A crash between an assistant ``tool_calls`` batch and its results lets a
-        later user message (the restart directive) and a synthesized ``tool``
-        result land out of order in the durable transcript.  Strict providers
-        reject that projection with an opaque 400 on every replay, so the
-        bootstrap moves each orphaned tool message directly behind its
-        declaring assistant message instead of trusting event order.
+        A crash between an assistant tool-call batch and its results lets a
+        later user message and a synthesized result land out of order in the
+        durable transcript.  Providers reject that projection with an opaque
+        400 on every replay, so move each result directly behind the call(s)
+        that declared it.  Chat Completions batches live in one assistant
+        message; Responses puts consecutive top-level function_call items in
+        one group; Anthropic keeps its tool_use blocks in one assistant message.
         """
         skip: set[int] = set()
         result: list[dict[str, Any]] = []
-        for index, message in enumerate(messages):
+        index = 0
+        while index < len(messages):
             if index in skip:
+                index += 1
                 continue
-            result.append(message)
-            if not isinstance(message, dict) or message.get("role") != "assistant":
+            message = messages[index]
+            calls = declared_calls(message) if isinstance(message, dict) else []
+            if not calls:
+                result.append(message)
+                index += 1
                 continue
-            declared = {
-                str(raw.get("id"))
-                for raw in message.get("tool_calls") or []
-                if isinstance(raw, dict) and raw.get("id")
-            }
-            if not declared:
-                continue
-            for later in range(index + 1, len(messages)):
+            # Consecutive declaration items belong to the same provider batch:
+            # one assistant message in Chat/Anthropic, or adjacent function_call
+            # items in Responses. Reattach their results as one ordered group.
+            group: list[dict[str, Any]] = []
+            declared: set[str] = set()
+            while index < len(messages) and index not in skip:
+                candidate = messages[index]
+                more = declared_calls(candidate) if isinstance(candidate, dict) else []
+                if not more:
+                    break
+                group.append(candidate)
+                declared.update(call.id for call in more)
+                index += 1
+            result.extend(group)
+            for later in range(index, len(messages)):
                 if later in skip:
                     continue
                 candidate = messages[later]
-                if not isinstance(candidate, dict) or candidate.get("role") != "tool":
-                    continue
-                if str(candidate.get("tool_call_id") or "") in declared:
+                result_ids = set(result_call_ids(candidate)) if isinstance(candidate, dict) else set()
+                if result_ids & declared:
                     skip.add(later)
                     result.append(candidate)
         return result
@@ -1048,7 +1057,7 @@ class AgentRuntime:
     def _begin_settlement(
         self, turn_number: int, messages: list[dict[str, Any]]
     ) -> bool:
-        """ARTEX-style wrap-up: the last turns finish work instead of exploring.
+        """Wrap-up at the turn cap: the last turns finish work instead of exploring.
 
         Hitting the turn cap is not completion. Rather than stopping dead on
         the boundary turn, append one wrap-up instruction and allow a bounded
@@ -1350,8 +1359,13 @@ class AgentRuntime:
                 )
                 raise RuntimeError("provider repeated an identical tool batch without progress")
 
-            for call in turn.tools:
+            for index, call in enumerate(turn.tools):
                 if self.cancel.is_set():
+                    for skipped in turn.tools[index:]:
+                        messages.append(self._record_unknown_tool_result(
+                            skipped,
+                            reason="session cancelled before this call was executed",
+                        ))
                     return SessionResult("cancelled", turn_number, last_text)
                 self._record_tool_call(call)
                 output = self.executor.execute(
@@ -1458,8 +1472,15 @@ class AgentRuntime:
                 )
                 raise RuntimeError("provider repeated an identical tool batch without progress")
 
-            for group in self._tool_groups(turn.tools):
+            groups = self._tool_groups(turn.tools)
+            for group_index, group in enumerate(groups):
                 if self.cancel.is_set():
+                    for skipped_group in groups[group_index:]:
+                        for skipped in skipped_group:
+                            messages.append(self._record_unknown_tool_result(
+                                skipped,
+                                reason="session cancelled before this call was executed",
+                            ))
                     return SessionResult("cancelled", turn_number, last_text)
                 messages.extend(await self._run_tool_group(group))
                 if any(self.is_terminal(call.name) for call in group):

@@ -3,8 +3,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from backend.blackboard import graph_store
-from backend.blackboard.models import Fact, ProjectMeta
+from backend.projects import store as project_store
+from backend.projects.models import ProjectMeta
 from backend.memory.memory_seed import FORBIDDEN_MARKERS, load_seed_entries
 from backend.memory.memory_store import MemoryStore
 
@@ -549,17 +549,33 @@ def _variant_fragments(
     return fragments
 
 
-def _evidence_chunks(facts: list[Fact]) -> list[str]:
+def _observation_texts(conn, project_id: str) -> list[str]:
+    from backend.foundation import store as foundation_store
+
+    texts: list[str] = []
+    for observation in foundation_store.observations(conn, project_id):
+        payload = observation.payload or {}
+        text = ""
+        for key in ("summary", "description", "text", "content", "finding", "detail", "note"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+        cleaned = " ".join(text.split())
+        if cleaned:
+            texts.append(cleaned)
+    return texts
+
+
+def _evidence_chunks(evidence: list[str]) -> list[str]:
     chunks: list[str] = []
     budget = MAX_EVIDENCE_CHARS
-    for fact in facts:
-        if str(getattr(fact, "id", "")) in ("origin", "goal"):
+    for text in evidence:
+        cleaned = text[:MAX_FACT_CHARS]
+        if not cleaned or _is_boilerplate(cleaned):
             continue
-        text = " ".join(str(getattr(fact, "description", "") or "").split())[:MAX_FACT_CHARS]
-        if not text or _is_boilerplate(text):
-            continue
-        chunks.append(text)
-        budget -= len(text)
+        chunks.append(cleaned)
+        budget -= len(cleaned)
         if budget <= 0:
             return chunks
     return chunks
@@ -583,7 +599,7 @@ def _short_phrase(phrase: str) -> str:
 
 def distil_memories(
     project: ProjectMeta,
-    facts: list[Fact],
+    evidence: list[str],
 ) -> list[dict]:
     """Turn one finished project into reusable, de-identified memories.
 
@@ -594,7 +610,7 @@ def distil_memories(
     """
 
     entries: list[dict] = []
-    chunks = _evidence_chunks(facts)
+    chunks = _evidence_chunks(evidence)
     techniques = detect_techniques(chunks)
     if techniques:
         evidence_text = "\n".join(chunks)
@@ -689,14 +705,16 @@ def write_memory(
 
     if connection is None:
         with db.connect() as own_connection:
-            detail = graph_store.project_detail(own_connection, project_id)
+            detail = project_store.project_detail(own_connection, project_id)
+            evidence = _observation_texts(own_connection, project_id)
     else:
-        detail = graph_store.project_detail(connection, project_id)
+        detail = project_store.project_detail(connection, project_id)
+        evidence = _observation_texts(connection, project_id)
     if detail is None:
         raise RuntimeError(f"project {project_id} not found")
 
     written = []
-    for entry in distil_memories(detail.project, detail.facts):
+    for entry in distil_memories(detail.project, evidence):
         if _content_seen(memory, entry["category"], entry["content"]):
             continue
         written.append(
