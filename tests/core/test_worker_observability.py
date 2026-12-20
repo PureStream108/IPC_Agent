@@ -135,3 +135,61 @@ def test_view_correlates_delivered_advice_with_following_effective_outcome(state
     assert observability.display_state('stalled', False) == 'stalled_waiting_advice'
     assert observability.display_state('needs_operator', False) == 'needs_operator'
     assert observability.display_state('blocked', False) == 'blocked'
+
+
+@pytest.mark.postgres
+def test_advisor_metrics_aggregate_every_reason_and_status_group(state, monkeypatch):
+    _, pid = _started_project(state, monkeypatch)
+    with state.db.connect() as conn:
+        workers = conn.execute(
+            'SELECT slot, worker_id FROM worker_states WHERE project_id=%s ORDER BY slot',
+            (pid,),
+        ).fetchall()
+        conn.execute(
+            """UPDATE advisor_requests SET attempt_count=1,
+                      created_at=now()-interval '31 minutes',
+                      delivered_at=now()-interval '30 minutes'
+               WHERE project_id=%s AND reason='bootstrap'""",
+            (pid,),
+        )
+        conn.execute(
+            """INSERT INTO advisor_requests(project_id,worker_slot,worker_id,reason,episode,status,
+                                               attempt_count,created_at,delivered_at)
+               VALUES (%s,0,%s,'stall',1,'delivered',2,
+                       now()-interval '28 minutes',now()-interval '26 minutes')""",
+            (pid, workers[0]['worker_id']),
+        )
+        conn.execute(
+            """INSERT INTO advisor_requests(project_id,worker_slot,worker_id,reason,episode,status,
+                                               attempt_count,created_at,delivered_at)
+               VALUES (%s,1,%s,'stall',1,'delivered',1,
+                       now()-interval '24 minutes',now()-interval '21 minutes')""",
+            (pid, workers[1]['worker_id']),
+        )
+        conn.execute(
+            """INSERT INTO advisor_requests(project_id,worker_slot,reason,episode,status,
+                                               attempt_count,created_at)
+               VALUES (%s,2,'stall',2,'pending',0,now())""",
+            (pid,),
+        )
+        conn.execute(
+            """INSERT INTO worker_outcomes(project_id,worker_id,slot,kind,source_kind,source_ref,
+                                            dedupe_key,occurred_at)
+               VALUES (%s,%s,0,'new_evidence','foundation','obs:aggregate','manual:aggregate-test',
+                       now()-interval '20 minutes')""",
+            (pid, workers[0]['worker_id']),
+        )
+    with state.db.connect() as conn:
+        advisor = observability.project_view(conn, pid)['advisor']
+    assert advisor['total'] == 4
+    assert advisor['by_reason'] == {'bootstrap': 1, 'stall': 3}
+    assert advisor['by_status'] == {
+        'pending': 1, 'running': 0, 'delivered': 3, 'failed': 0, 'abandoned': 0,
+    }
+    assert advisor['attempts'] == 4
+    assert advisor['average_stall_wait_seconds'] == 150.0
+    assert advisor['maximum_stall_wait_seconds'] == 180.0
+    assert advisor['delivered_by_reason'] == {'bootstrap': 1, 'stall': 2}
+    assert advisor['with_subsequent_effective_outcome'] == 2
+    assert advisor['with_subsequent_effective_outcome_by_reason'] == {'bootstrap': 1, 'stall': 1}
+    assert advisor['delivered_with_subsequent_effective_outcome_rate'] == 0.6667

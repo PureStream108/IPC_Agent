@@ -51,6 +51,12 @@ class IPCLogger:
     def set_enabled(self, value: bool) -> None:
         self._enabled = value
 
+    def remember_project_filename(self, project_id: str, filename: str | None) -> None:
+        if not project_id or not filename:
+            return
+        with self._project_locks[hash(project_id) % len(self._project_locks)]:
+            self._filename_cache[project_id] = log_name(filename)
+
     def _path_lock(self, path: Path) -> threading.RLock:
         return self._file_locks[hash(path) % len(self._file_locks)]
 

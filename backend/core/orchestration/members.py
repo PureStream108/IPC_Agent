@@ -665,6 +665,15 @@ class MemberCoordinationMixin:
                 member.stop()
             with self._lock:
                 self._members.get(project_id, {}).pop(member.name, None)
+            wake = getattr(self, "_wake", None)
+            started = 0
+            if runtime is not None and not self._stop.is_set():
+                try:
+                    started = runtime.dispatch(project_id)
+                except Exception:
+                    _recovery_logger.debug('Error handled continuing worker turn', exc_info=True)
+            if started <= 0 and wake is not None:
+                wake.set()
 
     def stop_member(self, member_name: str) -> bool:
         """Cancel one Member's in-flight work without touching its project.

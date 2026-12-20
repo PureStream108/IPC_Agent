@@ -139,6 +139,8 @@ def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPE
         )
         detail = _read_detail(conn, pid)
     project_list_cache.clear()
+    if detail is not None:
+        state.logger.remember_project_filename(pid, detail.project.log_filename)
     _log_saved(state, "project_created", pid, title=body.title, category=body.category)
     return detail
 

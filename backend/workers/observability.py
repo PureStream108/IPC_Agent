@@ -37,23 +37,23 @@ def _group_counts(rows, key='kind'):
 def _workers_view(conn, project_id: str):
     rows = conn.execute(
         """SELECT s.*, r.member AS member, f.item_key AS current_work_item_key,
-                  f.lease_expires_at AS current_work_lease_expires_at
+                  f.lease_expires_at AS current_work_lease_expires_at,
+                  COALESCE(inbox.unread, 0) AS unread,
+                  COALESCE(outcomes.n, 0) AS outcome_count
            FROM worker_states s JOIN worker_runs r ON r.id=s.worker_id
            LEFT JOIN foundation_work f ON f.id=s.current_work_id
+           LEFT JOIN (
+               SELECT worker_slot AS slot,
+                      count(*) FILTER (WHERE status='unread') AS unread
+               FROM worker_inbox WHERE project_id=%s GROUP BY worker_slot
+           ) inbox ON inbox.slot=s.slot
+           LEFT JOIN (
+               SELECT slot, count(*) AS n FROM worker_outcomes
+               WHERE project_id=%s GROUP BY slot
+           ) outcomes ON outcomes.slot=s.slot
            WHERE s.project_id=%s ORDER BY s.slot""",
-        (project_id,),
+        (project_id, project_id, project_id),
     ).fetchall()
-    inbox_rows = conn.execute(
-        """SELECT worker_slot AS slot, count(*) FILTER (WHERE status='unread') AS unread, count(*) AS total
-           FROM worker_inbox WHERE project_id=%s GROUP BY worker_slot""",
-        (project_id,),
-    ).fetchall()
-    inbox = {row['slot']: dict(row) for row in inbox_rows}
-    outcome_rows = conn.execute(
-        'SELECT slot, count(*) AS n FROM worker_outcomes WHERE project_id=%s GROUP BY slot',
-        (project_id,),
-    ).fetchall()
-    outcome_counts = {row['slot']: int(row['n']) for row in outcome_rows}
     fields = (
         'slot', 'member', 'worker_id', 'generation', 'phase', 'phase_revision', 'revision',
         'focus_question', 'next_action', 'blockers', 'waiting_reason', 'status', 'turn_active',
@@ -69,8 +69,8 @@ def _workers_view(conn, project_id: str):
         item = {key: row.get(key) for key in fields}
         item['display_state'] = display_state(row['status'], bool(row['turn_active']))
         item['has_work_claim'] = bool(row.get('lease_state'))
-        item['unread_briefs'] = int(inbox.get(row['slot'], {}).get('unread', 0))
-        item['outcome_count'] = outcome_counts.get(row['slot'], 0)
+        item['unread_briefs'] = int(row.get('unread') or 0)
+        item['outcome_count'] = int(row.get('outcome_count') or 0)
         item['needs_attention'] = row['status'] in ('blocked', 'stalled', 'needs_operator')
         workers.append(item)
     return workers
@@ -78,45 +78,44 @@ def _workers_view(conn, project_id: str):
 
 def _advisor_view(conn, project_id: str, request_limit: int):
     rows = conn.execute(
-        'SELECT reason, status, count(*) AS n FROM advisor_requests WHERE project_id=%s GROUP BY reason, status',
+        """SELECT r.reason, r.status, count(*) AS n,
+                  COALESCE(SUM(r.attempt_count), 0) AS attempts,
+                  COALESCE(SUM(EXTRACT(EPOCH FROM (r.delivered_at-r.created_at))) FILTER
+                      (WHERE r.reason='stall' AND r.delivered_at IS NOT NULL), 0) AS stall_wait_seconds,
+                  MAX(EXTRACT(EPOCH FROM (r.delivered_at-r.created_at))) FILTER
+                      (WHERE r.reason='stall' AND r.delivered_at IS NOT NULL) AS max_stall_wait_seconds,
+                  count(*) FILTER (WHERE r.delivered_at IS NOT NULL) AS delivered,
+                  count(*) FILTER (WHERE r.delivered_at IS NOT NULL AND EXISTS(
+                      SELECT 1 FROM worker_outcomes o
+                      WHERE o.project_id=r.project_id AND o.occurred_at > r.delivered_at
+                        AND (r.worker_slot < 0 OR o.slot=r.worker_slot)
+                  )) AS with_outcome
+           FROM advisor_requests r WHERE r.project_id=%s GROUP BY r.reason, r.status""",
         (project_id,),
     ).fetchall()
     by_reason = {'bootstrap': 0, 'stall': 0}
     by_status = {'pending': 0, 'running': 0, 'delivered': 0, 'failed': 0, 'abandoned': 0}
+    delivered_by_reason = {'bootstrap': 0, 'stall': 0}
+    with_outcome_by_reason = {'bootstrap': 0, 'stall': 0}
     total = 0
+    attempts = 0
+    stall_wait_seconds = 0.0
+    max_stall_wait = None
     for row in rows:
         count = int(row['n'])
         total += count
+        attempts += int(row['attempts'] or 0)
         by_reason[row['reason']] = by_reason.get(row['reason'], 0) + count
         by_status[row['status']] = by_status.get(row['status'], 0) + count
-    attempts_row = conn.execute(
-        'SELECT COALESCE(SUM(attempt_count),0) AS attempts FROM advisor_requests WHERE project_id=%s',
-        (project_id,),
-    ).fetchone()
-    wait_row = conn.execute(
-        """SELECT AVG(EXTRACT(EPOCH FROM (delivered_at-created_at))) FILTER
-                      (WHERE reason='stall' AND delivered_at IS NOT NULL) AS avg_stall_wait_seconds,
-                  MAX(EXTRACT(EPOCH FROM (delivered_at-created_at))) FILTER
-                      (WHERE reason='stall' AND delivered_at IS NOT NULL) AS max_stall_wait_seconds
-           FROM advisor_requests WHERE project_id=%s""",
-        (project_id,),
-    ).fetchone()
-    delivered_rows = conn.execute(
-        """SELECT r.reason, EXISTS(
-                      SELECT 1 FROM worker_outcomes o
-                      WHERE o.project_id=r.project_id AND o.occurred_at > r.delivered_at
-                        AND (r.worker_slot < 0 OR o.slot=r.worker_slot)) AS outcome_after
-           FROM advisor_requests r
-           WHERE r.project_id=%s AND r.delivered_at IS NOT NULL""",
-        (project_id,),
-    ).fetchall()
-    delivered_by_reason = {'bootstrap': 0, 'stall': 0}
-    with_outcome_by_reason = {'bootstrap': 0, 'stall': 0}
-    for row in delivered_rows:
         reason = row['reason']
-        delivered_by_reason[reason] = delivered_by_reason.get(reason, 0) + 1
-        if row['outcome_after']:
-            with_outcome_by_reason[reason] = with_outcome_by_reason.get(reason, 0) + 1
+        if row['delivered']:
+            delivered_by_reason[reason] = delivered_by_reason.get(reason, 0) + int(row['delivered'])
+            with_outcome_by_reason[reason] = with_outcome_by_reason.get(reason, 0) + int(row['with_outcome'])
+        if row['stall_wait_seconds']:
+            stall_wait_seconds += float(row['stall_wait_seconds'])
+        if row['max_stall_wait_seconds'] is not None:
+            value = float(row['max_stall_wait_seconds'])
+            max_stall_wait = value if max_stall_wait is None else max(max_stall_wait, value)
     delivered = sum(delivered_by_reason.values())
     with_outcome = sum(with_outcome_by_reason.values())
     decision_rows = conn.execute(
@@ -134,9 +133,10 @@ def _advisor_view(conn, project_id: str, request_limit: int):
     ).fetchall()
     return {
         'total': total, 'by_reason': by_reason, 'by_status': by_status,
-        'attempts': int(attempts_row['attempts']),
-        'average_stall_wait_seconds': _number(wait_row['avg_stall_wait_seconds']),
-        'maximum_stall_wait_seconds': _number(wait_row['max_stall_wait_seconds']),
+        'attempts': attempts,
+        'average_stall_wait_seconds': (stall_wait_seconds / delivered_by_reason['stall'])
+            if delivered_by_reason['stall'] else None,
+        'maximum_stall_wait_seconds': max_stall_wait,
         'delivered_by_reason': delivered_by_reason,
         'with_subsequent_effective_outcome': with_outcome,
         'with_subsequent_effective_outcome_by_reason': with_outcome_by_reason,
@@ -227,8 +227,11 @@ def _diamond_view(conn, project_id: str, *, trigger_ratio: float, compaction_lim
 
 
 def project_view(conn, project_id: str, *, event_limit: int = 60, request_limit: int = 25,
-                 compaction_limit: int = 25, trigger_ratio: float = 0.60) -> dict[str, Any]:
-    if conn.execute('SELECT 1 AS present FROM projects WHERE id=%s', (project_id,)).fetchone() is None:
+                 compaction_limit: int = 25, trigger_ratio: float = 0.60,
+                 project_known: bool = False) -> dict[str, Any]:
+    if not project_known and conn.execute(
+        'SELECT 1 AS present FROM projects WHERE id=%s', (project_id,),
+    ).fetchone() is None:
         raise KeyError(f'unknown project {project_id}')
     bootstrap = conn.execute('SELECT * FROM worker_bootstraps WHERE project_id=%s', (project_id,)).fetchone()
     workers = _workers_view(conn, project_id)

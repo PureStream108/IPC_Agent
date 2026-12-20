@@ -92,6 +92,7 @@ class Orchestrator(
         self._engine_owner = f"{state.instance_id}:solo"
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._loop_thread: threading.Thread | None = None
         self._postprocess_future: Any | None = None
         self._verdict_unknown_attempts: dict[str, int] = {}
@@ -119,12 +120,18 @@ class Orchestrator(
         if self._loop_thread and self._loop_thread.is_alive():
             return
         self._stop.clear()
+        wake = getattr(self, "_wake", None)
+        if wake is not None:
+            wake.clear()
         self.worker_runtime.recover()
         self._loop_thread = threading.Thread(target=self._run_loop, name="ipc-orchestrator", daemon=True)
         self._loop_thread.start()
 
     def shutdown(self) -> None:
         self._stop.set()
+        wake = getattr(self, "_wake", None)
+        if wake is not None:
+            wake.set()
         self.worker_runtime.close()
         self._stop_members()
         with self._lock:
@@ -152,7 +159,10 @@ class Orchestrator(
 
     def _run_loop(self) -> None:
         interval = max(1, self.state.config.runtime.interval)
+        wake = getattr(self, "_wake", None)
         while not self._stop.is_set():
+            if wake is not None:
+                wake.clear()
             try:
                 self._tick()
             except Exception as exc:
@@ -162,7 +172,10 @@ class Orchestrator(
                 except Exception:
                     _recovery_logger.debug('Error handled in _run_loop', exc_info=True)
                     print(f"[ipc-orchestrator] tick failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            self._stop.wait(interval)
+            if wake is None:
+                self._stop.wait(interval)
+            else:
+                wake.wait(interval)
 
     def _tick(self) -> None:
         self._heartbeat_project_leases()

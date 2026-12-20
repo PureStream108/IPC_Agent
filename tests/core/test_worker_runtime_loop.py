@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import threading
+from time import monotonic
+from types import SimpleNamespace
+
 import pytest
 
 from backend.foundation import controller as foundation_controller
@@ -159,6 +163,114 @@ def test_live_legacy_work_lease_is_adopted_without_initial_brief(state, monkeypa
     assert restarted.dispatch(pid) == 1
     assert len(calls) == 2
     assert restarted.service.get_bootstrap(pid)["adopted"] is True
+
+
+@pytest.mark.postgres
+def test_worker_turn_completion_wakes_scheduler_before_the_idle_interval(state, monkeypatch):
+    orch = make_orchestrator(state)
+    monkeypatch.setattr(state.config.runtime, "interval", 30)
+    ticks = threading.Event()
+    monkeypatch.setattr(orch, "_tick", lambda: ticks.set())
+    events = []
+
+    class _Service:
+        def reconcile_outcomes(self, project_id):
+            events.append("reconcile")
+
+        def finish_turn(self, *args, **kwargs):
+            events.append("finish")
+
+    class _Member:
+        name = "amber"
+
+        async def solve_async(self, *args, **kwargs):
+            return None
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(orch.worker_runtime, "service", _Service())
+    loop = threading.Thread(target=orch._run_loop, daemon=True)
+    loop.start()
+    assert ticks.wait(2)
+    ticks.clear()
+    started = monotonic()
+    try:
+        orch._run_worker_turn("project", _Member(), "worker:0", "pentest", False,
+                              SimpleNamespace(slot=0, generation=1))
+        assert ticks.wait(2)
+        assert monotonic() - started < 5
+        assert events == ["reconcile", "finish", "stop"]
+    finally:
+        orch._stop.set()
+        orch._wake.set()
+        loop.join(2)
+    assert not loop.is_alive()
+
+
+@pytest.mark.postgres
+def test_worker_turn_completion_continues_without_an_extra_scheduler_wake(state, monkeypatch):
+    orch = make_orchestrator(state)
+    events = []
+
+    class _Service:
+        def reconcile_outcomes(self, project_id):
+            events.append("reconcile")
+
+        def finish_turn(self, *args, **kwargs):
+            events.append("finish")
+
+    class _Member:
+        name = "amber"
+
+        async def solve_async(self, *args, **kwargs):
+            return None
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(orch.worker_runtime, "service", _Service())
+
+    def dispatch(project_id):
+        events.append(("dispatch", project_id))
+        return 1
+
+    monkeypatch.setattr(orch.worker_runtime, "dispatch", dispatch)
+    monkeypatch.setattr(orch, "_wake", threading.Event())
+    orch._run_worker_turn("project", _Member(), "worker:0", "pentest", False,
+                          SimpleNamespace(slot=0, generation=1))
+    assert events == ["reconcile", "finish", "stop", ("dispatch", "project")]
+    assert not orch._wake.is_set()
+
+
+@pytest.mark.postgres
+def test_worker_turn_completion_does_not_dispatch_during_shutdown(state, monkeypatch):
+    orch = make_orchestrator(state)
+    events = []
+
+    class _Service:
+        def reconcile_outcomes(self, project_id):
+            events.append("reconcile")
+
+        def finish_turn(self, *args, **kwargs):
+            events.append("finish")
+
+    class _Member:
+        name = "amber"
+
+        async def solve_async(self, *args, **kwargs):
+            return None
+
+        def stop(self):
+            events.append("stop")
+
+    monkeypatch.setattr(orch.worker_runtime, "service", _Service())
+    monkeypatch.setattr(orch.worker_runtime, "dispatch", lambda *args: events.append("dispatch") or 1)
+    monkeypatch.setattr(orch, "_stop", threading.Event())
+    orch._stop.set()
+    orch._run_worker_turn("project", _Member(), "worker:0", "pentest", False,
+                          SimpleNamespace(slot=0, generation=1))
+    assert events == ["reconcile", "finish", "stop"]
 
 
 @pytest.mark.postgres

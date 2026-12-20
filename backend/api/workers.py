@@ -29,6 +29,7 @@ def read_workers(
             data = observability.project_view(
                 conn, project_id, event_limit=event_limit, request_limit=request_limit,
                 compaction_limit=compaction_limit, trigger_ratio=ratio,
+                project_known=True,
             )
         return _public(data, flag)
     except KeyError as exc:
