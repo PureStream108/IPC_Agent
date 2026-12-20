@@ -751,7 +751,7 @@ def test_release_work_reopens_foundation_item_and_preserves_phase_and_question(d
     )
     phase_revision = state.phase_revision
     before_claim_revision = state.revision
-    claim = service.claim_work(pid, 0, state.generation, work_id=wa)
+    service.claim_work(pid, 0, state.generation, work_id=wa)
     assert service.get_state(pid, 0).revision == before_claim_revision + 1
     state = service.release_work(pid, 0, state.generation)
     assert state.current_work_id is None

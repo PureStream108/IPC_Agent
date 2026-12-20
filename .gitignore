@@ -263,3 +263,6 @@ testconfigkey.txt
 
 # Local config backups can contain credentials
 backend/config/config.yaml.bak*
+
+# Golden prompt fixtures are part of the tests
+!tests/members/data/

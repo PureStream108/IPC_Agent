@@ -1127,7 +1127,6 @@ def sync(
     events: list[dict[str, Any]] = []
 
     contract, items, all_judgments, verdict = _load_foundation(conn, project_id)
-    current_judgments = _current_judgments(all_judgments, contract)
     contract_projection = _contract_projection(contract, items)
     contract_seen = None if contract_projection is None else {
         "version": int(contract_projection["version"]),

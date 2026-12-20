@@ -1,19 +1,17 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from psycopg.types.json import Jsonb
 
 from backend.foundation import store as foundation_store
 from backend.workers.models import (
-    ACTIVE, EXPLORER, NEEDS_OPERATOR, STALLED, STOPPED,
+    ACTIVE,
     StateConflict, WorkerState, coerce_worker_state, plan_errors,
-    candidate_errors, transition_errors, CONCLUSIONS,
+    candidate_errors, transition_errors,
 )
 
 DEFAULT_SLOTS = 3

@@ -338,6 +338,23 @@ def test_read_since_restarts_when_the_file_identity_changes(tmp_path):
     assert [entry["index"] for entry in reset["entries"]] == [99]
 
 
+def test_read_since_resets_when_reused_file_id_points_into_a_record(tmp_path, monkeypatch):
+    monkeypatch.setattr(IPCLogger, "_file_id", staticmethod(lambda _stat: "reused"))
+    logger = IPCLogger(tmp_path)
+    logger.project("tick", "proj_reused", index=0)
+    page = logger.read_tail_page("project", "proj_reused", 10)
+    (tmp_path / "project_logs" / "proj_reused.jsonl").write_text("", encoding="utf-8")
+    logger.project("tick", "proj_reused", index=99, padding="x" * 512)
+
+    reset = logger.read_since(
+        "project", "proj_reused", after=page["next_offset"], limit=10,
+        file_id=page["file_id"],
+    )
+
+    assert reset["reset"] is True
+    assert [entry["index"] for entry in reset["entries"]] == [99]
+
+
 # -- read caches -------------------------------------------------------------
 
 

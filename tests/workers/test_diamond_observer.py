@@ -873,7 +873,7 @@ def test_new_observation_and_new_worker_after_compaction_are_pending_next_round(
             watermark=added_obs,
             version=1,
         )
-        new_worker_id = _worker(conn, pid, 1, phase="PLAN", focus="fresh worker focus", next_action="fresh worker next")
+        _worker(conn, pid, 1, phase="PLAN", focus="fresh worker focus", next_action="fresh worker next")
         changed = obs.sync(conn, pid)
         assert changed["created"] >= 2
         assert "worker:1" in {row["source_ref"] for row in conn.execute("SELECT source_ref FROM diamond_journal WHERE project_id = %s", (pid,)).fetchall()}

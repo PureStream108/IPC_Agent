@@ -356,6 +356,9 @@ class IPCLogger:
             reset = bool((file_id and file_id != identity) or after > stat.st_size or (
                 fingerprint and IPCLogger._fingerprint(handle, max(0, after)) != fingerprint
             ))
+            if not reset and after > 0:
+                handle.seek(after - 1)
+                reset = handle.read(1) != b"\n"
             if reset:
                 after = 0
             handle.seek(max(0, after))

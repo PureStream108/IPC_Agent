@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from psycopg.types.json import Jsonb
 
-from backend.workers.models import ACTIVE, NEEDS_OPERATOR, STALLED, WorkerState
+from backend.workers.models import ACTIVE, WorkerState
 from backend.workers.service import DEFAULT_COOLDOWN_SECONDS, DEFAULT_STALL_EPISODES, DEFAULT_STALL_SECONDS, DEFAULT_STALL_TURNS, WorkerService
 
 ADVICE_FORBIDDEN = {'actions', 'action', 'command', 'goal', 'kind', 'add_goal', 'plan_work', 'add_intent', 'dispatch_member', 'stop_member', 'goaler', 'planner'}
