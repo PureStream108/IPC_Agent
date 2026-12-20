@@ -1,11 +1,11 @@
-<!-- deep-ptc:project-cards v1 next=R1,F28,Q1,T91 -->
+<!-- deep-ptc:project-cards v1 next=R1,F28,Q1,T92 -->
 # Project cards
 
 > Maintained by Deep PTC in DeepSeek Harness: edit in a Deep PTC conversation, view 特点卡片 / Project cards.
 > User-approved settings guide this project. Features and requirements are records that can be checked and corrected.
 
 ## Completed tasks / 已完成任务
-<!-- card id=tasks kind=tasks rev=90 updated=2026-12-20T16:34:15.256Z -->
+<!-- card id=tasks kind=tasks rev=91 updated=2026-12-20T16:47:48.595Z -->
 
 - **T1** [done] 逐条回答第 4–9 问：Artex 如何组织一次针对某网站的渗透及其自动化实现；自研 agent 框架与 Artex 的 — 追问 4–9 已成稿：面试稿第六章 Q33–Q38，含结论、file:line 依据、追问口径与三条夸张提醒；ARTEX 与 IPC 两侧证据均已抽查。 (12/04)
 - **T2** [done] 判断 GitHub 仓库 Yean-Sec/StrikeAgent_AtkBrain-Flash 在 flag 提交被判 — 核实 StrikeAgent_AtkBrain-Flash：判错后有统计/展示/Supervisor 反制，但去重函数未接线，同一错误值可重复提交。 (12/04)
@@ -97,6 +97,7 @@
 - **T88** [done] 将 PR #9「网关韧性」（f84f1dd，经 origin/main 0ae3f91）合并到当前检出的 foundat (12/20)
 - **T89** [done] 对当前唯一失败的 ops_chat 前端检查按目前项目现有的日志逻辑做本地化改造，不恢复已移除的旧 entries 兼容 (12/20)
 - **T90** [done] 优化 Docker 验收路径中 POST /projects、启动前 GET /workers 和启动到三个 Worke (12/21)
+- **T91** [done] 清理当前工作区中本轮性能优化产生的测试产出、临时文件和缓存；不删除测试源码、正式文档、配置、用户数据和备份。 (12/21)
 
 
 ## Implemented features / 已实现功能
