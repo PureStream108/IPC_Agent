@@ -27,15 +27,14 @@ class ProjectLifecycleMixin:
         if self._stop.is_set():
             raise RuntimeError("orchestrator is shutting down")
 
-        if self._competition_project(project_id) and not self._competition_running(project_id):
-            return self.runtime_status(project_id)
-
         status = self.lifecycle.status(project_id)
         if status is None:
             raise ValueError(f"project not found: {project_id}")
         if status in ("flag_found", "solved", "completed"):
             return self.runtime_status(project_id)
-        if status == "running" and not self._startup_in_progress(project_id):
+        if self._startup_in_progress(project_id):
+            return self.runtime_status(project_id)
+        if status == "running":
             with self._lock:
                 already_owned = project_id in self._project_leases
             if already_owned:
@@ -43,13 +42,49 @@ class ProjectLifecycleMixin:
                 return self.runtime_status(project_id)
             if not self._ensure_project_lease(project_id):
                 return self.runtime_status(project_id)
-        elif not self._ensure_project_lease(project_id):
+            self._schedule_running_recovery(project_id)
             return self.runtime_status(project_id)
+        if status == "parked":
+            with self._lock:
+                self._startup_project_ids.add(project_id)
+            self._set_runtime_phase(project_id, "queued")
+            try:
+                future = self.startup_executor.submit(
+                    self._run_project_startup,
+                    project_id,
+                    True,
+                    self._park_epochs.get(project_id, 0),
+                )
+            except Exception as exc:
+                with self._lock:
+                    self._startup_project_ids.discard(project_id)
+                self._mark_project_startup_failure(
+                    project_id,
+                    SandboxStartupError(
+                        f"startup executor rejected project: {exc}",
+                        operation="schedule project startup",
+                    ),
+                    event="project_start_schedule_failed",
+                )
+                raise
+            with self._lock:
+                self._startup_futures[project_id] = future
+            self.wake()
+            return self.runtime_status(project_id)
+        if status not in ("created", "stopped"):
+            return self.runtime_status(project_id)
+        self._queue_project(project_id)
+        self._set_runtime_phase(project_id, "queued")
+        self._drain_pending_projects()
+        self.wake()
+        return self.runtime_status(project_id)
+
+    def _submit_queued_startup(self, project_id: str, status: str) -> bool:
+        """Reserve capacity and submit one queued project; caller has dequeued it."""
         with self._lock:
             if project_id in self._startup_project_ids:
-                return self.runtime_status(project_id)
+                return False
             self._startup_project_ids.add(project_id)
-        self._set_runtime_phase(project_id, "queued")
         try:
             future = self.startup_executor.submit(
                 self._run_project_startup,
@@ -71,7 +106,7 @@ class ProjectLifecycleMixin:
             raise
         with self._lock:
             self._startup_futures[project_id] = future
-        return self.runtime_status(project_id)
+        return True
 
     def _run_project_startup(
         self, project_id: str, resume: bool, park_epoch: int = 0,
@@ -130,7 +165,7 @@ class ProjectLifecycleMixin:
                     )
                     connection.execute(
                         "UPDATE projects SET status = %s, terminal_reason = %s, "
-                        "runtime_phase = %s, runtime_error = %s, updated_at = now() "
+                        "runtime_phase = %s, runtime_error = %s, queued_at = NULL, updated_at = now() "
                         "WHERE id = %s AND status NOT IN "
                         "('flag_found', 'solved', 'completed', 'parked')",
                         (target, detail, phase, detail, project_id),
@@ -147,6 +182,7 @@ class ProjectLifecycleMixin:
                         f"{self.state.instance_id}:",
                     ),
                 )
+        self._remove_queued_project(project_id)
         with self._lock:
             for key in [key for key in self._work_leases if key[0] == project_id]:
                 self._work_leases.pop(key, None)
@@ -186,6 +222,8 @@ class ProjectLifecycleMixin:
             "status": str(row["status"]),
             "phase": str(row["runtime_phase"] or "idle"),
             "error": row["runtime_error"],
+            "priority": int(row.get("priority") or 0),
+            "queued": row.get("queued_at") is not None,
         }
 
     def _set_runtime_phase(
@@ -375,12 +413,41 @@ class ProjectLifecycleMixin:
         self.resources.release_project(project_id)
         self.projects.teardown(project_id)
         status = self.lifecycle.status(project_id)
-        if status in ("created", "running", "parked"):
+        if status not in (None, "solved", "completed", "stopped"):
             with suppress(LifecycleError):
                 self.lifecycle.transition(project_id, "stopped")
         phase = status if status in {"solved", "completed"} else "stopped"
         self._set_runtime_phase(project_id, phase)
         self._release_project_lease(project_id)
+
+    def pause_project(self, project_id: str) -> dict:
+        self.stop_project(project_id)
+        status = self.lifecycle.status(project_id)
+        if status not in (None, "solved", "completed"):
+            with suppress(LifecycleError):
+                self.lifecycle.transition(project_id, "stopped")
+            self._set_runtime_phase(project_id, "paused")
+        return self.runtime_status(project_id)
+
+    def requeue_project(self, project_id: str) -> dict:
+        status = self.lifecycle.status(project_id)
+        if status is None:
+            raise ValueError(f"project not found: {project_id}")
+        if status in ("solved", "completed"):
+            return self.runtime_status(project_id)
+        if status in ("running", "flag_found", "parked", "created"):
+            self.stop_project(project_id)
+            status = self.lifecycle.status(project_id)
+        if status not in (None, "stopped"):
+            with suppress(LifecycleError):
+                self.lifecycle.transition(project_id, "stopped")
+            if self.lifecycle.status(project_id) not in ("stopped", "solved", "completed"):
+                self._set_project_status(project_id, "stopped")
+        with self.state.db.connect() as conn:
+            project_store.dequeue(conn, project_id)
+            project_store.clear_reason(conn, project_id)
+        self._set_runtime_phase(project_id, "queued")
+        return self.start_project_async(project_id)
 
     def _set_project_status(self, project_id: str, status: str) -> str | None:
         """Move ``projects.status`` even when the graph state machine disagrees.

@@ -27,13 +27,6 @@ from backend.core.postprocess_store import (
     renew_job,
 )
 from backend.core.wp_writer import persist_validated_writeup
-from backend.platform.errors import (
-    PlatformError,
-    PlatformPreflightError,
-    PlatformRateLimitError,
-)
-
-
 class ProjectCompletionMixin:
     """Verified project completion, platform judging and fenced postprocessing.
 
@@ -41,11 +34,6 @@ class ProjectCompletionMixin:
     """
 
     def on_flag_found(self, project_id: str) -> None:
-        if self._competition_project(project_id):
-            competition = getattr(self.state, "competition", None)
-            if competition is not None:
-                competition.wake()
-            return
         with self._lock:
             if project_id in self._completing:
                 return
@@ -321,17 +309,10 @@ class ProjectCompletionMixin:
             )
         try:
             submission = client.submit_flag(challenge_id, flag)
-        except PlatformPreflightError as exc:
+        except Exception as exc:
             if "already solved" in str(exc):
                 return "unknown", "platform already solved externally; candidate remains unverified"
-            return "unknown", f"submit preflight failed: {exc}"
-        except PlatformRateLimitError as exc:
-            return "unknown", str(exc)
-        except PlatformError as exc:
             return "unknown", f"platform submit failed: {exc}"
-        except Exception as exc:
-            _recovery_logger.debug('Error handled in _submit_to_platform', exc_info=True)
-            return "unknown", f"{type(exc).__name__}: {exc}"
         solved = submission.get("solved") if isinstance(submission, dict) else None
         if solved is True:
             return "correct", str(submission.get("result") or "accepted")

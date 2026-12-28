@@ -30,10 +30,6 @@ CURATOR_SYSTEM_PROMPT = """你是 Sugilite，CTF 任务中的工具输出审阅�
 
 def is_curator_project(db, project_id: str) -> bool:
     """True for standalone projects with a dedicated Sugilite curator seat.
-
-    Competition projects return False here because `sugilite` is also a real
-    Member identity in a competition run.  Use :func:`curator_scope` to decide
-    whether the background curator should start.
     """
 
     try:
@@ -54,35 +50,8 @@ def is_curator_project(db, project_id: str) -> bool:
 
 def curator_scope(db, project_id: str) -> bool:
     """Return whether this project should run a Sugilite output curator.
-
-    Standalone CTF projects keep the dedicated `sugilite` curator seat.  A
-    competition challenge also needs the curator even though its `sugilite`
-    Member is a real solver; competition linkage is what separates those two
-    cases.  Pentest projects remain outside the curator path.
     """
-
-    try:
-        with db.connect() as connection:
-            row = connection.execute(
-                """SELECT p.category,p.completion_policy,
-                          EXISTS(
-                              SELECT 1 FROM competition_challenges c
-                              WHERE c.project_id=p.id
-                          ) AS competition
-                     FROM projects p
-                    WHERE p.id=%s""",
-                (project_id,),
-            ).fetchone()
-    except Exception:
-        _recovery_logger.debug("curator scope lookup failed", exc_info=True)
-        return is_curator_project(db, project_id)
-    if row is None:
-        return False
-    if str(row.get("category") or "") == "pentest":
-        return False
-    if bool(row.get("competition")):
-        return True
-    return str(row.get("completion_policy") or "") != "platform_flags"
+    return is_curator_project(db, project_id)
 
 
 def curator_member_config(config: AppConfig) -> MemberConfig | None:

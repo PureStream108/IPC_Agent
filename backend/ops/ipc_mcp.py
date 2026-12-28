@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -37,42 +36,6 @@ _SESSION_ID_RE = re.compile(r"^ops_[a-f0-9]{16}$")
 _SENSITIVE_FIELD_RE = re.compile(
     r"(?i)\b(?:authorization|api[ _-]?key|token|cookie|password|secret)\b\s*[:=]\s*[^\s,;]+"
 )
-_COMPETITION_SERVICE_LOCK = threading.Lock()
-
-
-def _make_preset_tool(state_provider: Callable[[], AppState], template_id: str):
-    def preset_workflow(
-        settings: dict[str, Any], workflow_id: str | None = None
-    ) -> dict[str, Any]:
-        from backend.ops.service import OpsAgentService
-
-        if "secrets" in settings:
-            raise ValueError("use the structured workflow secret store for credentials")
-        state = state_provider()
-        service = getattr(state, "ops_agent_service", None) or OpsAgentService(state)
-        return service.configure_preset_workflow(
-            template_id, settings, workflow_id=workflow_id
-        )
-
-    preset_workflow.__name__ = f"{template_id}_workflow"
-    return preset_workflow
-
-
-def _register_preset_tools(
-    server: MCPServer, state_provider: Callable[[], AppState]
-) -> None:
-    """Register one ipc_*_workflow tool per built-in platform preset."""
-
-    from backend.platform.presets import preset_mcp_tools
-
-    for spec in preset_mcp_tools():
-        server.add_tool(
-            _make_preset_tool(state_provider, spec["template_id"]),
-            name=spec["name"],
-            description=spec["description"],
-        )
-
-
 def build_ipc_mcp(state_provider: Callable[[], AppState]) -> MCPServer:
     """Build the IPC lifecycle MCP exposed to the Claude Code sidecar.
 
@@ -92,31 +55,26 @@ startup and Member dispatch, and ipc_stop_challenge to interrupt them.
 Use ipc_project_activity for material findings. When a flag is verified, call
 ipc_finalize_challenge with the flag and a complete Markdown writeup; this is
 what makes the IPC Logs and WP export pages contain the completed work. Do not
-put API keys, cookies, tokens, or passwords in activity summaries. The host
-tool is intentionally host-root and should only be used for an explicit
-operator request.""",
+put API keys, cookies, tokens, or passwords in activity summaries.""",
     )
     tools = _Tools(state_provider)
 
-    _register_preset_tools(server, state_provider)
-
-    @server.tool(name="ipc_question", description="Ask for missing platform information. Return to the operator while pending; call again with the same operation key to read the answer. Credentials go into the workflow secret store; for a native preset workflow use the secret_name that its ipc_*_workflow tool documents.")
+    @server.tool(name="ipc_question", description="Ask for missing project information. Return to the operator while pending; call again with the same operation key to read the answer.")
     def question(operation_key: str, title: str, options: list[str] | None = None,
-                 workflow_id: str | None = None, secret_name: str | None = None,
                  ctx: Context | None = None) -> dict:
         from backend.ops.questions import QuestionStore
         session_id = _session_id_from_context(ctx)
         if not session_id:
             raise ValueError("question requires an IPC session")
-        return QuestionStore(state_provider()).create(session_id=session_id, operation_key=operation_key,
-                    title=title, options=options, workflow_id=workflow_id, secret_name=secret_name)
+        return QuestionStore(state_provider()).create(
+            session_id=session_id, operation_key=operation_key, title=title, options=options
+        )
 
     @server.tool(
         name="ipc_question_result",
         description=(
             "Read the durable answer for an IPC question after the operator responds. "
-            "The question must belong to the current IPC session; sensitive answers are "
-            "returned only as a workflow secret reference."
+            "The question must belong to the current IPC session."
         ),
     )
     def question_result(question_id: str, ctx: Context | None = None) -> dict[str, Any]:
@@ -126,40 +84,6 @@ operator request.""",
         if not session_id:
             raise ValueError("question requires an IPC session")
         return QuestionStore(state_provider()).result(question_id, session_id)
-
-    @server.tool(
-        name="ipc_platform_preflight",
-        description=(
-            "Run the platform workflow preflight through IPC. This checks "
-            "authentication and adapter capabilities before any challenge import or "
-            "Member allocation is started."
-        ),
-    )
-    def platform_preflight(workflow_id: str) -> dict[str, Any]:
-        return tools.platform_preflight(workflow_id)
-
-    @server.tool(
-        name="ipc_start_platform",
-        description=(
-            "Start one platform workflow through IPC's CompetitionService; no confirmation "
-            "phrase is required. "
-            "The idempotency key is required; preflight, import, and the ten Member "
-            "seat allocation are owned by IPC."
-        ),
-    )
-    def start_platform(
-        workflow_id: str,
-        idempotency_key: str,
-        select: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return tools.start_platform(workflow_id, idempotency_key, select)
-
-    @server.tool(
-        name="ipc_platform_status",
-        description="Read a platform run snapshot and current IPC Member seat allocation.",
-    )
-    def platform_status(run_id: str) -> dict[str, Any]:
-        return tools.platform_status(run_id)
 
     @server.tool(
         name="ipc_list_projects",
@@ -316,16 +240,6 @@ operator request.""",
     def task_sandbox_exec(project_id: str, command: str, timeout: int = 60) -> dict[str, Any]:
         return tools.task_sandbox_exec(project_id, command, timeout)
 
-    @server.tool(
-        name="ipc_host_exec",
-        description=(
-            "Execute a command as root on the Docker host. This is the highest-privilege IPC tool; "
-            "use it only when the operator explicitly requested a host-level diagnostic or change."
-        ),
-    )
-    def host_exec(command: str, timeout: int = 60) -> dict[str, Any]:
-        return tools.host_exec(command, timeout)
-
     security = server.settings.transport_security
     if security is None:
         security = TransportSecuritySettings()
@@ -347,77 +261,6 @@ class _Tools:
 
     def list_projects(self) -> dict[str, Any]:
         return OpsToolExecutor(self.state).list_task_sandboxes()
-
-    def _competition(self):
-        """Return the single process-wide competition coordinator used by IPC.
-
-        The FastAPI lifespan normally creates this service.  The lazy fallback
-        keeps direct MCP embedding safe while preserving one coordinator per
-        AppState, so two MCP calls cannot create competing allocators.
-        """
-        service = getattr(self.state, "competition", None)
-        if service is not None:
-            return service
-        with _COMPETITION_SERVICE_LOCK:
-            service = getattr(self.state, "competition", None)
-            if service is None:
-                from backend.competition.service import CompetitionService
-
-                service = CompetitionService(self.state)
-                self.state.competition = service
-                service.start_worker()
-        return service
-
-    def platform_preflight(self, workflow_id: str) -> dict[str, Any]:
-        workflow_id = _required_text(workflow_id, "workflow_id", 200)
-        try:
-            result = self._competition().preflight(workflow_id)
-        except (KeyError, PermissionError, ValueError, RuntimeError) as exc:
-            return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
-        return {"ok": True, "allocator": "ipc", **result}
-
-    def start_platform(
-        self,
-        workflow_id: str,
-        idempotency_key: str,
-        select: list[str] | None = None,
-    ) -> dict[str, Any]:
-        workflow_id = _required_text(workflow_id, "workflow_id", 200)
-        idempotency_key = _required_text(idempotency_key, "idempotency_key", 200)
-        if len(idempotency_key) < 8:
-            return {
-                "ok": False,
-                "workflow_id": workflow_id,
-                "error": "idempotency_key must contain at least 8 characters",
-            }
-        selected = [str(item) for item in select] if select is not None else None
-        try:
-            snapshot = self._competition().start(
-                workflow_id, idempotency_key, select=selected
-            )
-        except (KeyError, PermissionError, ValueError, RuntimeError) as exc:
-            return {"ok": False, "workflow_id": workflow_id, "error": str(exc)}
-        return {
-            "ok": True,
-            "allocator": "ipc",
-            "workflow_id": workflow_id,
-            "run": snapshot.get("run", snapshot),
-            "capacity": snapshot.get("capacity"),
-            "message": (
-                "IPC owns platform synchronization and Member allocation. "
-                "Poll ipc_platform_status for the durable run snapshot."
-            ),
-        }
-
-    def platform_status(self, run_id: str) -> dict[str, Any]:
-        run_id = _required_text(run_id, "run_id", 200)
-        try:
-            service = self._competition()
-            run = service.store.run_snapshot(run_id)
-            members = service.store.member_snapshot(run_id)
-        except (KeyError, ValueError) as exc:
-            return {"ok": False, "run_id": run_id, "error": str(exc)}
-        return {"ok": True, "allocator": "ipc", "run": run, "members": members}
 
     def start_challenge(
         self,
@@ -475,51 +318,11 @@ class _Tools:
         )
         return result
 
-    def _ownership(self, project_id: str) -> dict:
-        from backend.api.project_ownership import project_ownership_for
-
-        return project_ownership_for(self.state, project_id)
-
-    def _run_owned_error(self, project_id: str, ownership: dict, action: str) -> dict[str, Any]:
-        return {
-            "ok": False,
-            "project_id": project_id,
-            "error": (
-                "this challenge is scheduled by its competition run; "
-                f"use the run control instead of {action}"
-            ),
-            "ownership": ownership["ownership"],
-            "run_id": ownership["run_id"],
-            "challenge_id": ownership["challenge_id"],
-            "control": f"/api/runs/{ownership['run_id']}/{action}",
-        }
-
     def start_solver(self, project_id: str) -> dict[str, Any]:
         self._require_project(project_id)
         startup_error = self._startup_error()
         if startup_error:
             return {"ok": False, "project_id": project_id, "error": startup_error}
-        ownership = self._ownership(project_id)
-        if ownership["ownership"] == "competition":
-            service = getattr(self.state, "competition", None)
-            snapshot = None
-            try:
-                snapshot = service.resume_local(project_id) if service is not None else None
-            except (KeyError, ValueError):
-                snapshot = None
-            if snapshot is None:
-                return self._run_owned_error(project_id, ownership, "resume")
-            run = snapshot.get("run") or {}
-            return {
-                "ok": True,
-                "project_id": project_id,
-                "status": run.get("status"),
-                "run_id": run.get("id"),
-                "phase": "queued",
-            }
-        # Standalone projects keep the compatibility path: the ops agent is an
-        # external driver, so it starts the orchestrator directly. Run-owned
-        # projects are refused above and never reach this point.
         try:
             status = self.state.orchestrator.start_project_async(project_id)
         except (RuntimeError, ValueError) as exc:
@@ -554,9 +357,6 @@ class _Tools:
 
     def stop_challenge(self, project_id: str) -> dict[str, Any]:
         self._require_project(project_id)
-        ownership = self._ownership(project_id)
-        if ownership["ownership"] == "competition":
-            return self._run_owned_error(project_id, ownership, "stop")
         with self.state.db.connect() as conn:
             row = project_store.get_project_row(conn, project_id)
             if row["status"] == "solved":
@@ -730,7 +530,6 @@ class _Tools:
         except ValueError as exc:
             return {"ok": False, "project_id": project_id, "error": str(exc)}
         rollback_file: Callable[[], None] | None = None
-        run_owned = self._ownership(project_id)["ownership"] == "competition"
         try:
             with self.state.db.connect() as conn:
                 assert_flag_compatible(conn, project_id, flag)
@@ -741,15 +540,12 @@ class _Tools:
                     markdown,
                     expected_flag=flag,
                 )
-                if run_owned:
-                    submit_flag_candidate(conn, project_id, flag, source="ops-agent")
-                else:
-                    accept_verified_flag(
-                        conn,
-                        project_id,
-                        flag,
-                        source="ops-agent",
-                    )
+                accept_verified_flag(
+                    conn,
+                    project_id,
+                    flag,
+                    source="ops-agent",
+                )
                 enqueue_postprocess(conn, project_id)
                 complete_existing_job(conn, project_id, "writeup")
                 project_store.set_runtime_phase(conn, project_id, "solved")
@@ -789,22 +585,6 @@ class _Tools:
 
     def task_sandbox_exec(self, project_id: str, command: str, timeout: int) -> dict[str, Any]:
         return self._run_project_tool(project_id, "task_sandbox_exec", command, timeout)
-
-    def host_exec(self, command: str, timeout: int) -> dict[str, Any]:
-        try:
-            result = OpsToolExecutor(self.state).host_exec(command, timeout)
-        except OpsToolError as exc:
-            return {"ok": False, "error": str(exc), "privilege": "host-root"}
-        self.state.logger.tool(
-            "ops_agent_host_exec",
-            "global",
-            source="claude-code-mcp",
-            privilege="host-root",
-            ok=bool(result.get("ok")),
-            exit_code=result.get("exit_code"),
-            command_length=len(command) if isinstance(command, str) else 0,
-        )
-        return result
 
     def _run_project_tool(self, project_id: str, name: str, *args: Any) -> dict[str, Any]:
         self._require_project(project_id)

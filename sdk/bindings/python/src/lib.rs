@@ -132,7 +132,7 @@ fn turn_wire(
 }
 
 #[pyfunction]
-#[pyo3(signature = (protocol, model, endpoint, key, messages, tools, executor, callback=None, max_steps=16, max_parallel_tools=4, repeated_batch_limit=8, timeout_seconds=None, max_output_tokens=None))]
+#[pyo3(signature = (protocol, model, endpoint, key, messages, tools, executor, callback=None, max_steps=16, max_parallel_tools=4, repeated_batch_limit=8, timeout_seconds=None, max_output_tokens=None, reasoning_effort=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_loop(
     py: Python<'_>,
@@ -149,6 +149,7 @@ fn run_loop(
     repeated_batch_limit: usize,
     timeout_seconds: Option<u64>,
     max_output_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
     let protocol: Protocol = serde_json::from_value(serde_json::Value::String(protocol))
         .map_err(|_| error(SdkError::Config))?;
@@ -170,7 +171,7 @@ fn run_loop(
             endpoint,
             api_key: key,
             headers: Vec::new(),
-            reasoning_effort: None,
+            reasoning_effort,
         })
         .map_err(error)?;
         let outcome = ipc_sdk::run_loop(
@@ -196,7 +197,11 @@ fn run_loop(
 }
 
 #[pyfunction]
-#[pyo3(signature = (url, protocol, model, endpoint, key, limit, timeout_seconds=None, max_output_tokens=None))]
+#[pyo3(signature = (url, protocol, model, endpoint, key, limit, timeout_seconds=None, max_output_tokens=None, reasoning_effort=None))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep Python binding arguments compatible"
+)]
 fn connect(
     py: Python<'_>,
     url: String,
@@ -207,6 +212,7 @@ fn connect(
     limit: usize,
     timeout_seconds: Option<u64>,
     max_output_tokens: Option<u32>,
+    reasoning_effort: Option<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
     let protocol: Protocol = serde_json::from_value(serde_json::Value::String(protocol))
         .map_err(|_| error(SdkError::Config))?;
@@ -218,7 +224,7 @@ fn connect(
             endpoint,
             api_key: key,
             headers: Vec::new(),
-            reasoning_effort: None,
+            reasoning_effort,
         };
         Client::connect_with(&url, config, limit, options)
             .await

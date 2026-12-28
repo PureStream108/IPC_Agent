@@ -106,6 +106,10 @@ class AuthManager:
     def close(self) -> None:
         self._sessions.close()
 
+    def bind_database(self, database) -> None:
+        self._sessions.close()
+        self._sessions = ActiveSessionStore(database=database)
+
     @property
     def setup_required(self) -> bool:
         return not self.auth_file.exists()

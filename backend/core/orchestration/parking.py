@@ -10,9 +10,6 @@ from time import monotonic
 from typing import Any
 
 from backend.foundation import store as foundation_store
-from backend.core.orchestration.support import (
-    _recovery_logger,
-)
 
 
 def _coerce_timestamp(value: Any) -> datetime | None:
@@ -51,27 +48,6 @@ class ProjectParkingMixin:
             self._startup_project_ids.discard(project_id)
         if future is not None:
             future.cancel()
-
-    def _competition_run_store(self):
-        """Return a run-event store even when no coordinator object exists.
-
-        Park diagnostics are durable competition evidence, so they must not
-        depend on ``state.competition`` being wired: a shutdown or a focused
-        orchestrator test still owns a database and should still record why a
-        project was parked or reaped.
-        """
-
-        competition = getattr(self.state, "competition", None)
-        store = getattr(competition, "store", None)
-        if store is not None:
-            return store
-        try:
-            from backend.competition.store import CompetitionStore
-
-            return CompetitionStore(self.state.db)
-        except Exception:
-            _recovery_logger.debug("competition store unavailable", exc_info=True)
-            return None
 
     def _stop_members_for_park(
         self, project_id: str, *, timeout: float = 30.0,
@@ -150,39 +126,21 @@ class ProjectParkingMixin:
             if row is not None and row["engine_owner"]:
                 expires = _coerce_timestamp(row["engine_lease_expires_at"])
                 engine_live = expires is not None and expires > datetime.now(timezone.utc)
-        challenge_id = None
-        active_assignments = 0
-        with suppress(Exception), self.state.db.connect() as connection:
-            row = connection.execute(
-                """SELECT c.id AS challenge_id,
-                          (SELECT count(*) FROM competition_assignments a
-                            WHERE a.challenge_id=c.id AND a.released_at IS NULL
-                          ) AS active_assignments
-                   FROM competition_challenges c
-                   WHERE c.project_id=%s LIMIT 1""",
-                (project_id,),
-            ).fetchone()
-            if row is not None:
-                challenge_id = row["challenge_id"]
-                active_assignments = int(row["active_assignments"] or 0)
         active_members = sorted(name for name, live in members.items() if live)
         payload: dict[str, Any] = {
             "project_id": project_id,
-            "challenge_id": challenge_id,
             "settled": (
                 not active_members
                 and not engine_live
                 and not containers
                 and not startup
                 and not pending_tasks
-                and active_assignments == 0
             ),
             "active_members": active_members,
             "engine_lease": engine_live,
             "running_containers": containers,
             "startup_in_progress": startup,
             "pending_tasks": pending_tasks,
-            "active_assignments": active_assignments,
         }
         return payload
 
@@ -204,20 +162,6 @@ class ProjectParkingMixin:
             self.state.pool.stop_project(project_id)
         with suppress(Exception), self.state.db.connect() as connection:
             foundation_store.release_all_work(connection, project_id)
-        with suppress(Exception), self.state.db.connect() as connection:
-            row = connection.execute(
-                """SELECT rc.run_id, c.id AS challenge_id FROM competition_challenges c
-                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                   WHERE c.project_id=%s LIMIT 1""",
-                (project_id,),
-            ).fetchone()
-        if row is not None:
-            store = self._competition_run_store()
-            if store is not None:
-                with suppress(Exception):
-                    store.release_challenge_assignments(
-                        row["run_id"], row["challenge_id"]
-                    )
 
     def _record_park_settled(self, project_id: str, payload: dict[str, Any]) -> None:
         """Record the 30-second convergence check (success and failure)."""
@@ -229,43 +173,8 @@ class ProjectParkingMixin:
             "active_members": payload.get("active_members") or [],
             "engine_lease": bool(payload.get("engine_lease")),
             "running_containers": payload.get("running_containers") or [],
-            "active_assignments": int(payload.get("active_assignments") or 0),
         }
         self.state.logger.project("project_park_settled", project_id, **fields)
-        challenge_id = payload.get("challenge_id")
-        if not challenge_id:
-            return
-        store = self._competition_run_store()
-        if store is None:
-            return
-        with suppress(Exception), self.state.db.connect() as connection:
-            row = connection.execute(
-                """SELECT rc.run_id FROM competition_run_challenges rc
-                   WHERE rc.challenge_id=%s ORDER BY rc.run_id LIMIT 1""",
-                (challenge_id,),
-            ).fetchone()
-        if row is None:
-            return
-        run_id = row["run_id"]
-        try:
-            if store.get_run(run_id)["status"] in {"finished", "stopped"}:
-                return
-        except Exception:
-            return
-        with suppress(Exception):
-            store.append_run_event(
-                run_id, "challenge.park_settled",
-                {
-                    "project_id": project_id,
-                    "challenge_id": challenge_id,
-                    "settled": fields["settled"],
-                    "attempts": attempt,
-                    "active_members": fields["active_members"],
-                    "engine_lease": fields["engine_lease"],
-                    "running_containers": fields["running_containers"],
-                    "active_assignments": fields["active_assignments"],
-                },
-            )
 
     def _schedule_park_settle(
         self, project_id: str, *, attempt: int = 0, reason: str = "",
@@ -368,13 +277,7 @@ class ProjectParkingMixin:
         }
 
     def _reap_idle_projects(self, summaries) -> None:
-        """Reclaim a running project whose seats and turns are gone.
-
-        A project that is still ``running`` after its Members disappeared holds
-        a platform slot until the run ends. This scan is its owner: no active
-        assignment, no live Member and no new turn for ``reap_idle_minutes``
-        parks the project.
-        """
+        """Reclaim a running project whose Members and turns are gone."""
 
         runtime = getattr(self.state.config, "runtime", None)
         try:
@@ -392,27 +295,22 @@ class ProjectParkingMixin:
         rows = []
         with suppress(Exception), self.state.db.connect() as connection:
             rows = connection.execute(
-                """SELECT c.project_id, c.id AS challenge_id, rc.run_id,
-                          GREATEST(
-                            (SELECT max(t.started_at) FROM agent_turns t
-                                       JOIN competition_sessions s ON s.id=t.session_id
-                                      WHERE s.challenge_id=c.id),
-                            (SELECT max(o.observed_at) FROM foundation_observations o
-                                      WHERE o.project_id=c.project_id),
-                            (SELECT max(j.last_progress_at) FROM agent_jobs j
-                                      WHERE j.project_id=c.project_id),
-                            c.first_assigned_at,
-                            c.attempt_started_at
-                          )::timestamptz AS last_activity,
-                          (SELECT count(*) FROM competition_assignments a
-                            WHERE a.challenge_id=c.id AND a.released_at IS NULL
-                          ) AS active_assignments
-                   FROM competition_challenges c
-                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                   JOIN competition_runs r ON r.id=rc.run_id
-                  WHERE c.project_id = ANY(%s)
-                    AND c.state IN ('ready','assigned','solving')
-                    AND r.status IN ('running','paused')""",
+                """SELECT p.id AS project_id,
+                          COALESCE(
+                            GREATEST(
+                              (SELECT max(t.started_at) FROM agent_turns t
+                                 JOIN agent_sessions s ON s.id=t.session_id
+                                WHERE s.task_key LIKE 'member:' || p.id || ':%%'
+                                   OR s.task_key LIKE 'jobs:' || p.id || ':%%'),
+                              (SELECT max(o.observed_at) FROM foundation_observations o
+                                WHERE o.project_id=p.id),
+                              (SELECT max(j.last_progress_at) FROM agent_jobs j
+                                WHERE j.project_id=p.id)
+                            ),
+                            p.updated_at
+                          )::timestamptz AS last_activity
+                   FROM projects p
+                  WHERE p.id = ANY(%s)""",
                 (project_ids,),
             ).fetchall()
         by_project = {row["project_id"]: row for row in rows}
@@ -420,8 +318,6 @@ class ProjectParkingMixin:
         for project_id in project_ids:
             row = by_project.get(project_id)
             if row is None:
-                continue
-            if int(row["active_assignments"] or 0) > 0:
                 continue
             with self._lock:
                 live_members = list(self._members.get(project_id, {}))
@@ -446,19 +342,4 @@ class ProjectParkingMixin:
                 project_id,
                 reason="idle",
                 idle_minutes=observed_minutes,
-                challenge_id=row["challenge_id"],
-                run_id=row["run_id"],
-                active_assignments=0,
             )
-            store = self._competition_run_store()
-            if store is not None:
-                with suppress(Exception):
-                    store.append_run_event(
-                        row["run_id"], "project.reaped",
-                        {
-                            "project_id": project_id,
-                            "challenge_id": row["challenge_id"],
-                            "idle_minutes": observed_minutes,
-                            "reason": "idle",
-                        },
-                    )

@@ -76,6 +76,13 @@ impl Turn {
         Ok(())
     }
 
+    pub fn validate_for_tools(&self) -> Result<()> {
+        if self.truncated || self.tool_calls.is_empty() {
+            self.validate_text()?;
+        }
+        Ok(())
+    }
+
     pub fn into_text(self) -> TextResult {
         TextResult {
             text: self.text,
@@ -239,14 +246,25 @@ pub fn encode_messages(protocol: Protocol, messages: &[Message]) -> Result<Vec<V
             Protocol::Anthropic => match message.role {
                 Role::Tool => {
                     let id = message.tool_call_id.as_deref().ok_or(SdkError::Config)?;
-                    out.push(json!({
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": id,
-                            "content": message.content,
-                        }],
-                    }));
+                    let block = json!({
+                        "type": "tool_result",
+                        "tool_use_id": id,
+                        "content": message.content,
+                    });
+                    // merge parallel tool results into one user message
+                    if let Some(last) = out.last_mut() {
+                        let is_tool_results = last["role"] == "user"
+                            && last["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().all(|b| b["type"] == "tool_result")
+                            });
+                        if is_tool_results {
+                            if let Some(blocks) = last["content"].as_array_mut() {
+                                blocks.push(block);
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(json!({"role": "user", "content": [block]}));
                 }
                 Role::Assistant if message.has_tool_calls() => {
                     let mut blocks = Vec::new();
@@ -424,6 +442,9 @@ impl Model {
                 let mut body = json!({"model": self.config.model, "messages": wire, "max_tokens": ceiling.unwrap_or(4096), "stream": true});
                 if !system.is_empty() {
                     body["system"] = json!(system_prompt(&system));
+                }
+                if let Some(effort) = self.config.reasoning_effort.as_deref() {
+                    body["output_config"] = json!({"effort": effort});
                 }
                 body
             }
@@ -772,6 +793,14 @@ impl Decoder {
         if !self.done {
             return Err(SdkError::Model);
         }
+        if self.truncated {
+            return Ok(Turn {
+                text: self.text,
+                tool_calls: Vec::new(),
+                usage: self.usage,
+                truncated: true,
+            });
+        }
         let mut tool_calls = Vec::with_capacity(self.calls.len());
         for (_, call) in self.calls {
             if call.id.trim().is_empty() || call.name.trim().is_empty() {
@@ -793,7 +822,7 @@ impl Decoder {
                 arguments,
             });
         }
-        if self.text.is_empty() && tool_calls.is_empty() && !self.truncated {
+        if self.text.is_empty() && tool_calls.is_empty() {
             return Err(SdkError::Model);
         }
         Ok(Turn {
@@ -815,6 +844,13 @@ pub fn decode_wire_messages(protocol: Protocol, wire: &[Value]) -> Result<Vec<Me
     let mut out = Vec::new();
     for item in wire {
         let object = item.as_object().ok_or(SdkError::Config)?;
+        let required = |field: &str| {
+            object
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or(SdkError::Config)
+        };
         match protocol {
             Protocol::ChatCompletions => {
                 let role = match object.get("role").and_then(Value::as_str) {
@@ -824,11 +860,7 @@ pub fn decode_wire_messages(protocol: Protocol, wire: &[Value]) -> Result<Vec<Me
                     Some("tool") => Role::Tool,
                     _ => return Err(SdkError::Config),
                 };
-                let content = object
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                let content = wire_text(object.get("content"))?;
                 let mut calls = Vec::new();
                 if let Some(items) = object.get("tool_calls").and_then(Value::as_array) {
                     for call in items {
@@ -858,18 +890,20 @@ pub fn decode_wire_messages(protocol: Protocol, wire: &[Value]) -> Result<Vec<Me
                     role: Role::Assistant,
                     content: String::new(),
                     tool_calls: vec![ToolCall {
-                        id: object["call_id"]
-                            .as_str()
-                            .ok_or(SdkError::Config)?
-                            .to_owned(),
-                        name: object["name"].as_str().ok_or(SdkError::Config)?.to_owned(),
+                        id: required("call_id")?.to_owned(),
+                        name: required("name")?.to_owned(),
                         arguments: parse_arguments(object.get("arguments"))?,
                     }],
                     tool_call_id: None,
                 }),
                 Some("function_call_output") => out.push(Message::tool_result(
-                    object["call_id"].as_str().ok_or(SdkError::Config)?,
-                    object["output"].as_str().unwrap_or_default(),
+                    required("call_id")?,
+                    wire_text(Some(
+                        object
+                            .get("output")
+                            .filter(|v| !v.is_null())
+                            .ok_or(SdkError::Config)?,
+                    ))?,
                 )),
                 _ => {
                     let role = match object.get("role").and_then(Value::as_str) {
@@ -958,8 +992,11 @@ fn wire_text(value: Option<&Value>) -> Result<String> {
         Some(Value::Array(blocks)) => {
             let mut text = String::new();
             for block in blocks {
-                if block["type"] == "text" {
-                    text.push_str(block["text"].as_str().unwrap_or_default());
+                match block["type"].as_str() {
+                    Some("text" | "input_text" | "output_text") => {
+                        text.push_str(block["text"].as_str().ok_or(SdkError::Config)?);
+                    }
+                    _ => return Err(SdkError::Config),
                 }
             }
             Ok(text)
@@ -1034,6 +1071,33 @@ mod tests {
         let anthropic = encode_messages(Protocol::Anthropic, &messages).unwrap();
         assert_eq!(anthropic[1]["content"][0]["type"], "tool_use");
         assert_eq!(anthropic[2]["content"][0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn anthropic_merges_parallel_tool_results() {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: json!({"cmd": "id"}),
+        });
+        assistant.tool_calls.push(ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: json!({"cmd": "pwd"}),
+        });
+        let messages = [
+            Message::user("go"),
+            assistant,
+            Message::tool_result("c1", "a"),
+            Message::tool_result("c2", "b"),
+        ];
+        let anthropic = encode_messages(Protocol::Anthropic, &messages).unwrap();
+        assert_eq!(anthropic.len(), 3);
+        let blocks = anthropic[2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "c1");
+        assert_eq!(blocks[1]["tool_use_id"], "c2");
     }
 
     #[test]
@@ -1180,6 +1244,44 @@ mod tests {
             .accept(Protocol::Responses, &incomplete.to_string())
             .unwrap();
         assert!(responses.finish().unwrap().truncated);
+    }
+
+    #[test]
+    fn invalid_responses_items_are_config_errors() {
+        for item in [
+            json!({"type":"function_call","name":"echo"}),
+            json!({"type":"function_call","call_id":"abc"}),
+            json!({"type":"function_call_output","output":"ok"}),
+            json!({"type":"function_call_output","call_id":"abc"}),
+            json!({"type":"function_call_output","call_id":"abc","output":null}),
+        ] {
+            assert!(matches!(
+                decode_wire_messages(Protocol::Responses, &[item]),
+                Err(SdkError::Config)
+            ));
+        }
+    }
+
+    #[test]
+    fn wire_text_blocks_preserve_text_or_reject_unsupported_content() {
+        for (protocol, kind) in [
+            (Protocol::ChatCompletions, "text"),
+            (Protocol::Responses, "input_text"),
+            (Protocol::Responses, "output_text"),
+        ] {
+            let wire = json!({"role":"user","content":[{"type":kind,"text":"a"},{"type":kind,"text":" b"}]});
+            assert_eq!(
+                decode_wire_messages(protocol, &[wire]).unwrap(),
+                [Message::user("a b")]
+            );
+            for block in [json!({"type":"image"}), json!({"type":kind})] {
+                let invalid = json!({"role":"user","content":[block]});
+                assert!(matches!(
+                    decode_wire_messages(protocol, &[invalid]),
+                    Err(SdkError::Config)
+                ));
+            }
+        }
     }
 
     #[test]

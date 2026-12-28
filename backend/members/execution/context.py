@@ -214,9 +214,6 @@ class MemberContextMixin:
             for a in detail.attachments
         ]
         attachment_true = bool(attachments)
-        from backend.platform.presets import runtime_mcp_note
-
-        platform_mcp_note = runtime_mcp_note(available_mcps)
         attachment_path = getattr(d.sandbox, "visible_attachment_path", None)
         if callable(attachment_path):
             for attachment in attachments:
@@ -234,8 +231,6 @@ class MemberContextMixin:
                 "challenge_description contains the original challenge statement "
                 "(connection commands like nc/ssh, service addresses, flag format). "
                 "external_id is this challenge's platform id"
-                + platform_mcp_note
-                + "."
             ),
         ]
         if category in {"pwn", "web+pwn"}:

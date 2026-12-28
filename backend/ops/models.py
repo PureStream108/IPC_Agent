@@ -7,8 +7,6 @@ from urllib.parse import parse_qsl, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.platform.mapping import FieldMapping
-
 _SECRET_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 _PLACEHOLDER_RE = re.compile(r"{{\s*([^{}]+?)\s*}}")
@@ -113,10 +111,9 @@ class ChallengeMappingSpec(BaseModel):
     @field_validator("platform")
     @classmethod
     def validate_platform(cls, value: str) -> str:
-        from backend.platform.presets import is_known_platform
-
-        if not is_known_platform(value):
-            raise ValueError(f"unsupported platform: {value}")
+        value = value.strip()
+        if not value:
+            raise ValueError("platform must not be empty")
         return value
 
     @field_validator("list_url")
@@ -128,10 +125,6 @@ class ChallengeMappingSpec(BaseModel):
     def require_list_url_for_http_json(self) -> ChallengeMappingSpec:
         if self.platform == "http_json" and not self.list_url.strip():
             raise ValueError("list_url is required for the http_json platform")
-        # Native platform identity rules live with the platform package.
-        from backend.platform.presets import validate_platform_mapping
-
-        validate_platform_mapping(self)
         return self
 
     @field_validator("attachment_base_url")
@@ -184,37 +177,6 @@ class ChallengeMappingSpec(BaseModel):
             raise ValueError("challenge header names must be unique")
         return self
 
-    def to_field_mapping(self, headers: dict[str, str]) -> FieldMapping:
-        return FieldMapping(
-            platform=self.platform,
-            game_id=self.game_id,
-            list_url=self.list_url,
-            list_path=self.list_path,
-            id_field=self.id_field,
-            title_field=self.title_field,
-            category_field=self.category_field,
-            description_field=self.description_field,
-            attachments_field=self.attachments_field,
-            remote_field=self.remote_field,
-            solved_field=self.solved_field,
-            score_field=self.score_field,
-            hints_field=self.hints_field,
-            level=self.level,
-            track_id=self.track_id,
-            level_field=self.level_field,
-            track_id_field=self.track_id_field,
-            pagination_path=self.pagination_path,
-            max_pages=self.max_pages,
-            max_challenges=self.max_challenges,
-            category_map=self.category_map,
-            allow_hints=self.allow_hints,
-            attachments_only=self.attachments_only,
-            exclude=self.exclude,
-            headers=headers,
-            attachment_base_url=self.attachment_base_url,
-        )
-
-
 class FlagSubmitSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -264,10 +226,12 @@ class FlagSubmitSpec(BaseModel):
             raise ValueError("submit header names must be unique")
         _validate_template_value(self.json_template)
         groups = (self.success_values, self.wrong_values, self.pending_values)
-        from backend.platform.verdict import matches
         for index, group in enumerate(groups):
             for value in group:
-                if any(matches(value, other) for other in groups[index + 1:]):
+                if any(
+                    type(value) is type(other) and value == other
+                    for other in groups[index + 1:]
+                ):
                     raise ValueError("correct, wrong and pending verdict values must be disjoint")
         return self
 
@@ -292,12 +256,7 @@ class PlatformWorkflowSpec(BaseModel):
     @field_validator("template_id")
     @classmethod
     def validate_template_id(cls, value: str) -> str:
-        if value:
-            from backend.platform.presets import is_preset_template
-
-            if not is_preset_template(value):
-                raise ValueError(f"unknown workflow template: {value}")
-        return value
+        return value.strip()
 
     @field_validator("name")
     @classmethod
@@ -331,18 +290,7 @@ class PlatformWorkflowSpec(BaseModel):
         return names
 
     def allowed_secret_names(self) -> set[str]:
-        """Return required secrets plus credentials for native adapters.
-
-        Native clients authenticate outside the declarative HTTP header/template
-        model. Their credentials remain optional because deployment environment
-        variables may already provide them.
-        """
-
-        from backend.platform.presets import allowed_secret_names
-
-        names = self.required_secret_names()
-        names.update(allowed_secret_names(self.challenges.platform))
-        return names
+        return self.required_secret_names()
 
 
 def _template_secret_names(value: Any) -> set[str]:

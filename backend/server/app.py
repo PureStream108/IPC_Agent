@@ -18,8 +18,11 @@ from backend.api import graph as graph_router
 from backend.api import logs as logs_router
 from backend.api import memory as memory_router
 from backend.api import ops_agent as ops_agent_router
+from backend.api import ops_browser as ops_browser_router
+from backend.api import ops_dispatches as ops_dispatches_router
+from backend.api import ops_projects as ops_projects_router
 from backend.api import pentest as pentest_router
-from backend.api import platform as platform_router
+from backend.api import platform_skills as platform_skills_router
 from backend.api import project as project_router
 from backend.api import questions as questions_router
 from backend.api import skills as skills_router
@@ -58,8 +61,12 @@ def _optional_env_flag(name: str) -> bool | None:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def create_app(root: str | Path | None = None) -> FastAPI:
+def create_app(
+    root: str | Path | None = None,
+    config_dir: str | Path | None = None,
+) -> FastAPI:
     app_root = Path(root) if root else Path(os.environ.get("IPC_ROOT", "."))
+    app_config_dir = Path(config_dir) if config_dir is not None else None
     frontend_dir = _resolve_frontend_dir(app_root)
     auth_manager = AuthManager(app_root)
     ipc_mcp = build_ipc_mcp(lambda: app.state.ipc)
@@ -67,8 +74,9 @@ def create_app(root: str | Path | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        state = AppState(root=app_root)
+        state = AppState(root=app_root, config_dir=app_config_dir)
         app.state.ipc = state
+        auth_manager.bind_database(state.db)
         try:
             state.logger.project(
                 "member.key_slot", "startup",
@@ -90,37 +98,24 @@ def create_app(root: str | Path | None = None) -> FastAPI:
             _recovery_logger.debug('Error handled in lifespan', exc_info=True)
             app.state.orchestrator_error = str(exc)
         try:
-            from backend.competition.service import CompetitionService
-
-            state.competition = CompetitionService(state)
-            state.competition.start_worker()
-        except Exception as exc:
-            _recovery_logger.debug('Error handled in lifespan', exc_info=True)
-            app.state.competition_error = str(exc)
-        try:
             async with ipc_mcp_app.router.lifespan_context(ipc_mcp_app):
                 yield
         finally:
             await telemetry.close()
             try:
-                competition = getattr(state, "competition", None)
-                if competition is not None:
-                    competition.shutdown()
+                if state.orchestrator is not None:
+                    state.orchestrator.shutdown()
             finally:
                 try:
-                    if state.orchestrator is not None:
-                        state.orchestrator.shutdown()
+                    state.pool.stop_all()
                 finally:
                     try:
-                        state.pool.stop_all()
+                        webui_proxy_manager.close_all()
                     finally:
                         try:
-                            webui_proxy_manager.close_all()
+                            state.close()
                         finally:
-                            try:
-                                state.close()
-                            finally:
-                                auth_manager.close()
+                            auth_manager.close()
 
     app = FastAPI(title="IPC_CTFAgent", description="Multi-agent CTF solver", lifespan=lifespan)
     app.state.auth = auth_manager
@@ -139,9 +134,12 @@ def create_app(root: str | Path | None = None) -> FastAPI:
     app.include_router(agent_router.router)
     app.include_router(logs_router.router)
     app.include_router(wp_router.router)
-    app.include_router(platform_router.router)
+    app.include_router(platform_skills_router.router)
+    app.include_router(ops_projects_router.router)
+    app.include_router(ops_dispatches_router.router)
     app.include_router(flags_router.router)
     app.include_router(ops_agent_router.router)
+    app.include_router(ops_browser_router.router)
     app.include_router(skills_router.router)
     app.include_router(questions_router.router)
 

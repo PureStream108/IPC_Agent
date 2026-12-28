@@ -1,10 +1,4 @@
-"""The detached-job shell wrappers, exercised through a real POSIX shell.
-
-The wrappers are generated shell, so these tests run them: the recorded pid, the
-exit-status supervisor, shell-metacharacter quoting, pid-reuse detection and
-whole-process-group cancellation. Git Bash on Windows has no /proc and no POSIX
-process groups, so the two kernel-contract cases are skipped there.
-"""
+"""Detached-job runner wrappers exercised through a real POSIX shell on Linux."""
 
 from __future__ import annotations
 
@@ -44,7 +38,7 @@ def find_bash() -> str | None:
 
 
 BASH = find_bash()
-pytestmark = pytest.mark.skipif(BASH is None, reason="requires a POSIX bash")
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="job runner requires Linux /proc and POSIX process groups")
 
 # These two exercise the container's kernel contracts: /proc/<pid>/stat for
 # pid-reuse detection and negative-PID process groups for cancellation. Git

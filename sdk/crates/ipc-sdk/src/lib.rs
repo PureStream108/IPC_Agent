@@ -381,15 +381,30 @@ pub struct LoopOutcome {
 /// Deltas and tool calls are streamed through `emit`.
 pub async fn run_loop<H: ToolHandler>(
     model: &Model,
-    mut request: Vec<Message>,
+    request: Vec<Message>,
     tools: &[ToolDefinition],
     handler: &H,
     limits: RunLimits,
     options: RequestOptions,
     emit: impl FnMut(TextEvent) -> Result<()>,
 ) -> Result<LoopOutcome> {
-    let limits = limits.validated()?;
     let mut emit = emit;
+    let outcome = drive_loop(model, request, tools, handler, limits, options, &mut emit).await?;
+    emit(TextEvent::Usage(outcome.usage))?;
+    emit(TextEvent::Completed)?;
+    Ok(outcome)
+}
+
+async fn drive_loop<H: ToolHandler>(
+    model: &Model,
+    mut request: Vec<Message>,
+    tools: &[ToolDefinition],
+    handler: &H,
+    limits: RunLimits,
+    options: RequestOptions,
+    mut emit: impl FnMut(TextEvent) -> Result<()>,
+) -> Result<LoopOutcome> {
+    let limits = limits.validated()?;
     let mut transcript: Vec<Message> = Vec::new();
     let mut usage = Usage::default();
     let mut steps = 0usize;
@@ -401,16 +416,14 @@ pub async fn run_loop<H: ToolHandler>(
             return Err(SdkError::Tool("tool loop step limit reached".to_owned()));
         }
         steps += 1;
-        let turn = model
+        let mut turn = model
             .turn(&request, tools, options, |chunk| match chunk {
                 StreamChunk::Text(text) => emit(TextEvent::Delta(text)),
                 StreamChunk::Reasoning(text) => emit(TextEvent::Reasoning(text)),
             })
             .await?;
+        turn.validate_for_tools()?;
         add_usage(&mut usage, turn.usage);
-        for call in &turn.tool_calls {
-            emit(TextEvent::ToolCall(call.clone()))?;
-        }
         if turn.tool_calls.is_empty() {
             transcript.push(Message {
                 role: Role::Assistant,
@@ -419,6 +432,22 @@ pub async fn run_loop<H: ToolHandler>(
                 tool_call_id: None,
             });
             break turn.text;
+        }
+        let mut groups = plan_groups(&turn.tool_calls, tools, limits.max_parallel_tools)?;
+        let terminal = groups.iter().position(|group| {
+            group.iter().any(|&index| {
+                tools
+                    .iter()
+                    .find(|tool| tool.name == turn.tool_calls[index].name)
+                    .is_some_and(|tool| tool.terminal)
+            })
+        });
+        if let Some(last) = terminal {
+            groups.truncate(last + 1);
+            turn.tool_calls.truncate(groups.iter().map(Vec::len).sum());
+        }
+        for call in &turn.tool_calls {
+            emit(TextEvent::ToolCall(call.clone()))?;
         }
         let batch: Vec<(String, serde_json::Value)> = turn
             .tool_calls
@@ -442,8 +471,6 @@ pub async fn run_loop<H: ToolHandler>(
         };
         transcript.push(assistant.clone());
         request.push(assistant);
-        let groups = plan_groups(&turn.tool_calls, tools, limits.max_parallel_tools)?;
-        let mut stop = false;
         for group in groups {
             let futures = group
                 .iter()
@@ -457,23 +484,11 @@ pub async fn run_loop<H: ToolHandler>(
                 transcript.push(message.clone());
                 request.push(message);
             }
-            let terminal = group.iter().any(|index| {
-                tools
-                    .iter()
-                    .find(|tool| tool.name == turn.tool_calls[*index].name)
-                    .is_some_and(|tool| tool.terminal)
-            });
-            if terminal {
-                stop = true;
-                break;
-            }
         }
-        if stop {
+        if terminal.is_some() {
             break turn.text;
         }
     };
-    emit(TextEvent::Usage(usage))?;
-    emit(TextEvent::Completed)?;
     Ok(LoopOutcome {
         text,
         usage,
@@ -525,7 +540,39 @@ pub async fn turn_wire(
     })
 }
 
+// Older terminal batches persisted unexecuted calls after a matching result prefix.
+fn trim_unexecuted_suffixes(history: &mut [Message]) {
+    for index in 0..history.len() {
+        let (before, rest) = history.split_at_mut(index);
+        let Some(assistant) = before.last_mut() else {
+            continue;
+        };
+        if assistant.role != Role::Assistant || !assistant.has_tool_calls() {
+            continue;
+        }
+        let n = rest.iter().take_while(|m| m.role == Role::Tool).count();
+        if n > 0
+            && n < assistant.tool_calls.len()
+            && rest.get(n).is_none_or(|m| m.role == Role::User)
+            && rest[..n]
+                .iter()
+                .zip(&assistant.tool_calls)
+                .all(|(result, call)| result.tool_call_id.as_deref() == Some(&call.id))
+        {
+            assistant.tool_calls.truncate(n);
+        }
+    }
+}
+
 impl Session {
+    fn resolve_options(&self, options: RequestOptions) -> RequestOptions {
+        let defaults = self.client.options;
+        RequestOptions {
+            timeout_seconds: options.timeout_seconds.or(defaults.timeout_seconds),
+            max_output_tokens: options.max_output_tokens.or(defaults.max_output_tokens),
+        }
+    }
+
     pub fn id(&self) -> Uuid {
         self.id
     }
@@ -580,24 +627,24 @@ impl Session {
         emit: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<TextResult> {
         let (revision, request) = self.prepare(prompt, system).await?;
-        let defaults = self.client.options;
-        let options = RequestOptions {
-            timeout_seconds: options.timeout_seconds.or(defaults.timeout_seconds),
-            max_output_tokens: options.max_output_tokens.or(defaults.max_output_tokens),
-        };
         let mut emit = emit;
         let turn = self
             .client
             .model
-            .turn(&request, &[], options, |chunk| match chunk {
-                StreamChunk::Text(text) => emit(TextEvent::Delta(text)),
-                StreamChunk::Reasoning(text) => emit(TextEvent::Reasoning(text)),
-            })
+            .turn(
+                &request,
+                &[],
+                self.resolve_options(options),
+                |chunk| match chunk {
+                    StreamChunk::Text(text) => emit(TextEvent::Delta(text)),
+                    StreamChunk::Reasoning(text) => emit(TextEvent::Reasoning(text)),
+                },
+            )
             .await?;
+        turn.validate_for_tools()?;
         if !turn.tool_calls.is_empty() {
             return Err(SdkError::Config);
         }
-        turn.validate_text()?;
         self.commit(revision, prompt, &turn.text, turn.usage, &[])
             .await?;
         emit(TextEvent::Usage(turn.usage))?;
@@ -669,11 +716,17 @@ impl Session {
         let turn = self
             .client
             .model
-            .turn(&request, tools, options, |chunk| match chunk {
-                StreamChunk::Text(text) => emit(TextEvent::Delta(text)),
-                StreamChunk::Reasoning(text) => emit(TextEvent::Reasoning(text)),
-            })
+            .turn(
+                &request,
+                tools,
+                self.resolve_options(options),
+                |chunk| match chunk {
+                    StreamChunk::Text(text) => emit(TextEvent::Delta(text)),
+                    StreamChunk::Reasoning(text) => emit(TextEvent::Reasoning(text)),
+                },
+            )
             .await?;
+        turn.validate_for_tools()?;
         for call in &turn.tool_calls {
             emit(TextEvent::ToolCall(call.clone()))?;
         }
@@ -696,6 +749,7 @@ impl Session {
             .await
     }
 
+    #[expect(clippy::too_many_arguments, reason = "preserve the public session API")]
     pub async fn run_tools_with_context<H: ToolHandler>(
         &self,
         prompt: &str,
@@ -707,14 +761,15 @@ impl Session {
         emit: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<ToolRun> {
         let (revision, request) = self.prepare(prompt, system).await?;
-        let outcome = run_loop(
+        let mut emit = emit;
+        let outcome = drive_loop(
             &self.client.model,
             request,
             tools,
             handler,
             limits,
-            options,
-            emit,
+            self.resolve_options(options),
+            &mut emit,
         )
         .await?;
         let result = TextResult {
@@ -725,6 +780,8 @@ impl Session {
             .store
             .append(self.id, revision, prompt, &result, &outcome.transcript)
             .await?;
+        emit(TextEvent::Usage(outcome.usage))?;
+        emit(TextEvent::Completed)?;
         Ok(ToolRun {
             text: outcome.text,
             usage: outcome.usage,
@@ -738,7 +795,8 @@ impl Session {
             return Err(SdkError::Config);
         }
         let revision = self.client.store.revision(self.id).await?;
-        let history = self.history((revision - 200).max(0), 200).await?;
+        let mut history = self.history((revision - 200).max(0), 200).await?;
+        trim_unexecuted_suffixes(&mut history);
         let mut input = system.to_vec();
         // Ignore malformed historical text pairs in projection only, never in history().
         let mut pairs = history.into_iter().peekable();
@@ -794,6 +852,26 @@ mod tests {
         ToolDefinition::new(name, "", json!({"type": "object"}))
             .parallel(parallel_safe)
             .terminal(terminal)
+    }
+
+    #[test]
+    fn legacy_terminal_projection_trims_only_unexecuted_suffixes() {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = vec![call("done"), call("later")];
+        let mut history = vec![
+            Message::user("first"),
+            assistant.clone(),
+            Message::tool_result("id-done", "ok"),
+            Message::user("second"),
+            Message::assistant("ok"),
+        ];
+        trim_unexecuted_suffixes(&mut history);
+        assert_eq!(history[1].tool_calls, vec![call("done")]);
+        assert!(project(&history, "next", 512).is_ok());
+        history[1] = assistant;
+        history[2] = Message::tool_result("unknown", "bad");
+        trim_unexecuted_suffixes(&mut history);
+        assert!(project(&history, "next", 512).is_err());
     }
 
     #[test]

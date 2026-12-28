@@ -44,7 +44,6 @@ services:
       dockerfile: Dockerfile
       args:
         START_MODE: ${START_MODE:-Pentest}
-        INSTALL_WSRX: ${IPC_INSTALL_WSRX:-1}
     image: ipc-agent:latest
     container_name: ipc-app
     ports:
@@ -55,27 +54,13 @@ services:
       - START_MODE=${START_MODE:-Pentest}
       - IPC_TASK_IMAGE=ipc-task:${START_MODE:-Pentest}
       - IPC_DATABASE_URL=${IPC_DATABASE_URL:-postgresql://ipc:ipc@ipc-postgres:5432/ipc}
-      # Optional ret2shell deployment defaults. The Member MCP is registered only
-      # when BASE_URL, GAME_ID and USERNAME (or TOKEN) are all set; an IPC
-      # ret2shell workflow supplies its own origin, game id and credentials.
-      - IPC_R2S_BASE_URL=${IPC_R2S_BASE_URL:-}
-      - IPC_R2S_GAME_ID=${IPC_R2S_GAME_ID:-}
-      - IPC_R2S_USERNAME=${IPC_R2S_USERNAME:-}
-      - IPC_R2S_PASSWORD=${IPC_R2S_PASSWORD:-}
-      - IPC_R2S_TOKEN=${IPC_R2S_TOKEN:-}
-      # GZCTF participant cookie credentials are deployment secrets.  They are
-      # read only by the backend adapter and are never copied into run specs.
-      - IPC_GZ_BASE_URL=${IPC_GZ_BASE_URL:-}
-      - IPC_GZ_TOKEN=${IPC_GZ_TOKEN:-}
-      - IPC_GZ_USERNAME=${IPC_GZ_USERNAME:-}
-      - IPC_GZ_PASSWORD=${IPC_GZ_PASSWORD:-}
-      - IPC_GZ_GAME_ID=${IPC_GZ_GAME_ID:-}
     volumes:
       # PostgreSQL owns runtime facts. ./data holds deployment-owned secrets,
       # IPC conversation files and the shared Artifact tree (workspaces,
       # attachments, logs, writeups and exports) across app replacements.
       - ./data:/app/data
       - ./backend/config:/app/backend/config
+      - ./backend/platform:/app/platform-docs:ro
       - /var/run/docker.sock:/var/run/docker.sock
     restart: unless-stopped
     depends_on:

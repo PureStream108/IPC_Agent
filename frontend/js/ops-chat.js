@@ -1,11 +1,12 @@
 function ipcOpsChat() {
   return {
       async openOpsAgent(){
-        this.showOps=true; this.opsResult=null;
+        this.showOps=true; this.opsSidebar=window.innerWidth>760;
         try{
           this.opsCfg=await this.api("GET","/api/ops/config");
-          await Promise.all([this.loadOpsSessions(),this.loadOpsWorkflows(),this.loadWorkflowPresets()]);
+          await this.loadOpsSessions();
           if(this.opsSessionId) await this.selectOpsSession(this.opsSessionId);
+          else this.refreshOpsContext();
         }catch(error){}
       },
       async loadOpsSessions(){
@@ -15,10 +16,17 @@ function ipcOpsChat() {
         if(!this.opsSessionId&&this.opsSessions.length) this.opsSessionId=this.opsSessions[0].id;
       },
       async selectOpsSession(sessionId,preserveLive=false){
+        const request=++this.opsSelection;
         const data=await this.api("GET","/api/ops/sessions/"+encodeURIComponent(sessionId));
+        if(request!==this.opsSelection) return;
+        if(this.opsWorkspaceId!==sessionId){this.resetOpsPanel(sessionId);this.resetOpsCommands(sessionId);}
+        if(!preserveLive && window.innerWidth<=760) this.opsSidebar=false;
+        this.opsActivity=data.events||[];
+        this.opsProjectIds=data.project_ids||[];
         if(this.opsSessionId!==sessionId) this.opsAttachments=[];
         this.opsSessionId=sessionId; this.opsMessages=data.messages||[];
         const active=data.active_run||null;
+        if(!active || !preserveLive) this.refreshOpsContext();
         if(active){
           this.opsRunId=active.id; this.opsBusy=true;
           this.opsInterrupting=!!active.cancel_requested;
@@ -32,6 +40,9 @@ function ipcOpsChat() {
           this.opsAnswer=""; this.opsReasoning=""; this.opsToolNames=[];
         }
         await this.loadQuestions();
+        if(request!==this.opsSelection) return;
+        if(this.opsPanel && !preserveLive) await this.refreshOpsFiles();
+        if(this.opsPanel==="summary") await this.loadOpsSummary();
         this.scrollOpsToLatest(false);
       },
       async pollOpsRun(){
@@ -41,7 +52,7 @@ function ipcOpsChat() {
           await this.selectOpsSession(sessionId,true);
           if(this.opsSessionId!==sessionId) return;
           if(!this.opsRunId || this.opsRunId!==runId){
-            await Promise.all([this.loadOpsSessions(),this.loadOpsWorkflows()]);
+            await this.loadOpsSessions();
             await this.drainOpsNextCalls();
           }
         }catch(error){}
@@ -68,7 +79,7 @@ function ipcOpsChat() {
       onOpsInputEnter(event){
         if(event.shiftKey || event.isComposing || event.keyCode===229) return;
         event.preventDefault();
-        if(!this.opsInput.trim() || !this.opsCfg?.configured) return;
+        if(!this.opsInput.trim()) return;
         this.sendOpsMessage();
       },
       onQuestionEnter(event, questionId){
@@ -87,7 +98,7 @@ function ipcOpsChat() {
           if(element) element.style.height="auto";
         });
       },
-      newOpsSession(){ this.opsSessionId=null; this.opsMessages=[]; this.opsInput=""; this.opsAttachments=[]; this.opsRunId=null; this.opsNextCalls=[]; this.opsStreaming=false; this.opsInterrupting=false; this.opsAtBottom=true; this.opsAnswer=""; this.opsReasoning=""; this.opsToolNames=[]; this.opsError=""; this.opsRetryMessage=null; this.pendingQuestions=[]; this.resetOpsInputHeight(); },
+      newOpsSession(){ ++this.opsSelection; this.resetOpsPanel(null); this.resetOpsCommands(null); this.refreshOpsContext(); if(window.innerWidth<=760) this.opsSidebar=false; this.opsSessionId=null; this.opsMessages=[]; this.opsInput=""; this.opsAttachments=[]; this.opsRunId=null; this.opsNextCalls=[]; this.opsStreaming=false; this.opsInterrupting=false; this.opsAtBottom=true; this.opsAnswer=""; this.opsReasoning=""; this.opsToolNames=[]; this.opsError=""; this.opsRetryMessage=null; this.pendingQuestions=[]; this.resetOpsInputHeight(); },
       removeOpsAttachment(id){ this.opsAttachments=this.opsAttachments.filter(item=>item.id!==id); },
       async uploadOpsFiles(event){
         const files=Array.from(event.target.files||[]); event.target.value="";
@@ -108,7 +119,8 @@ function ipcOpsChat() {
       async deleteOpsSession(sessionId){
         if(!confirm("Delete this conversation?")) return;
         await this.api("DELETE","/api/ops/sessions/"+encodeURIComponent(sessionId));
-        if(this.opsSessionId===sessionId){ this.opsSessionId=null; this.opsMessages=[]; }
+        this.forgetOpsTabs(sessionId);
+        if(this.opsSessionId===sessionId) this.newOpsSession();
         await this.loadOpsSessions();
         if(this.opsSessionId) await this.selectOpsSession(this.opsSessionId);
       },
@@ -127,7 +139,10 @@ function ipcOpsChat() {
         }
       },
       async sendOpsMessage(){
-        const message=this.opsInput.trim(); if(!message||!this.opsCfg?.configured) return;
+        const message=this.opsInput.trim(); if(!message) return;
+        const command=this.opsPopover==="slash"?this.opsMatches[this.opsChoice]?.key:this.opsExactCommand(message);
+        if(command) return this.runOpsCommand(command);
+        if(!this.opsCfg?.configured) return;
         const compactCommand=/^\/compact(?:\s+([\s\S]*))?$/i.exec(message);
         if(compactCommand){
           this.opsInput=""; this.resetOpsInputHeight();
@@ -137,7 +152,7 @@ function ipcOpsChat() {
         const attachments=[...this.opsAttachments];
         this.opsInput=""; this.resetOpsInputHeight(); this.opsAttachments=[];
         if(this.opsBusy){
-          this.opsNextCalls.push({id:"next-"+Date.now()+"-"+this.opsNextCalls.length,message,attachments});
+          this.opsNextCalls.push({id:"next-"+Date.now()+"-"+this.opsNextCalls.length,message,attachments,options:this.opsOptions()});
           return;
         }
         await this.runOpsMessage(message,attachments);
@@ -147,8 +162,11 @@ function ipcOpsChat() {
         if(this.opsBusy){ this.flash("IPC is still working — stop the run before compacting."); return; }
         if(this.opsCompacting) return;
         this.opsCompacting=true;
+        const id=this.opsSessionId;
         try{
-          const result=await this.api("POST","/api/ops/sessions/"+encodeURIComponent(this.opsSessionId)+"/compact",{instructions:instructions||""});
+          const result=await this.api("POST","/api/ops/sessions/"+encodeURIComponent(this.opsSessionId)+"/compact",{instructions:instructions||"",options:this.opsOptions()});
+          if(this.opsSessionId!==id) return;
+          this.refreshOpsContext();
           this.opsMessages.push({
             id:"compact-"+Date.now(), role:"note", created_at:new Date().toISOString(),
             content:this.compactionNote(result)
@@ -174,12 +192,12 @@ function ipcOpsChat() {
       async drainOpsNextCalls(){
         if(this.opsBusy || this.opsStreaming || !this.opsNextCalls.length) return;
         const next=this.opsNextCalls.shift();
-        await this.runOpsMessage(next.message,next.attachments||[],next.display);
+        await this.runOpsMessage(next.message,next.attachments||[],next.display,next.options);
       },
       retryOpsMessage(){
         const pending=this.opsRetryMessage; if(!pending) return;
         this.opsError=""; this.opsRetryMessage=null;
-        this.runOpsMessage(pending.message,pending.attachments||[],pending.display);
+        this.runOpsMessage(pending.message,pending.attachments||[],pending.display,pending.options);
       },
       opsStatusLine(){
         if(!this.opsBusy) return this.opsToolNames.length?("Used "+this.opsToolNames.length+" tool"+(this.opsToolNames.length===1?"":"s")):"Done";
@@ -187,7 +205,7 @@ function ipcOpsChat() {
         const label=this.opsToolNames.length?("Running tools ("+this.opsToolNames.length+")"):"Working";
         return label+" · "+seconds+"s";
       },
-      async runOpsMessage(message,attachments,displayOverride){
+      async runOpsMessage(message,attachments,displayOverride,options=this.opsOptions()){
         this.opsBusy=true;
         this.opsStreaming=true;
         this.opsInterrupting=false; this.opsRunId=null;
@@ -200,7 +218,7 @@ function ipcOpsChat() {
         this.scrollOpsToLatest(true);
         try{
           const legacyOpsChatPath="/api/ops/chat";
-          const chatPayload={message,session_id:this.opsSessionId,attachments:attachments.map(item=>item.id),workflow_id:this.opsWorkflowId};
+          const chatPayload={message,session_id:this.opsSessionId,attachments:attachments.map(item=>item.id),options};
           const response=await fetch("/api/ops/chat/stream",{
             method:"POST",
             headers:{"Content-Type":"application/json","Accept":"application/x-ndjson"},
@@ -215,7 +233,11 @@ function ipcOpsChat() {
           let completed=null, buffer="";
           const processEvent=(event)=>{
             if(!event||typeof event!=="object") return;
-            if(event.type==="session") this.opsSessionId=event.session_id;
+            if(event.type==="session"){
+              this.opsSessionId=event.session_id;
+              this.rememberOpsPrefs();
+              if(this.opsWorkspaceId!==event.session_id) this.resetOpsPanel(event.session_id);
+            }
             else if(event.type==="run"){
               this.opsRunId=event.run_id;
               if(this.opsInterrupting) this.interruptOpsRun();
@@ -224,6 +246,7 @@ function ipcOpsChat() {
             else if(event.type==="thinking"){ this.opsReasoning+=event.text||""; if(this.opsAtBottom) this.scrollOpsToLatest(false); }
             else if(event.type==="log"){
               this.noteOpsToolEvent(event.event);
+              if(event.event?.label) this.opsActivity.push(event.event);
               this.loadQuestions().catch(()=>{});
             }
             else if(event.type==="complete") completed=event.response;
@@ -245,16 +268,16 @@ function ipcOpsChat() {
           if(!completed) throw new Error("IPC stream ended without a final response");
           const responseData=completed;
           this.opsSessionId=responseData.session_id||this.opsSessionId;
-          await Promise.all([this.loadOpsSessions(),this.loadOpsWorkflows()]);
+          this.rememberOpsPrefs();
+          await this.loadOpsSessions();
           this.opsAnswer=""; this.opsReasoning="";
           await this.selectOpsSession(responseData.session_id,true);
           if(responseData.proposal_error) this.flash(responseData.proposal_error);
-          if((responseData.proposals||[]).length){ this.opsWorkflowId=responseData.proposals[0].id; this.opsConfirmInput=""; }
         }catch(error){
           this.opsMessages=this.opsMessages.filter(item=>item!==temporary);
           this.opsAnswer=""; this.opsReasoning="";
           this.opsError=error.message||"IPC stream failed";
-          this.opsRetryMessage={message,attachments};
+          this.opsRetryMessage={message,attachments,options};
         }finally{
           this.opsBusy=false; this.opsStreaming=false; this.opsInterrupting=false; this.opsRunId=null;
           this.opsToolNames=[];

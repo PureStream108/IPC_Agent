@@ -155,16 +155,6 @@ def test_recall_rejects_identity_paths_payloads(body):
     )
 
 
-def test_off_disables_scheduler_recall():
-    from backend.competition.service import CompetitionService
-
-    service = object.__new__(CompetitionService)
-    service.state = SimpleNamespace(
-        config=SimpleNamespace(runtime=SimpleNamespace(memory_inject_mode="off"))
-    )
-    assert service._recall_tactics({"metadata": {"title": "SQL"}}) == []
-
-
 # --- recall over the durable project evidence -----------------------------
 
 
@@ -173,7 +163,7 @@ def test_pentest_board_evidence_changes_recall_without_publish_fact():
     from backend.persistence.database import Database
     from backend.pentest import store as board
 
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         with db.connect() as conn:
             pid = project_store.create_project(
@@ -207,7 +197,7 @@ def test_real_recall_does_not_acquire_a_second_pool_connection():
     from backend.persistence.database import Database
     from backend.memory.memory_store import MemoryStore
 
-    db = Database(min_size=1, max_size=1).configure()
+    db = Database(min_size=1, max_size=1).configure(skip_if_migrated=True)
     try:
         store = MemoryStore(db)
         store.add("knowledge", SQL.title, SQL.content, SQL.tags)
@@ -233,7 +223,7 @@ def test_solved_writer_output_is_reused_by_another_pentest_project():
     from backend.persistence.database import Database
     from backend.memory.memory_store import MemoryStore
 
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         store = MemoryStore(db)
         with db.connect() as conn:

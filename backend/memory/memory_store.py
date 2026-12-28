@@ -116,7 +116,7 @@ class MemoryStore:
 
     def configure(self) -> MemoryStore:
         if self._owns_db:
-            self.db.configure()
+            self.db.configure(skip_if_migrated=True)
         self._configured = True
         return self
 
@@ -186,13 +186,13 @@ class MemoryStore:
         and a re-run after a partial failure only fills the gaps.
         """
 
-        inserted = 0
-        with self.db.connect() as connection:
-            for entry in entries:
-                category = str(entry.get("category") or "")
-                if category not in CATEGORIES:
-                    raise ValueError(f"unknown category: {category}")
-                memory = Memory(
+        memories: list[Memory] = []
+        for entry in entries:
+            category = str(entry.get("category") or "")
+            if category not in CATEGORIES:
+                raise ValueError(f"unknown category: {category}")
+            memories.append(
+                Memory(
                     id=str(entry["id"]),
                     category=category,
                     title=str(entry.get("title") or ""),
@@ -202,27 +202,38 @@ class MemoryStore:
                     source="builtin",
                     created_at=_utcnow(),
                 )
-                cursor = connection.execute(
-                    """
-                    INSERT INTO memories (id, category, title, content, tags, project_id, source, created_at)
-                    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
-                    ON CONFLICT (id) DO NOTHING
-                    """,
-                    (
-                        memory.id,
-                        memory.category,
-                        memory.title,
-                        memory.content,
-                        json.dumps(memory.tags, ensure_ascii=False),
-                        memory.project_id,
-                        memory.source,
-                        memory.created_at,
-                    ),
-                )
-                if cursor.rowcount and mirror:
-                    self._mirror_to_disk(memory)
-                inserted += max(0, cursor.rowcount)
-        return inserted
+            )
+        if not memories:
+            return 0
+        with self.db.connect() as connection:
+            rows = connection.execute(
+                """
+                INSERT INTO memories (id, category, title, content, tags, project_id, source, created_at)
+                SELECT id, category, title, content, tags::jsonb, project_id, source, created_at::timestamptz
+                FROM unnest(
+                    %s::text[], %s::text[], %s::text[], %s::text[],
+                    %s::text[], %s::text[], %s::text[], %s::text[]
+                ) AS entry(id, category, title, content, tags, project_id, source, created_at)
+                ON CONFLICT (id) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    [memory.id for memory in memories],
+                    [memory.category for memory in memories],
+                    [memory.title for memory in memories],
+                    [memory.content for memory in memories],
+                    [json.dumps(memory.tags, ensure_ascii=False) for memory in memories],
+                    [memory.project_id for memory in memories],
+                    [memory.source for memory in memories],
+                    [memory.created_at for memory in memories],
+                ),
+            ).fetchall()
+            inserted_ids = {row["id"] for row in rows}
+            if mirror:
+                for memory in memories:
+                    if memory.id in inserted_ids:
+                        self._mirror_to_disk(memory)
+        return len(inserted_ids)
 
     def count(self, source: str | None = None) -> int:
         """Count stored memories, optionally only those from one source."""

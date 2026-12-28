@@ -34,7 +34,7 @@ pytestmark = pytest.mark.postgres
 def admin_app(tmp_path):
     app = FastAPI()
     state = object.__new__(AppState)
-    state.db = Database().configure()
+    state.db = Database().configure(skip_if_migrated=True)
     state.projects_dir = tmp_path / "projects"
     state.logger = IPCLogger(
         tmp_path / "logs",

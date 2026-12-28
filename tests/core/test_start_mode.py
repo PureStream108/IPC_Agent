@@ -7,7 +7,6 @@ import pytest
 
 from backend.core.config import load_config
 from backend.core.start_mode import current_start_mode, normalize_start_mode, workspace_modes
-from backend.ops.tools import _host_helper_image
 from backend.persistence import startup
 from backend.server import entrypoint
 from tests.support.config import write_mock_config
@@ -132,9 +131,3 @@ def test_main_starts_uvicorn_after_the_migration_check(monkeypatch):
 def test_main_fails_closed_when_migration_fails(monkeypatch):
     monkeypatch.setattr(entrypoint, "migrate_if_needed", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
     assert entrypoint.main() == 1
-
-
-def test_host_helper_image_uses_the_mode_task_image(monkeypatch):
-    monkeypatch.setenv("IPC_TASK_IMAGE", "ipc-task:CTF")
-    monkeypatch.delenv("IPC_HOST_EXEC_IMAGE", raising=False)
-    assert _host_helper_image(None) == "ipc-task:CTF"

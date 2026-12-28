@@ -199,6 +199,15 @@ class AgentJobStore:
                 (project_id, max(1, min(int(limit), 200))),
             ).fetchall()
 
+    def running_for_member(self, project_id: str, member: str, *, limit: int = 50) -> list[dict]:
+        with self.db.connect() as connection:
+            return connection.execute(
+                """SELECT * FROM agent_jobs
+                   WHERE project_id=%s AND member=%s AND state='running'
+                   ORDER BY started_at,id LIMIT %s""",
+                (project_id, member, max(1, min(int(limit), 200))),
+            ).fetchall()
+
     def pending_digests(self, project_id: str, *, limit: int = 4) -> list[dict]:
         with self.db.connect() as connection:
             return connection.execute(

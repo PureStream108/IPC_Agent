@@ -16,18 +16,7 @@ class OrchestrationLeasesMixin:
     """
 
     def _engine_context(self, project_id: str) -> tuple[str, str] | None:
-        """Select the scheduler identity that may own a Project.
-
-        Competition projects are executed by the legacy Member runtime for
-        compatibility, but the competition coordinator remains the scheduler
-        owner.  Reusing its owner token lets both components renew one fence
-        without allowing a standalone legacy start to steal it.
-        """
-        if self._competition_project(project_id):
-            owner = getattr(self.state, "competition_engine_owner", None)
-            if not owner:
-                return None
-            return "competition", str(owner)
+        """Select the scheduler identity that may own a Project."""
         return "solo", self._engine_owner
 
     def _claim_project_engine_lease(self, project_id: str) -> bool:
@@ -70,6 +59,10 @@ class OrchestrationLeasesMixin:
             return
 
     def _ensure_project_lease(self, project_id: str) -> bool:
+        with self._lease_lock:
+            return self._ensure_project_lease_locked(project_id)
+
+    def _ensure_project_lease_locked(self, project_id: str) -> bool:
         if not self._claim_project_engine_lease(project_id):
             with self._lock:
                 had_project_lease = project_id in self._project_leases
@@ -96,20 +89,28 @@ class OrchestrationLeasesMixin:
         return True
 
     def _heartbeat_project_leases(self) -> None:
-        with self._lock:
-            project_ids = list(self._project_leases)
-        for project_id in project_ids:
-            status = self.lifecycle.status(project_id)
-            if status not in ("created", "running", "flag_found"):
-                self._release_project_lease(project_id)
-                continue
-            if not self._ensure_project_lease(project_id):
-                self._fence_project_after_lease_loss(project_id)
-                self.state.logger.project(
-                    "project_lease_lost", project_id, instance=self.state.instance_id
-                )
+        with self._lease_lock:
+            with self._lock:
+                project_ids = list(self._project_leases)
+            for project_id in project_ids:
+                with self._lock:
+                    starting = project_id in self._startup_project_ids
+                if not starting:
+                    status = self.lifecycle.status(project_id)
+                    if status not in ("created", "running", "flag_found"):
+                        self._release_project_lease(project_id)
+                        continue
+                if not self._ensure_project_lease(project_id):
+                    self._fence_project_after_lease_loss(project_id)
+                    self.state.logger.project(
+                        "project_lease_lost", project_id, instance=self.state.instance_id
+                    )
 
     def _release_project_lease(self, project_id: str) -> None:
+        with self._lease_lock:
+            self._release_project_lease_locked(project_id)
+
+    def _release_project_lease_locked(self, project_id: str) -> None:
         with self._lock:
             token = self._project_leases.pop(project_id, None)
         if token is None:
@@ -140,4 +141,3 @@ class OrchestrationLeasesMixin:
                 "WHERE project_id = %s AND status = 'claimed' AND lease_owner LIKE %s",
                 (project_id, owner_prefix),
             )
-

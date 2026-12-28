@@ -403,6 +403,11 @@ def test_task_sandbox_initializes_shared_workspace_and_copies_attachments(tmp_pa
 
         def exec_run(self, command, **kwargs):
             self.commands.append((command, kwargs))
+            if isinstance(command, list) and len(command) > 1 and command[1] == task_sandbox.RUNNER_CONTAINER_PATH:
+                return types.SimpleNamespace(
+                    exit_code=0,
+                    output=b'{"exit_code": 0, "stdout": "", "stderr": "", "artifacts": {}, "duration_seconds": 0.01}',
+                )
             return types.SimpleNamespace(exit_code=0, output=b"")
 
         def put_archive(self, path, data):
@@ -439,6 +444,7 @@ def test_task_sandbox_initializes_shared_workspace_and_copies_attachments(tmp_pa
     pearl = sandbox.member_view("pearl")
 
     assert containers.run_kwargs["name"] == "ipc-task-proj_001"
+    assert containers.run_kwargs["init"] is True
     assert containers.run_kwargs["environment"]["MALLOC_ARENA_MAX"] == "2"
     assert "mem_limit" not in containers.run_kwargs
     assert "pids_limit" not in containers.run_kwargs

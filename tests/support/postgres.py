@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import pytest
 from alembic.config import Config
 from psycopg import connect
-from psycopg.sql import SQL, Identifier
+from psycopg.sql import SQL, Identifier, Literal
 
 # Rows the schema contract seeds once. Truncating a reused worker schema has
 # to put them back so the next test starts from the state a fresh migration
@@ -90,17 +90,58 @@ def table_names(dsn: str) -> list[str]:
     return [name for (name,) in rows if name != "alembic_version"]
 
 
+def _populated_tables(connection, tables: list[str]) -> list[str]:
+    if not tables:
+        return []
+    query = SQL(" UNION ALL ").join(
+        SQL("SELECT {} AS name, count(*) AS total FROM {}").format(
+            Literal(name), Identifier(name)
+        )
+        for name in tables
+    )
+    return [name for name, total in connection.execute(query).fetchall() if total]
+
+
+def _reset_after_truncate(connection) -> None:
+    connection.execute(
+        "SELECT setval(format('%I.%I', schemaname, sequencename)::regclass, start_value, false) "
+        "FROM pg_sequences WHERE schemaname = current_schema()"
+    )
+    for statement in RESEED_STATEMENTS:
+        connection.execute(statement)
+
+
 def reset_schema(dsn: str, tables: list[str]) -> None:
-    """Empty a reused schema between tests without replaying migrations."""
+    """Empty a reused schema between tests without replaying migrations.
+
+    Test tables are small, so deleting rows in one transaction is far cheaper
+    than TRUNCATE's per-table file replacement.  Discovery uses one query for
+    all tables; replica mode skips foreign-key checks while every populated
+    table is cleared, then sequences and the migration seed rows are restored.
+    A role without superuser rights falls back to the TRUNCATE path.
+    """
     with connect(dsn, autocommit=True) as connection:
-        if tables:
-            connection.execute(
-                SQL("TRUNCATE TABLE {} RESTART IDENTITY CASCADE").format(
-                    SQL(", ").join(Identifier(name) for name in tables)
-                )
-            )
-        for statement in RESEED_STATEMENTS:
-            connection.execute(statement)
+        delete_sql = "DO $ipc_reset$ BEGIN " + " ".join(
+            'DELETE FROM "{}";'.format(name.replace('"', '""')) for name in tables
+        ) + " END $ipc_reset$"
+        try:
+            with connection.transaction():
+                connection.execute("SET LOCAL session_replication_role = replica")
+                if tables:
+                    connection.execute(delete_sql)
+                _reset_after_truncate(connection)
+        except Exception as error:
+            if getattr(error, "sqlstate", None) != "42501":
+                raise
+            populated = _populated_tables(connection, tables)
+            with connection.transaction():
+                if populated:
+                    connection.execute(
+                        SQL("TRUNCATE TABLE {} CASCADE").format(
+                            SQL(", ").join(Identifier(name) for name in populated)
+                        )
+                    )
+                _reset_after_truncate(connection)
 
 
 def assert_no_connections(dsn: str, schema: str, timeout: float = 1.0) -> None:

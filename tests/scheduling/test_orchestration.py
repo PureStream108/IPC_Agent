@@ -8,6 +8,7 @@ storms are throttled. Database-backed cases use a real AppState and PostgreSQL.
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -303,22 +304,22 @@ def test_orchestrator_adds_members_without_per_member_admission(state):
         orch.shutdown()
 
 
-def test_dispatch_skips_a_competition_project_without_seats(state, monkeypatch):
-    """A competition project with no live seat must not start a solver."""
+def test_dispatch_runs_foundation_work_without_competition_seats(state, monkeypatch):
+    """A CTF project is dispatched by the ordinary scheduler, seats or not."""
 
-    pid = _make_project(state, "web")
+    pid = _make_project(state, "pwn")
     orch = Orchestrator(state, max_workers=1)
+    state.orchestrator = orch
     launched: list[tuple] = []
-    try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        monkeypatch.setattr(orch, "_competition_members", lambda project_id: set())
-        monkeypatch.setattr(
-            orch, "_launch_member",
-            lambda *args, **kwargs: launched.append(args) or True,
-        )
 
-        assert orch._dispatch_project(pid) == 0
-        assert launched == []
+    def capture_launch(project_id, member_name, work_id, category, is_initial):
+        launched.append((project_id, member_name, str(work_id), category, is_initial))
+        return True
+
+    monkeypatch.setattr(orch, "_launch_member", capture_launch)
+    try:
+        assert orch._dispatch_project(pid) == 1
+        assert launched and launched[0][0] == pid
     finally:
         orch.shutdown()
 
@@ -550,38 +551,6 @@ def test_run_member_closes_member_resources_when_the_task_finishes(state):
     assert stopped == [True]
 
 
-def test_legacy_block_logging_is_rate_limited(state):
-    """A hot legacy-block loop collapses to one line per backoff window.
-
-    While a competition owns a project every legacy dispatch attempt is
-    rejected; logging each one produced thousands of identical lines.  The
-    first attempt logs, subsequent ones inside the window are suppressed, and
-    the suppressed attempts surface as a running ``attempts`` count.
-    """
-
-    pid = _make_project(state, "web")
-    orch = Orchestrator(state, max_workers=1)
-    try:
-        for _ in range(50):
-            orch._log_legacy_block(pid, "jade", "intent-1")
-        entries = [
-            entry for entry in state.logger.read_log("project", pid, None)
-            if entry["event"] == "legacy_member_blocked_by_competition"
-        ]
-        assert len(entries) == 1
-        assert entries[0]["attempts"] == 1
-        assert entries[0]["member"] == "jade"
-
-        orch._log_legacy_block(pid, "topaz", "intent-2")
-        entries = [
-            entry for entry in state.logger.read_log("project", pid, None)
-            if entry["event"] == "legacy_member_blocked_by_competition"
-        ]
-        assert len(entries) == 2
-    finally:
-        orch.shutdown()
-
-
 def test_engine_lease_conflict_logging_is_rate_limited(state):
     """A stop-window engine-lease race collapses to one line per project.
 
@@ -642,26 +611,16 @@ def test_engine_claim_conflict_is_reported_through_the_claim_path(state, monkeyp
         orch.shutdown()
 
 
-def test_engine_context_uses_the_competition_owner_for_a_linked_project(state, monkeypatch):
+def test_engine_context_is_always_solo_for_the_local_owner(state):
     pid = _make_project(state)
     orch = Orchestrator(state, max_workers=1)
     try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: False)
         assert orch._engine_context(pid) == ("solo", orch._engine_owner)
-
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        state.competition_engine_owner = None
-        assert orch._engine_context(pid) is None
-        assert orch._claim_project_engine_lease(pid) is False
-
-        state.competition_engine_owner = "coordinator:fixture"
-        assert orch._engine_context(pid) == ("competition", "coordinator:fixture")
         assert orch._claim_project_engine_lease(pid) is True
         kind, owner, epoch = orch._engine_leases[pid]
-        assert (kind, owner) == ("competition", "coordinator:fixture")
+        assert (kind, owner) == ("solo", orch._engine_owner)
         assert epoch >= 1
     finally:
-        state.competition_engine_owner = None
         orch.shutdown()
 
 
@@ -748,6 +707,108 @@ def test_ensure_project_lease_releases_the_engine_lease_when_the_task_lease_is_t
         assert pid not in orch._engine_leases
     finally:
         orch.shutdown()
+
+
+def test_heartbeat_renews_a_stopped_project_while_its_startup_is_pending(state):
+    pid = _make_project(state)
+    with state.db.connect() as conn:
+        project_store.set_status(conn, pid, "stopped")
+    orch = Orchestrator(state, max_workers=1)
+    try:
+        assert orch._ensure_project_lease(pid) is True
+        with orch._lock:
+            token = orch._project_leases[pid]
+            orch._startup_project_ids.add(pid)
+
+        orch._heartbeat_project_leases()
+
+        with orch._lock:
+            assert orch._project_leases.get(pid) == token
+        with state.db.connect() as conn:
+            row = conn.execute(
+                "SELECT lease_owner, lease_token FROM projects WHERE id=%s", (pid,)
+            ).fetchone()
+        assert row["lease_owner"] == state.instance_id
+        assert row["lease_token"] == token
+
+        with orch._lock:
+            orch._startup_project_ids.discard(pid)
+        orch._heartbeat_project_leases()
+        with orch._lock:
+            assert pid not in orch._project_leases
+        with state.db.connect() as conn:
+            row = conn.execute(
+                "SELECT lease_owner, lease_token FROM projects WHERE id=%s", (pid,)
+            ).fetchone()
+        assert row["lease_owner"] is None
+        assert row["lease_token"] is None
+    finally:
+        orch.shutdown()
+
+
+def test_release_project_lease_serializes_with_a_concurrent_claim(state, monkeypatch):
+    from backend.core.orchestration import leases as leases_module
+
+    pid = _make_project(state)
+    with state.db.connect() as conn:
+        project_store.set_status(conn, pid, "stopped")
+    orch = Orchestrator(state, max_workers=1)
+    entered = threading.Event()
+    allow = threading.Event()
+    errors: list[BaseException] = []
+    results: list[bool] = []
+    release_thread = None
+    claim_thread = None
+    original_release = project_store.release_project_lease
+
+    def blocking_release(connection, project_id, owner, token):
+        entered.set()
+        assert allow.wait(5)
+        return original_release(connection, project_id, owner, token)
+
+    monkeypatch.setattr(
+        leases_module.project_store, "release_project_lease", blocking_release
+    )
+    try:
+        assert orch._ensure_project_lease(pid) is True
+
+        def release():
+            try:
+                orch._release_project_lease(pid)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def claim():
+            try:
+                results.append(orch._ensure_project_lease(pid))
+            except BaseException as exc:
+                errors.append(exc)
+
+        release_thread = threading.Thread(target=release)
+        release_thread.start()
+        assert entered.wait(5)
+        claim_thread = threading.Thread(target=claim)
+        claim_thread.start()
+        time.sleep(0.1)
+        assert claim_thread.is_alive()
+        assert results == []
+        allow.set()
+        release_thread.join(5)
+        claim_thread.join(5)
+        assert not release_thread.is_alive()
+        assert not claim_thread.is_alive()
+        assert errors == []
+        assert results == [True]
+        with orch._lock:
+            assert pid in orch._project_leases
+    finally:
+        allow.set()
+        if release_thread is not None:
+            release_thread.join(5)
+        if claim_thread is not None:
+            claim_thread.join(5)
+        orch.shutdown()
+
 
 def test_assign_initial_is_gone():
     """The code-level bootstrap hand-off was removed, not renamed at the call site."""

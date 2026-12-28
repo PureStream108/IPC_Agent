@@ -149,6 +149,7 @@ def project_meta(row: Any) -> ProjectMeta:
         runtime_phase=row["runtime_phase"],
         runtime_error=row["runtime_error"],
         verdict=row.get("verdict"),
+        priority=int(row.get("priority") or 0),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         reason=reason_from_row(row),
@@ -170,6 +171,7 @@ def create_project(
     platform: str | None = None,
     pentest_setup=None,
     policy_override: str | None = None,
+    priority: int = 0,
 ) -> str:
     from backend.foundation import store as foundation_store
     from backend.foundation.contracts import flag_items, goal_items
@@ -195,9 +197,9 @@ def create_project(
     )
     conn.execute(
         "INSERT INTO projects (id, external_id, platform, title, category, status, completion_policy, "
-        "task_engine, log_filename, created_at, updated_at) "
-        "VALUES (%s, %s, %s, %s, %s, 'created', %s, %s, %s, %s, %s)",
-        (pid, external_id, platform, title, category, policy, TASK_ENGINE, log_filename, now, now),
+        "task_engine, log_filename, priority, created_at, updated_at) "
+        "VALUES (%s, %s, %s, %s, %s, 'created', %s, %s, %s, %s, %s, %s)",
+        (pid, external_id, platform, title, category, policy, TASK_ENGINE, log_filename, int(priority), now, now),
     )
     items = (
         goal_items(list(setup.goals or [goal]))
@@ -238,6 +240,46 @@ def set_status(conn: Any, project_id: str, status: str) -> None:
         "UPDATE projects SET status = %s, updated_at = %s WHERE id = %s",
         (status, utcnow(), project_id),
     )
+
+
+def set_priority(conn: Any, project_id: str, priority: int) -> None:
+    conn.execute(
+        "UPDATE projects SET priority = %s, updated_at = %s WHERE id = %s",
+        (int(priority), utcnow(), project_id),
+    )
+
+
+def enqueue(conn: Any, project_id: str) -> None:
+    conn.execute(
+        "UPDATE projects SET queued_at = COALESCE(queued_at, now()), updated_at = %s WHERE id = %s",
+        (utcnow(), project_id),
+    )
+
+
+def dequeue(conn: Any, project_id: str) -> None:
+    conn.execute(
+        "UPDATE projects SET queued_at = NULL, updated_at = %s WHERE id = %s",
+        (utcnow(), project_id),
+    )
+
+
+def queued_projects(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM projects WHERE queued_at IS NOT NULL "
+        "AND status IN ('created', 'stopped', 'parked') "
+        "ORDER BY priority DESC, created_at ASC, id ASC"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def queue_snapshot(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id AS project_id, title, priority, status, runtime_phase AS phase, "
+        "queued_at, created_at FROM projects WHERE queued_at IS NOT NULL "
+        "AND status IN ('created', 'stopped', 'parked') "
+        "ORDER BY priority DESC, created_at ASC, id ASC"
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def set_runtime_phase(

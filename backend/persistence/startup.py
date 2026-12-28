@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
 from backend.persistence.database import database_url
@@ -10,11 +11,11 @@ from backend.persistence.database import database_url
 _VERSIONS_DIR = Path(__file__).resolve().parent / "migrations" / "versions"
 
 
-def migration_heads(directory: Path | None = None) -> set[str]:
+def _read_migration_heads(directory: Path) -> set[str]:
     """Read revision literals without importing Alembic's SQLAlchemy stack."""
     revisions: set[str] = set()
     parents: set[str] = set()
-    for path in sorted((directory or _VERSIONS_DIR).glob("*.py")):
+    for path in sorted(directory.glob("*.py")):
         if path.name == "__init__.py":
             continue
         try:
@@ -57,6 +58,17 @@ def migration_heads(directory: Path | None = None) -> set[str]:
     if parents - revisions:
         raise ValueError(f"Missing migration parents: {sorted(parents - revisions)}")
     return revisions - parents
+
+
+@lru_cache(maxsize=1)
+def _cached_default_heads() -> frozenset[str]:
+    return frozenset(_read_migration_heads(_VERSIONS_DIR))
+
+
+def migration_heads(directory: Path | None = None) -> set[str]:
+    if directory is None:
+        return set(_cached_default_heads())
+    return _read_migration_heads(directory)
 
 
 def schema_is_current(dsn: str | None = None) -> bool:

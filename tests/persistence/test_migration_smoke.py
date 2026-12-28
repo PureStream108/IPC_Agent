@@ -394,7 +394,7 @@ def test_worker_schema_is_a_migrated_database(postgres_worker_schema):
 def test_reset_schema_empties_rows_and_restores_seeded_singletons(
     postgres_worker_schema,
 ):
-    """Between tests the reset clears data and re-seeds the singleton rows."""
+    """Between tests the reset clears data, sequences and seed rows."""
     dsn = postgres_worker_schema["dsn"]
     with psycopg.connect(dsn) as connection:
         connection.execute(
@@ -405,6 +405,9 @@ def test_reset_schema_empties_rows_and_restores_seeded_singletons(
         connection.execute(
             "UPDATE counters SET value = 7 WHERE name = 'project'"
         )
+        # An emptied table must not keep handing out advanced identities.
+        connection.execute("SELECT nextval('audit_events_id_seq')")
+        connection.execute("SELECT nextval('audit_events_id_seq')")
 
     reset_schema(dsn, postgres_worker_schema["tables"])
 
@@ -422,6 +425,12 @@ def test_reset_schema_empties_rows_and_restores_seeded_singletons(
         assert connection.execute(
             "SELECT value FROM mem_counter WHERE name = 'memory'"
         ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT last_value, is_called FROM audit_events_id_seq"
+        ).fetchone() == (1, False)
+        assert connection.execute(
+            "SELECT nextval('audit_events_id_seq')"
+        ).fetchone()[0] == 1
 
 
 def test_unclosed_connection_is_reported(postgres_worker_schema):

@@ -28,7 +28,7 @@ pytestmark = pytest.mark.postgres
 
 @pytest.fixture
 def store():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         yield AgentSessionStore(db)
     finally:

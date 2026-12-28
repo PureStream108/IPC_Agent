@@ -26,8 +26,6 @@ class ProjectDispatchMixin:
             return project_id in self._startup_project_ids
 
     def _acquire_task(self, project_id: str) -> bool:
-        if self._competition_project(project_id):
-            return self.resources.acquire_coordinated_task(project_id)
         return self.resources.acquire_task(project_id)
 
     def startup_in_progress(self, project_id: str) -> bool:
@@ -65,40 +63,6 @@ class ProjectDispatchMixin:
                 self._startup_project_ids.discard(project_id)
                 self._startup_futures.pop(project_id, None)
 
-    def _competition_project_ownership(
-        self, conn
-    ) -> tuple[set[str], set[str]]:
-        """Partition competition-linked projects into active vs. terminal (T4).
-
-        ``active`` projects are owned by a live competition run through the
-        coordinator; the generic recovery loop must leave them alone. ``terminal``
-        projects are linked only to runs that have stopped or finished - a graph
-        status still reading ``running`` there is stale, and resurrecting a
-        session is the stop-then-restart bug. Any query failure (an old schema
-        opened before the additive patch) returns empty sets, preserving the
-        prior fail-open behaviour rather than blocking recovery outright.
-        """
-        active: set[str] = set()
-        terminal: set[str] = set()
-        try:
-            for row in conn.execute(
-                """SELECT c.project_id,
-                          bool_or(r.status NOT IN ('finished','stopped')) AS has_active
-                   FROM competition_challenges c
-                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                   JOIN competition_runs r ON r.id=rc.run_id
-                   WHERE c.project_id IS NOT NULL
-                   GROUP BY c.project_id"""
-            ).fetchall():
-                if row["has_active"]:
-                    active.add(row["project_id"])
-                else:
-                    terminal.add(row["project_id"])
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_project_ownership', exc_info=True)
-            return set(), set()
-        return active, terminal
-
     def _schedule_running_recovery(self, project_id: str) -> None:
         with self._lock:
             if project_id in self._startup_project_ids:
@@ -131,7 +95,6 @@ class ProjectDispatchMixin:
             if not self._ensure_project_lease(project_id):
                 return
             if not self._acquire_task(project_id):
-                self._queue_project(project_id)
                 self._set_runtime_phase(project_id, "queued_capacity")
                 self._release_project_lease(project_id)
                 return
@@ -255,10 +218,6 @@ class ProjectDispatchMixin:
             if item.status == "claimed" and item.member in active_members:
                 continue
             candidates = self._foundation_member_candidates(project_id, active_members)
-            if self._competition_project(project_id):
-                seats = self._competition_members(project_id)
-                if seats is not None:
-                    candidates = [name for name in candidates if name in seats]
             if not candidates:
                 break
             launched = None
@@ -391,38 +350,48 @@ class ProjectDispatchMixin:
             )
 
     def _queue_project(self, project_id: str) -> None:
+        with self.state.db.connect() as conn:
+            project_store.enqueue(conn, project_id)
         with self._lock:
-            if project_id in self._pending_project_ids:
-                return
             self._pending_project_ids.add(project_id)
-            self._pending_projects.append(project_id)
+            if project_id not in self._pending_projects:
+                self._pending_projects.append(project_id)
 
     def _remove_queued_project(self, project_id: str) -> None:
+        with self.state.db.connect() as conn:
+            project_store.dequeue(conn, project_id)
         with self._lock:
-            if project_id not in self._pending_project_ids:
-                return
             self._pending_project_ids.discard(project_id)
-            self._pending_projects = deque(
-                queued for queued in self._pending_projects if queued != project_id
-            )
+            if project_id in self._pending_projects:
+                self._pending_projects = deque(
+                    queued for queued in self._pending_projects if queued != project_id
+                )
 
     def _drain_pending_projects(self) -> None:
-        while True:
-            with self._lock:
-                if not self._pending_projects:
-                    return
-                project_id = self._pending_projects[0]
-            if not self._competition_project(project_id) and not self.resources.can_admit_task(project_id):
+        with self.state.db.connect() as conn:
+            queued = project_store.queued_projects(conn)
+        with self._lock:
+            self._pending_project_ids = {str(row["id"]) for row in queued}
+        for row in queued:
+            project_id = str(row["id"])
+            status = str(row["status"])
+            if status not in ("created", "stopped", "parked") or self._startup_in_progress(project_id):
+                continue
+            if not self._ensure_project_lease(project_id):
+                return
+            if not self._acquire_task(project_id):
                 return
             self._remove_queued_project(project_id)
-            status = self.lifecycle.status(project_id)
-            if status == "created" or status == "stopped":
-                self.start_project_async(project_id)
-            elif status == "running" and (
-                not self._startup_in_progress(project_id)
-                and self._ensure_project_lease(project_id)
-            ):
-                self._schedule_running_recovery(project_id)
+            try:
+                self._submit_queued_startup(project_id, status)
+            except Exception:
+                _recovery_logger.debug("queued startup rejected", exc_info=True)
+                return
+
+    def wake(self) -> None:
+        wake = getattr(self, "_wake", None)
+        if wake is not None:
+            wake.set()
 
     def _pick_idle_member(
         self,
@@ -542,24 +511,20 @@ class ProjectDispatchMixin:
                 continue
             self._clear_member_retry(project_id, intent_id)
             if result.status == "rotate":
-                member = getattr(lease, "worker", None)
-                if self._rotate_competition_seat(project_id, intent_id, result, member):
-                    self._clear_member_stalls(project_id, intent_id)
-                else:
-                    stalls, deferred = self._record_member_stall(project_id, intent_id)
-                    self._schedule_member_retry(
-                        project_id,
-                        intent_id,
-                        error=result.error or "compaction made no progress",
-                    )
-                    self.state.logger.project(
-                        "member_rotation_fallback",
-                        project_id,
-                        intent=intent_id,
-                        steps=result.steps,
-                        error_kind=result.error_kind,
-                        consecutive_stalls=stalls,
-                    )
+                stalls, deferred = self._record_member_stall(project_id, intent_id)
+                self._schedule_member_retry(
+                    project_id,
+                    intent_id,
+                    error=result.error or "compaction made no progress",
+                )
+                self.state.logger.project(
+                    "member_rotation_fallback",
+                    project_id,
+                    intent=intent_id,
+                    steps=result.steps,
+                    error_kind=result.error_kind,
+                    consecutive_stalls=stalls,
+                )
                 continue
             if result.status == "exhausted":
                 # A run that spent its budget counts like a stall so a
@@ -586,19 +551,12 @@ class ProjectDispatchMixin:
                         intent=intent_id, consecutive=streak, limit=limit,
                     )
                     if limit and streak >= limit:
-                        member = getattr(lease, "worker", None)
-                        rotated = self._rotate_competition_seat(
-                            project_id, intent_id, result, member,
-                        )
                         self.state.logger.project(
                             "member_empty_turn_limit", project_id,
                             intent=intent_id, consecutive=streak, limit=limit,
-                            rotated=bool(rotated),
+                            rotated=False,
                         )
                         self._clear_member_empty_streak(project_id, intent_id)
-                        if rotated:
-                            self._clear_member_stalls(project_id, intent_id)
-                            continue
                 stalls, deferred = self._record_member_stall(project_id, intent_id)
                 self.state.logger.project(
                     "member_task_stalled",
@@ -623,67 +581,6 @@ class ProjectDispatchMixin:
             elif result.status == "flag":
                 self._clear_member_stalls(project_id, intent_id)
                 self.state.logger.project("member_task_flag", project_id, intent=intent_id, flag=result.flag)
-
-    def _rotate_competition_seat(
-        self, project_id: str, intent_id: str, result, member: str | None = None,
-    ) -> bool:
-        """Hand a no-progress seat to another Member instead of re-running it.
-
-        The compaction limit used to raise SessionNeedsRebuild, which the
-        scheduler turned into a plain retry of the same intent/session. This
-        path asks CompetitionService to move the seat (handoff, or a rebuild
-        under a new epoch), so the next attempt gets a different worker on the
-        same durable transcript instead of the same Member walking the same
-        dead end.
-        """
-        competition = getattr(self.state, "competition", None)
-        rotate = getattr(competition, "rotate_stalled_seat", None) if competition else None
-        if not callable(rotate):
-            return False
-        try:
-            with self.state.db.connect() as connection:
-                row = connection.execute(
-                    """SELECT a.id AS assignment_id, a.run_id, a.challenge_id, a.member
-                       FROM competition_assignments a
-                       JOIN competition_challenges c ON c.id = a.challenge_id
-                       WHERE c.project_id = %s AND a.released_at IS NULL
-                         AND (%s::text IS NULL OR a.member = %s)
-                       ORDER BY a.position, a.id
-                       LIMIT 1""",
-                    (project_id, member, member),
-                ).fetchone()
-        except Exception:
-            _recovery_logger.debug("rotation lookup failed", exc_info=True)
-            return False
-        if row is None:
-            return False
-        self.state.logger.project(
-            "member_rotation_requested",
-            project_id,
-            intent=intent_id,
-            assignment=row["assignment_id"],
-            member=row["member"],
-            error_kind=getattr(result, "error_kind", ""),
-        )
-        try:
-            rotated = bool(
-                rotate(
-                    row["run_id"],
-                    row["challenge_id"],
-                    row["assignment_id"],
-                    reason=getattr(result, "error_kind", "") or "no_progress",
-                )
-            )
-        except Exception as exc:
-            _recovery_logger.debug("rotation failed", exc_info=True)
-            self.state.logger.project(
-                "member_rotation_failed",
-                project_id,
-                intent=intent_id,
-                error=f"{type(exc).__name__}: {exc}",
-            )
-            return False
-        return rotated
 
     def wait(self, project_id: str, timeout: float = 30.0) -> None:
         from time import monotonic, sleep

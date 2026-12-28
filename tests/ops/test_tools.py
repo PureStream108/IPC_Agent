@@ -1,8 +1,8 @@
-"""Ops backend units that need no app.  
+"""Ops backend units that need no app.
 
-The tool executor (sandbox command policy, attachment publishing), the
-platform-workflow context it builds on, and the store SQL bindings underneath
-are exercised with hand-rolled fakes: no FastAPI client, container or database.
+The tool executor (catalogue, platform-skill documents, sandbox command
+policy, attachment publishing) and the store SQL bindings underneath are
+exercised with hand-rolled fakes: no FastAPI client, container or database.
 """
 
 from __future__ import annotations
@@ -12,14 +12,20 @@ import json
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from backend.ops.attachments import OpsAttachmentStore
+from backend.ops import platform_docs
 from backend.ops.models import PlatformWorkflowSpec
-from backend.ops.service import OpsAgentService
 from backend.ops.store import OpsStore
-from backend.ops.tools import OpsToolError, OpsToolExecutor
+from backend.ops.tools import OpsToolError, OpsToolExecutor, tool_definitions
+from backend.platform_skills.service import (
+    MemoryPlatformSkillRepository,
+    PlatformSkillService,
+)
+from backend.platform_skills.tools import execute_platform_skill_tool
 
 
 # --- OpsStore SQL bindings -------------------------------------------------
@@ -93,60 +99,138 @@ def test_workflow_writes_cast_serialized_specs_to_jsonb():
     assert json.loads(update_params[1])["name"] == "Updated"
 
 
-# --- Selected platform workflow -------------------------------------------
+# --- Platform skill documents and personal library -------------------------
 
 
-class _WorkflowStore:
-    def __init__(self, workflow=None):
-        self._workflow = workflow
-
-    def get_workflow(self, workflow_id):
-        if self._workflow is None or workflow_id != "wf_selected":
-            raise KeyError(workflow_id)
-        return self._workflow
+SESSION_A = "ops_" + "a" * 16
+SESSION_B = "ops_" + "b" * 16
+OWNER_A = "a" * 32
+OWNER_B = "b" * 32
 
 
-def _service(workflow=None) -> OpsAgentService:
-    service = object.__new__(OpsAgentService)
-    service.store = _WorkflowStore(workflow)
-    return service
+@pytest.fixture
+def skill_state(tmp_path, monkeypatch):
+    root = tmp_path / "platform"
+    (root / "alpha").mkdir(parents=True)
+    (root / "alpha" / "SKILL.md").write_text(
+        "---\nname: Alpha\ndescription: Alpha guide\n---\n# Alpha\n\nUse <TOKEN>.",
+        encoding="utf-8",
+    )
+    (root / "alpha" / "adapter.py").write_text("raise RuntimeError('unused')", encoding="utf-8")
+    (root / "beta").mkdir()
+    (root / "beta" / "SKILL.md").write_text(
+        "---\nname: Beta\ndescription: Beta guide\n---\n# Beta\n\nList challenges.",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(platform_docs, "_ROOT", root.resolve())
+    service = PlatformSkillService(
+        repository=MemoryPlatformSkillRepository(),
+        ops_root=tmp_path / "ops",
+        session_checker=lambda session_id: (
+            {"id": session_id} if session_id in {SESSION_A, SESSION_B} else None
+        ),
+    )
+    return SimpleNamespace(platform_skill_service=service)
 
 
-_WORKFLOW = {
-    "name": "ISCTF2025 game 32",
-    "status": "confirmed",
-    "spec": {
-        "challenges": {"list_url": "https://example.test/api/Game/32/Challenges"},
-        "submit": {"method": "POST", "url": "https://example.test/api/submit"},
-    },
-}
+def test_tool_catalogue_exposes_only_document_skill_tools_and_closed_schemas():
+    catalogue = {item["name"]: item for item in tool_definitions()}
+    skill_tools = {name for name in catalogue if name.startswith("platform_skill_")}
+    assert skill_tools == {
+        "platform_skill_list",
+        "platform_skill_read",
+        "platform_skill_refresh",
+        "platform_skill_draft_write",
+        "platform_skill_draft_read",
+        "platform_skill_draft_publish",
+        "platform_skill_delete",
+    }
+    assert "host_exec" not in catalogue
+    assert not any(
+        word in name for name in skill_tools for word in ("validate", "preview", "execute", "bind")
+    )
+    for item in catalogue.values():
+        schema = item["parameters"]
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
 
 
-@pytest.mark.parametrize("workflow_id", [None, ""])
-def test_no_selected_workflow_means_adapt_a_new_platform(workflow_id):
-    assert _service(_WORKFLOW)._workflow_context(workflow_id) == ""
+def test_platform_skill_list_and_read_run_through_the_controlled_executor(skill_state):
+    executor = OpsToolExecutor(skill_state)
+
+    listed = executor.execute("platform_skill_list", {}, session_id=SESSION_A, owner=OWNER_A)
+    assert listed["ok"] is True
+    assert [item["id"] for item in listed["skills"]] == ["alpha", "beta"]
+
+    read = executor.execute(
+        "platform_skill_read", {"skill_id": "alpha"}, session_id=SESSION_A, owner=OWNER_A
+    )
+    assert read["ok"] is True
+    assert read["skill"]["name"] == "Alpha"
+    assert read["skill"]["content"] == "# Alpha\n\nUse <TOKEN>."
 
 
-def test_unknown_workflow_is_ignored_rather_than_failing_the_turn():
-    assert _service(_WORKFLOW)._workflow_context("wf_missing") == ""
+def test_unknown_platform_skill_is_reported_instead_of_breaking_the_turn(skill_state):
+    result = execute_platform_skill_tool(
+        "platform_skill_read",
+        {"skill_id": "missing"},
+        state=skill_state,
+        session_id=SESSION_A,
+        owner=OWNER_A,
+    )
+    assert result["ok"] is False
+    assert result["status"] == 404
+    assert "missing" in result["error"]
+    assert result["errors"] == []
 
 
-def test_selected_workflow_is_described_and_asks_only_for_the_remainder():
-    context = _service(_WORKFLOW)._workflow_context("wf_selected")
-    assert "SELECTED PLATFORM WORKFLOW" in context
-    assert "wf_selected" in context
-    assert "ISCTF2025 game 32" in context
-    assert "https://example.test/api/Game/32/Challenges" in context
-    assert "POST https://example.test/api/submit" in context
-    assert "Build on this existing configuration" in context
-    assert "ipc_question" in context
+def test_removed_skill_execution_names_are_not_claimed_or_dispatched(skill_state):
+    for name in ("host_exec", "platform_skill_draft_validate", "platform_skill_preview"):
+        assert execute_platform_skill_tool(
+            name, {}, state=skill_state, session_id=SESSION_A, owner=OWNER_A
+        ) is None
+        with pytest.raises(OpsToolError, match="unknown IPC tool"):
+            OpsToolExecutor(skill_state).execute(name, {})
 
 
-def test_selected_workflow_without_a_submit_endpoint_still_renders():
-    workflow = {"name": "list only", "status": "draft", "spec": {"challenges": {}}}
-    context = _service(workflow)._workflow_context("wf_selected")
-    assert "list only" in context
-    assert "submit:" not in context
+def test_skill_draft_publish_reuses_markdown_across_sessions_for_same_owner(skill_state, tmp_path):
+    executor = OpsToolExecutor(skill_state)
+    draft = "---\nname: Acme\ndescription: Acme guide\n---\n# Acme\n\nUse <TOKEN>."
+
+    written = executor.execute(
+        "platform_skill_draft_write",
+        {"skill_id": "acme", "content": draft},
+        session_id=SESSION_A,
+        owner=OWNER_A,
+    )
+    assert written["ok"] is True
+    draft_dir = tmp_path / "ops" / "workspace" / "sessions" / SESSION_A / "platform-skills" / "acme"
+    assert [path.name for path in draft_dir.iterdir()] == ["SKILL.md"]
+
+    published = executor.execute(
+        "platform_skill_draft_publish",
+        {"skill_id": "acme"},
+        session_id=SESSION_A,
+        owner=OWNER_A,
+    )
+    assert published["ok"] is True
+    assert published["published"]["published"] is True
+
+    reused = executor.execute(
+        "platform_skill_read", {"skill_id": "acme"}, session_id=SESSION_B, owner=OWNER_A
+    )
+    assert reused["ok"] is True
+    assert reused["skill"]["content"] == "# Acme\n\nUse <TOKEN>."
+
+    other_owner = executor.execute(
+        "platform_skill_list", {}, session_id=SESSION_B, owner=OWNER_B
+    )
+    assert [item["id"] for item in other_owner["skills"]] == ["alpha", "beta"]
+    hidden = executor.execute(
+        "platform_skill_read", {"skill_id": "acme"}, session_id=SESSION_B, owner=OWNER_B
+    )
+    assert hidden["ok"] is False
+    assert hidden["status"] == 404
 
 
 # --- Task sandbox command policy ------------------------------------------

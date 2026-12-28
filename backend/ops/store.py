@@ -6,7 +6,9 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import threading
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -146,6 +148,19 @@ class OpsStore:
                 "SELECT id, title, created_at, updated_at, agent_workflow_id FROM sessions ORDER BY updated_at DESC"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def rename_session(self, session_id: str, title: str) -> dict[str, str]:
+        title = " ".join(title.split())
+        if not 1 <= len(title) <= 80:
+            raise ValueError("Use a title of 1–80 characters")
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "UPDATE sessions SET title = %s WHERE id = %s RETURNING id, title, created_at, updated_at",
+                (title, session_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(session_id)
+        return dict(row)
 
     def delete_session(self, session_id: str) -> bool:
         with self._lock, self._connect() as connection:
@@ -342,6 +357,50 @@ class OpsStore:
             )
         row = cursor.fetchone()
         return {"id": row["id"], "role": role, "content": content, "created_at": now}
+
+    def export_conversation(self, session_id: str):
+        self.get_session(session_id)
+        archive = tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024)
+        try:
+            with self._connect() as connection, zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+                for filename, query in (
+                    ("messages.jsonl", "SELECT id, role, content, created_at FROM messages WHERE session_id=%s"),
+                    ("activity.jsonl", "SELECT id, kind, label, created_at FROM events WHERE session_id=%s "
+                     "AND kind NOT IN ('thinking', 'delta')"),
+                ):
+                    with bundle.open(filename, "w") as output:
+                        after = 0
+                        while True:
+                            rows = connection.execute(
+                                query + " AND id > %s ORDER BY id LIMIT 128", (session_id, after)
+                            ).fetchall()
+                            for row in rows:
+                                line = json.dumps(dict(row), ensure_ascii=False, default=str)
+                                output.write((line + "\n").encode())
+                            if len(rows) < 128:
+                                break
+                            after = rows[-1]["id"]
+            archive.seek(0)
+            return archive
+        except Exception:
+            archive.close()
+            raise
+
+    def summary(self, session_id: str) -> dict[str, Any]:
+        self.get_session(session_id)
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT count(*) AS message_count,
+                       (SELECT left(content, 400) FROM messages WHERE session_id = %s AND role = 'user'
+                        ORDER BY id DESC LIMIT 1) AS latest_request,
+                       (SELECT left(content, 400) FROM messages WHERE session_id = %s AND role = 'assistant'
+                        ORDER BY id DESC LIMIT 1) AS latest_reply
+                FROM messages WHERE session_id = %s
+                """,
+                (session_id, session_id, session_id),
+            ).fetchone()
+        return dict(row)
 
     def list_messages(self, session_id: str, *, limit: int = 100) -> list[dict[str, Any]]:
         self.get_session(session_id)

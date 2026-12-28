@@ -45,14 +45,20 @@ assert.equal(ui.countBy('solved'),2);
 assert.equal(ui.countBy('pending'),1);
 assert.equal(ui.countBy('stopped'),ui.projectStatusGroupCount('stopped'));
 const log=view(), slow=gate();
-log.api=async(_,url)=>url.includes('competition_id=A')?slow.promise:url.includes('/logs/projects')?
-  {logs:[{project_id:'B',project_log:{count:1},llm_log:{count:2}}]}:{entries:url.includes('after=11')?[]:[{event:'test'}],next_offset:11};
-log.logCompetitionFilterId='A'; const stale=log.logCompetitionFilterChanged();
-log.logCompetitionFilterId='B'; await log.logCompetitionFilterChanged();
-slow.resolve({logs:[{project_id:'A'}]});await stale;
-assert.equal(log.selectedLogProjectId,'B');
+const logCatalog=[{project_id:'A',project_log:{count:1},llm_log:{count:1}},{project_id:'B',project_log:{count:1},llm_log:{count:1}}];
+log.globalLogs=logCatalog;log.selectedLogProjectId='A';log.globalLogKind='project_log';
+log.api=async(_,url)=>{
+  if(url.startsWith('/logs/projects'))return {logs:logCatalog};
+  if(url.startsWith('/logs/A?'))return slow.promise;
+  if(url.includes('after=1'))return {entries:[],next_offset:1};
+  return {entries:[{event:'B-log'}],next_offset:1};
+};
+const stale=log.loadSelectedLogEntries();
+await log.selectLogProject('B');
+slow.resolve({entries:[{event:'A-log'}]});await stale;
+assert.equal(log.selectedLogProjectId,'B');assert.equal(log.globalLogEntries[0].event,'B-log');
 await log.selectLogKind('llm_log');await log.refreshGlobalLogs();
-assert.equal(log.globalLogKind,'llm_log');
+assert.equal(log.globalLogKind,'llm_log');assert.equal(log.selectedLogProjectId,'B');
 log.api=async()=>{throw Error('offline');};await log.loadSelectedLogEntries();
 assert.ok(log.globalLogError);assert.equal(log.globalLogEntries.length,1);
 log.logEnabled=false;await log.toggleLog();assert.equal(log.logEnabled,true);

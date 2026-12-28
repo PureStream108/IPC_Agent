@@ -113,7 +113,9 @@ def postgres_worker_schema(postgres_test_dsn):
         migrate(dsn)
         from backend.persistence.database import Database
 
-        Database(dsn, min_size=1, max_size=2).configure().close()
+        # The schema was just migrated to the contract alembic head, so the DDL
+        # self-check would only replay idempotent statements on every worker.
+        Database(dsn, min_size=1, max_size=2).configure(skip_if_migrated=True).close()
         yield {
             "base": postgres_test_dsn,
             "dsn": dsn,
@@ -236,7 +238,7 @@ def client(tmp_path, monkeypatch):
 
     config_dir = write_mock_config(tmp_path / "config")
     monkeypatch.setenv("IPC_ROOT", str(tmp_path))
-    app = create_app(root=tmp_path)
+    app = create_app(root=tmp_path, config_dir=config_dir)
     with TestClient(app) as test_client:
         setup_test_auth(test_client)
         state = test_client.app.state.ipc

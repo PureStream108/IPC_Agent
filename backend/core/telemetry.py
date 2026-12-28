@@ -64,8 +64,6 @@ class RuntimeTelemetry:
             queue = getattr(getattr(orchestrator, name, None), "_work_queue", None)
             if queue is not None:
                 result[f"{name}_queued"] = queue.qsize()
-        competition = getattr(state, "competition", None)
-        result["competition_phases"] = dict(getattr(competition, "phase_metrics", {}))
         return result
 
     async def close(self):

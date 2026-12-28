@@ -13,7 +13,6 @@ from __future__ import annotations
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -63,74 +62,6 @@ def _events(state, project_id):
     return [entry["event"] for entry in state.logger.read_log("project", project_id, None)]
 
 
-def test_real_orchestrator_starts_local_and_remote_tasks_with_independent_capacity(state):
-    import hashlib
-    import json
-
-    from psycopg.types.json import Jsonb
-
-    from backend.competition.fixture import FixturePlatform
-    from backend.competition.service import CompetitionService
-    from backend.platform.mapping import PlatformChallenge
-    from tests.support.competition import FixtureOps, fixture_spec
-
-    state.config.limits.max_concurrent_tasks = 1
-    state.limiter.update_limits(max_concurrent_tasks=1)
-    orch = Orchestrator(state, scripts={name: [
-        {"action": "bash", "command": 'python -c "import time; time.sleep(2)"'},
-        {"action": "done", "reason": "capacity fixture complete"},
-    ] for name in (m.name for m in state.config.available_members())})
-    state.orchestrator = orch
-    spec = fixture_spec()
-    digest = hashlib.sha256(
-        json.dumps(spec.model_dump(mode="json"), sort_keys=True).encode(),
-    ).hexdigest()
-    with state.db.connect() as connection:
-        connection.execute(
-            """INSERT INTO workflows (id,source,name,spec_json,spec_digest,status,confirmed_digest,created_at,updated_at)
-               VALUES ('capacity-workflow','fixture',%s,%s,%s,'confirmed',%s,now(),now())""",
-            (spec.name, Jsonb(spec.model_dump(mode="json")), digest, digest),
-        )
-    workflow = {"id": "capacity-workflow", "status": "confirmed", "spec_digest": digest,
-                "confirmed_digest": digest, "spec": spec}
-    platform = FixturePlatform([
-        PlatformChallenge(external_id="local", title="Local", category="misc", description="capacity"),
-        PlatformChallenge(external_id="remote", title="Remote", category="web", description="capacity", remote=True),
-    ], remote_limit=1)
-    service = CompetitionService(state, platform_factory=lambda *_args: platform,
-                                 ops_service=FixtureOps(state.db, workflow))
-    state.competition = service
-    try:
-        run_id = service.start(workflow["id"], "capacity-start")["run"]["id"]
-        service.tick()
-        projects = {row["project_id"] for row in service.store.challenges(run_id)}
-        until = time.monotonic() + 10
-        while time.monotonic() < until:
-            _owners = orch.active_member_owners()
-            if projects.issubset({p for ps in _owners.values() for p in ps}):
-                break
-            time.sleep(0.02)
-        _owners = orch.active_member_owners()
-        assert projects.issubset({p for ps in _owners.values() for p in ps})
-        assert projects.issubset(set(state.limiter.active_tasks()))
-        until = time.monotonic() + 30
-        remote = next(row for row in service.store.challenges(run_id) if row["external_id"] == "remote")
-        seat = next(row for row in service.store.assignments(run_id, active_only=True) if row["challenge_id"] == remote["id"])
-        while time.monotonic() < until:
-            events = service.store.events(seat["session_id"], limit=500)
-            tools = [row for row in events if row["kind"] == "tool_call"]
-            if tools:
-                break
-            time.sleep(0.02)
-        target = next(row for row in events if row["event_key"].startswith("recon:") and "target_instance" in str(row["payload"]))
-        assert tools and target["sequence"] < tools[0]["sequence"]
-        run = service.store.get_run(run_id)
-        service.control(run_id, "stop", run["revision"])
-        assert not projects.intersection(state.limiter.active_tasks())
-    finally:
-        service.shutdown()
-
-
 @pytest.mark.parametrize("mode", ["recovered", "capacity", "sandbox_failure"])
 
 
@@ -162,7 +93,8 @@ def test_running_project_recovery_preserves_state_and_releases_failed_capacity(s
     elif mode == "capacity":
         assert dispatched == []
         assert status["phase"] == "queued_capacity"
-        assert pid in orch._pending_project_ids
+        assert pid not in orch._pending_project_ids
+        assert not status["queued"]
         assert pid not in orch._project_leases
     else:
         assert dispatched == []
@@ -199,23 +131,19 @@ def test_startup_failure_fences_workers_but_preserves_flag_state(state, status):
         assert preserved and preserved[-1]["status"] == status
 
 
-def test_start_async_ignores_a_project_under_a_stopped_run(state, monkeypatch):
-    """The competition coordinator owns a challenge whose run is not running."""
+def test_start_async_leaves_a_solved_project_closed(state):
+    """A terminal project is never requeued or started by the scheduler."""
 
     pid = _make_project(state)
     with state.db.connect() as connection:
-        project_store.set_status(connection, pid, "created")
+        project_store.set_status(connection, pid, "solved")
     orch = Orchestrator(state, max_workers=1)
     try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        monkeypatch.setattr(orch, "_competition_running", lambda project_id: False)
-
         result = orch.start_project_async(pid)
 
-        assert result["status"] == "created"
+        assert result["status"] == "solved"
         assert pid not in orch._startup_project_ids
         assert orch._startup_futures.get(pid) is None
-        assert orch.runtime_status(pid)["phase"] == "idle"
     finally:
         orch.shutdown()
 
@@ -488,16 +416,11 @@ def test_task_slot_queue_starts_next_project_after_release(state):
         orch.shutdown()
 
 
-def _stub_project_start(orch, monkeypatch, *, seats, dispatched, preferred="amber"):
-    orch.state.competition_engine_owner = "seat-test-coordinator"
-    monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-    monkeypatch.setattr(orch, "_competition_members", lambda project_id: set(seats))
-    monkeypatch.setattr(orch, "_competition_preferred_member", lambda project_id: preferred)
+def _stub_project_start(orch, monkeypatch, *, dispatched):
     monkeypatch.setattr(
         orch, "_dispatch_project",
         lambda project_id: dispatched.append(project_id) or len(dispatched),
     )
-    monkeypatch.setattr(orch.resources, "acquire_coordinated_task", lambda _pid: True)
     monkeypatch.setattr(orch.resources, "preflight_project", lambda *args, **kwargs: None)
     monkeypatch.setattr(orch, "_ensure_curator", lambda _pid: None)
     monkeypatch.setattr(orch.projects, "start_challenge_env", lambda _pid: None)
@@ -512,7 +435,7 @@ def test_project_start_dispatches_the_foundation_contract_once(state, monkeypatc
     orch = Orchestrator(state, max_workers=1)
     state.orchestrator = orch
     dispatched: list[str] = []
-    _stub_project_start(orch, monkeypatch, seats={"amber", "agate"}, dispatched=dispatched)
+    _stub_project_start(orch, monkeypatch, dispatched=dispatched)
     launched: list[tuple] = []
     monkeypatch.setattr(
         orch, "_launch_member",
@@ -698,38 +621,32 @@ def test_sugilite_is_refused_as_a_solver_on_a_curator_project(state):
     orch = Orchestrator(state, max_workers=1)
     try:
         assert orch._launch_member(pid, "sugilite", work_id, "web", False) is False
-        entries = state.logger.read_log("project", pid, None)
-        assert any(
-            entry["event"] == "legacy_member_blocked_by_competition"
-            and entry["member"] == "sugilite"
-            for entry in entries
-        )
+        with state.db.connect() as conn:
+            work = foundation_store.work_row(conn, pid, work_id)
+        assert work.status == "open"
+        assert work.member is None
     finally:
         orch.shutdown()
 
 
 def test_a_seat_conflict_is_not_reported_as_missing_member_config(state, monkeypatch):
-    """A Member that is busy elsewhere is a seat conflict, not bad config."""
+    """A Member already active on the project is a conflict, not bad config."""
 
     pid = _make_project(state)
     orch = Orchestrator(state, max_workers=1)
     try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        monkeypatch.setattr(orch, "_competition_members", lambda project_id: {"amber"})
         monkeypatch.setattr(
             orch, "_project_active_members_locked", lambda project_id: {"amber"},
         )
         assert orch._launch_refusal_reason(pid, "amber").startswith(
             "seat conflict: amber is already running on this project"
         )
-        assert "holds no active seat" in orch._launch_refusal_reason(pid, "nobody")
+        assert orch._launch_refusal_reason(pid, "nobody").startswith(
+            "configured member is unavailable"
+        )
 
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: False)
         monkeypatch.setattr(
             orch, "_project_active_members_locked", lambda project_id: set(),
-        )
-        assert "configured member is unavailable" in orch._launch_refusal_reason(
-            pid, "nobody"
         )
         assert orch._launch_refusal_reason(pid, "amber").startswith(
             "member launch was refused"
@@ -770,21 +687,25 @@ def test_dispatch_follows_the_foundation_verdict(state, monkeypatch):
         orch.shutdown()
 
 
-def test_drain_pending_projects_schedules_recovery_for_a_running_project(state, monkeypatch):
-    pid = _make_project(state)
-    with state.db.connect() as conn:
-        project_store.set_status(conn, pid, "running")
+def test_queue_orders_projects_by_priority(state):
+    low = _make_project(state)
+    high = _make_project(state)
     orch = Orchestrator(state, max_workers=1)
-    recovered: list[str] = []
     try:
-        monkeypatch.setattr(orch, "_schedule_running_recovery", recovered.append)
-        orch._queue_project(pid)
+        with state.db.connect() as conn:
+            project_store.set_priority(conn, low, 1)
+            project_store.set_priority(conn, high, 9)
+        orch._queue_project(low)
+        orch._queue_project(high)
 
-        orch._drain_pending_projects()
+        with state.db.connect() as conn:
+            queued = [row["id"] for row in project_store.queued_projects(conn)]
 
-        assert recovered == [pid]
-        assert list(orch._pending_projects) == []
+        assert queued == [high, low]
     finally:
+        with state.db.connect() as conn:
+            project_store.dequeue(conn, low)
+            project_store.dequeue(conn, high)
         orch.shutdown()
 
 
@@ -819,67 +740,32 @@ def test_launch_member_refuses_a_busy_or_unknown_member(state):
             orch._reserved_members.clear()
         orch.shutdown()
 
-def test_rotate_hands_a_stalled_seat_to_the_competition_coordinator(state, monkeypatch):
-    """Compaction no-progress moves the seat instead of re-running the same Member."""
+def test_rotate_falls_back_to_a_stall_retry(state):
+    """Compaction no-progress counts as a stall instead of calling a coordinator."""
 
     pid = _make_project(state)
-    real_db = state.db
-    rotated: list[tuple] = []
-    state.competition = SimpleNamespace(
-        rotate_stalled_seat=(
-            lambda run_id, challenge_id, assignment_id, *, reason:
-            rotated.append((run_id, challenge_id, assignment_id, reason)) or True
-        ),
-    )
-
-    class _Cursor:
-        def __init__(self, row):
-            self.row = row
-
-        def fetchone(self):
-            return self.row
-
-    class _Connection:
-        def execute(self, sql, params=None):
-            return _Cursor({
-                "assignment_id": "assignment-1",
-                "run_id": "run-1",
-                "challenge_id": "ch-1",
-                "member": "pearl",
-                "log_filename": f"{pid}.jsonl",
-            })
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    class _Db:
-        def connect(self):
-            return _Connection()
+    with state.db.connect() as conn:
+        project_store.set_status(conn, pid, "running")
 
     future = Future()
     future.set_result(SolveResult(status="rotate", steps=2, error_kind="compaction"))
     orch = Orchestrator(state, max_workers=1)
     try:
-        monkeypatch.setattr(state, "db", _Db())
         with orch._lock:
             orch._task_index[(pid, "42")] = future
 
         orch._reap_finished_futures()
 
-        assert rotated == [("run-1", "ch-1", "assignment-1", "compaction")]
-        assert (pid, "42") not in orch._member_stall_counts
+        with orch._lock:
+            assert (pid, "42") not in orch._task_index
+            assert orch._member_stall_counts[(pid, "42")] == 1
+            assert (pid, "42") in orch._member_retry_not_before
         entries = state.logger.read_log("project", pid, None)
-        assert any(
-            entry["event"] == "member_rotation_requested"
-            and entry["assignment"] == "assignment-1"
-            for entry in entries
-        )
-        assert not any(entry["event"] == "member_rotation_fallback" for entry in entries)
+        fallback = [entry for entry in entries if entry["event"] == "member_rotation_fallback"]
+        assert fallback
+        assert fallback[-1]["consecutive_stalls"] == 1
+        assert fallback[-1]["error_kind"] == "compaction"
+        assert fallback[-1]["steps"] == 2
+        assert not any(entry["event"] == "member_rotation_requested" for entry in entries)
     finally:
-        state.db = real_db
-        state.competition = None
         orch.shutdown()
-

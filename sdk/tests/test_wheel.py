@@ -75,6 +75,21 @@ class FakeText(BaseHTTPRequestHandler):
                     "[DONE]",
                 ]
             )
+        if path == "/loop-regression":
+            text = payload["messages"][-1]["content"]
+            finish = "stop"
+            delta = {"content": "ok"}
+            if text in ("terminal", "cut-call"):
+                delta = {"tool_calls": [
+                    {"index": i, "id": f"id{i}", "function": {"name": name, "arguments": "{}"}}
+                    for i, name in enumerate(("done", "later"))
+                ]}
+                finish = "tool_calls" if text == "terminal" else "length"
+            elif text == "cut-text":
+                delta, finish = {"content": "half"}, "length"
+            elif text == "blank":
+                delta = {"content": "  "}
+            return self._stream([{"choices": [{"delta": delta, "finish_reason": finish}]}, "[DONE]"])
         if path == "/loop-chat":
             FakeText.turns[path] = FakeText.turns.get(path, 0) + 1
             if FakeText.turns[path] == 1:
@@ -410,6 +425,74 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             for kwargs in ({"timeout_seconds": 0}, {"timeout_seconds": 601}, {"max_output_tokens": 0}):
                 with self.assertRaises(SdkError):
                     await session.send("Hello", **kwargs)
+
+
+class ToolRegressions(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeText)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addAsyncCleanup(asyncio.to_thread, server.shutdown)
+        self.base = f"http://127.0.0.1:{server.server_port}"
+        self.cfg = ModelConfig("chat_completions", "local", self.base + "/loop-regression", "local-test", "high")
+        self.tools = [ToolDefinition("done", terminal=True), ToolDefinition("later")]
+        self.calls = []
+
+    def execute(self, raw):
+        self.calls.append(json.loads(raw)["name"])
+        return "ok"
+
+    async def test_stateless_validation_and_effort(self):
+        events = []
+        with self.assertRaises(SdkError) as err:
+            await run_loop(self.cfg, [Message("user", "cut-call")], self.tools, self.execute, callback=events.append)
+        self.assertEqual(err.exception.args[0], "truncated")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(events, [])
+        self.assertEqual(FakeText.last["reasoning_effort"], "high")
+        result = await run_loop(self.cfg, [Message("user", "terminal")], self.tools, self.execute, callback=events.append)
+        self.assertEqual([json.loads(e)["type"] for e in events], ["tool_call", "usage", "completed"])
+        self.assertEqual(self.calls, ["done"])
+        self.assertEqual(len(result.transcript[0].tool_calls), 1)
+
+    async def test_wire_validation_preserves_text(self):
+        cfg = ModelConfig("responses", "local", self.base + "/responses", "local-test")
+        for item in ({"type": "function_call_output", "output": "ok"}, {"type": "function_call", "call_id": "x"}):
+            with self.assertRaises(SdkError) as err:
+                await turn_wire(cfg, [item])
+            self.assertEqual(err.exception.args[0], "config")
+        for config, kind, field in ((cfg, "input_text", "input"), (self.cfg, "text", "messages")):
+            await turn_wire(config, [{"role": "user", "content": [{"type": kind, "text": "hello"}]}])
+            self.assertEqual(FakeText.last[field][0]["content"], "hello")
+
+    @unittest.skipUnless(URL, "requires isolated SDK database")
+    async def test_session_tool_validation_and_resume(self):
+        async with Client(self.cfg, URL, max_output_tokens=17) as client:
+            session = await client.create_session()
+            for prompt, code in (("cut-call", "truncated"), ("cut-text", "truncated"), ("blank", "model")):
+                with self.assertRaises(SdkError) as err:
+                    await session.run(prompt, self.tools, self.execute)
+                self.assertEqual(err.exception.args[0], code)
+                with self.assertRaises(SdkError) as err:
+                    await session.send_tools(prompt, self.tools, timeout_seconds=10)
+                self.assertEqual(err.exception.args[0], code)
+                self.assertEqual(FakeText.last["max_tokens"], 17)
+            self.assertEqual(self.calls, [])
+            self.assertEqual(await session.history(), [])
+            await session.run("terminal", self.tools, self.execute)
+            self.assertEqual(FakeText.last["max_tokens"], 17)
+            self.assertEqual(FakeText.last["reasoning_effort"], "high")
+            self.assertEqual(self.calls, ["done"])
+            resumed = await client.resume(session.id)
+            history = await resumed.history()
+            self.assertEqual([m.role for m in history], ["user", "assistant", "tool"])
+            self.assertEqual([call["id"] for call in history[1].tool_calls], [history[2].tool_call_id])
+            self.assertEqual((await resumed.send("next")).text, "ok")
+            self.assertEqual(FakeText.last["reasoning_effort"], "high")
+            await resumed.run("again", self.tools, self.execute, max_output_tokens=31)
+            self.assertEqual(FakeText.last["max_tokens"], 31)
 
 
 if __name__ == "__main__":

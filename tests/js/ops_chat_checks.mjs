@@ -117,6 +117,43 @@ check(
 );
 check(app.opsNextCalls.length === 0, '/compact was queued instead of running on its own');
 
+const commands = {
+  ...loadApp(root),
+  $refs: {opsInputBox: {focus() {}}},
+  $nextTick(fn) {fn();},
+  resetOpsInputHeight() {},
+  opsCfg: {configured: true, model: 'default'},
+};
+function typeCommand(value) {
+  commands.opsInput = value;
+  commands.filterOpsCommands({target: {value}});
+}
+typeCommand('https://example.org/');
+check(!commands.opsPopover, 'a URL opened the palette');
+typeCommand('/tmp/file.txt');
+check(!commands.opsPopover, 'an absolute path opened the palette');
+typeCommand('/');
+commands.opsCommandKey({key: 'ArrowDown', preventDefault() {}});
+check(commands.opsMatches[commands.opsChoice].key === 'plan', 'arrow selection failed');
+commands.onOpsInputEnter({isComposing: true});
+check(!commands.opsPrefs.plan, 'IME confirmation executed a command');
+await commands.sendOpsMessage();
+check(commands.opsOptions().mode === 'plan' && !commands.opsInput, 'plan was sent as text');
+commands.setOpsPermission(true);
+check(commands.opsOptions().mode === 'plan', 'permissions overrode plan mode');
+typeCommand('/计划');
+await commands.sendOpsMessage();
+check(commands.opsOptions().mode === 'chat', 'leaving plan lost the selected permission');
+typeCommand('/ACp-c');
+check(commands.opsMatches.length === 1 && commands.opsMatches[0].key === 'acp-cache', 'prefix search failed');
+commands.opsCommandKey({key:'Escape', preventDefault(){}, stopPropagation(){}});
+check(!commands.opsPopover, 'Escape did not dismiss the palette');
+commands.opsContext = {used: 54, limit: null};
+check(commands.opsUsagePercent() === null && commands.opsUsageLabel().includes('54'), 'unknown budget was guessed');
+commands.opsContext = {used: 100, limit: 400};
+check(commands.opsUsagePercent() === 25, 'incorrect context percentage');
+
+
 
 const sidebar = loadApp(root);
 
@@ -160,13 +197,8 @@ check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_003', 'desele
 check(sidebar.projectStatusGroupCount('stopped') === 2, 'stopped count should include failed');
 
 sidebar.projectStatusFilter = [];
-sidebar.competitions = [{ id: 'workflow:w1', label: 'Demo competition', project_ids: ['proj_003', 'proj_005'] }];
-sidebar.competitionFilterId = 'workflow:w1';
-check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_003,proj_005', 'competition filter wrong');
-sidebar.toggleProjectStatusFilter('running');
-check(sidebar.filteredProjects().map((p) => p.id).join() === 'proj_003', 'competition + status filter wrong');
-sidebar.projectStatusFilter = [];
-sidebar.competitionFilterId = '';
+check(!('competitionFilterId' in sidebar), 'removed competition filter state is still present');
+check(typeof sidebar.toggleCompetitionFilter === 'undefined', 'removed competition filter action is still present');
 
 sidebar.projectStatusFilter = [];
 sidebar.projects.push({id: 'pentest-1', category: 'pentest', status: 'completed'});
@@ -197,14 +229,5 @@ const missingCounts = { project_log: { entries: [1, 2] }, llm_log: { entries: []
 check(logHelpers.logKindCount(missingCounts, 'project_log') === 0, 'missing count must default to zero');
 check(logHelpers.logEntryCount(missingCounts) === 0, 'missing entry_count must default to zero');
 check(logHelpers.defaultLogKind(missingCounts) === 'project_log', 'missing counts must select the default kind');
-
-logHelpers.competitions = [
-  { id: 'workflow:w1', project_ids: ['a', 'b'] },
-  { id: 'workflow:w2', project_ids: [] },
-];
-check(
-  logHelpers.logCompetitionChoices().map((item) => item.id).join() === 'workflow:w1',
-  'the log filter must offer every competition that owns a project'
-);
 
 console.log('ok');

@@ -1,12 +1,12 @@
 """Park terminal state, convergence check and the idle reaper.
 
 A project parked by the scheduler keeps its workspace but must give up every
-live resource: Members, leases, containers and competition seats.  The
+live resource: Members, leases and containers.  The
 backend/core/orchestration/parking.py mixin writes ``projects.status`` and
 ``runtime_phase`` before it moves resources, cancels any startup future that
 was already in flight, and schedules a tick-driven convergence check.  These
 tests run that against a real database and a real Orchestrator, and pin the
-``reap_idle_minutes`` scan that reclaims a project whose seats are gone.
+``reap_idle_minutes`` scan that reclaims an idle project.
 """
 
 from __future__ import annotations
@@ -66,72 +66,6 @@ def _age_evidence(state, project_id, *, minutes=40):
             source_kind=SOURCE_TOOL,
             payload={"summary": "stale evidence"},
             observed_at=datetime.now(timezone.utc) - timedelta(minutes=minutes),
-        )
-
-
-def _competition_link(
-    state, pid, *,
-    run_id="run-park",
-    challenge_id="ch-park",
-    status="running",
-    challenge_state="solving",
-    create_run=True,
-):
-    """Link a project to a competition run so the park/reaper paths see it.
-
-    ``create_run=False`` adds another challenge to an existing run (one run
-    holds many projects and only one run may be active per database).
-    """
-
-    with state.db.connect() as conn:
-        if create_run:
-            conn.execute(
-                """INSERT INTO workflows
-                   (id,source,name,spec_json,spec_digest,status,confirmed_digest,created_at,updated_at)
-                   VALUES (%s,'fixture','fixture','{}'::jsonb,'digest','confirmed','digest',now(),now())""",
-                (f"wf-{run_id}",),
-            )
-            conn.execute(
-                """INSERT INTO competition_runs
-                   (id,workflow_id,identity_key,idempotency_key,status,config_snapshot)
-                   VALUES (%s,%s,%s,%s,%s,'{}'::jsonb)""",
-                (run_id, f"wf-{run_id}", f"identity-{run_id}", f"idem-{run_id}", status),
-            )
-        conn.execute(
-            """INSERT INTO competition_challenges
-               (id,identity_key,external_id,run_id,project_id,state)
-               VALUES (%s,%s,%s,%s,%s,%s)""",
-            (
-                challenge_id,
-                f"identity-{run_id}",
-                f"ext-{challenge_id}",
-                run_id,
-                pid,
-                challenge_state,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO competition_run_challenges (run_id,challenge_id) VALUES (%s,%s)",
-            (run_id, challenge_id),
-        )
-    return run_id, challenge_id
-
-
-def _assign_member(state, run_id, challenge_id, *, member="pearl"):
-    """Give the challenge one live competition seat (active assignment)."""
-
-    session_id = f"session-{challenge_id}"
-    with state.db.connect() as conn:
-        conn.execute(
-            "INSERT INTO agent_sessions (id,kind,task_key,state) "
-            "VALUES (%s,'competition',%s,'active')",
-            (session_id, f"competition:{run_id}:{challenge_id}"),
-        )
-        conn.execute(
-            """INSERT INTO competition_assignments
-               (id,run_id,challenge_id,session_id,member,role,position,lease_owner,lease_expires_at)
-               VALUES (%s,%s,%s,%s,%s,'primary',1,'fixture',now()+interval '5 minutes')""",
-            (f"assignment-{challenge_id}", run_id, challenge_id, session_id, member),
         )
 
 
@@ -249,7 +183,7 @@ def test_park_from_a_stopped_status_uses_the_documented_fallback(state):
     pid = _make_project(state, status="stopped")
     orch = Orchestrator(state, max_workers=1)
     try:
-        result = orch.park_project(pid, "competition ended")
+        result = orch.park_project(pid, "parked by operator")
 
         assert result["status"] == "parked"
         assert result["previous_status"] == "stopped"
@@ -257,7 +191,7 @@ def test_park_from_a_stopped_status_uses_the_documented_fallback(state):
         with state.db.connect() as conn:
             row = project_store.get_project_row(conn, pid)
         assert row["runtime_phase"] == "parked"
-        assert row["runtime_error"] == "competition ended"
+        assert row["runtime_error"] == "parked by operator"
     finally:
         orch.shutdown()
 
@@ -274,10 +208,8 @@ def test_stop_project_closes_a_parked_project(state):
         orch.shutdown()
 
 
-def test_reaper_parks_a_running_project_without_seats(state):
+def test_reaper_parks_a_running_project_without_live_work(state):
     pid = _make_project(state)
-    run_id, challenge_id = _competition_link(state, pid)
-    state.competition_engine_owner = "fixture-engine"
     _age_evidence(state, pid)
     orch = Orchestrator(state, max_workers=1)
     try:
@@ -287,23 +219,17 @@ def test_reaper_parks_a_running_project_without_seats(state):
         orch._reap_idle_projects(summaries)
 
         assert _lifecycle_status(state, pid) == "parked"
-        assert "project_reaped" in _events(state, pid)
-        with state.db.connect() as conn:
-            reaped = conn.execute(
-                "SELECT payload FROM competition_run_events "
-                "WHERE run_id=%s AND kind='project.reaped'",
-                (run_id,),
-            ).fetchall()
-        assert reaped and reaped[0]["payload"]["challenge_id"] == challenge_id
-        assert reaped[0]["payload"]["idle_minutes"] >= 15
+        entries = [
+            entry for entry in state.logger.read_log("project", pid, None)
+            if entry["event"] == "project_reaped"
+        ]
+        assert entries and entries[-1]["idle_minutes"] >= 15
     finally:
         orch.shutdown()
 
 
 def test_reaper_leaves_a_project_with_a_live_member_alone(state):
     pid = _make_project(state)
-    _competition_link(state, pid)
-    state.competition_engine_owner = "fixture-engine"
     _age_evidence(state, pid)
     orch = Orchestrator(state, max_workers=1)
     try:
@@ -319,21 +245,10 @@ def test_reaper_leaves_a_project_with_a_live_member_alone(state):
         orch.shutdown()
 
 
-def test_reaper_leaves_a_seated_or_starting_challenge_alone(state):
-    """An active competition seat or an in-flight startup outranks the idle clock."""
+def test_reaper_leaves_a_starting_project_alone(state):
+    """An in-flight startup outranks the idle clock."""
 
-    seated = _make_project(state)
-    seated_run, seated_challenge = _competition_link(
-        state, seated, run_id="run-seated", challenge_id="ch-seated",
-    )
-    _assign_member(state, seated_run, seated_challenge)
     starting = _make_project(state)
-    _competition_link(
-        state, starting, run_id="run-seated", challenge_id="ch-starting",
-        create_run=False,
-    )
-    state.competition_engine_owner = "fixture-engine"
-    _age_evidence(state, seated)
     _age_evidence(state, starting)
     orch = Orchestrator(state, max_workers=1)
     try:
@@ -344,22 +259,18 @@ def test_reaper_leaves_a_seated_or_starting_challenge_alone(state):
 
         orch._reap_idle_projects(summaries)
 
-        assert _lifecycle_status(state, seated) == "running"
         assert _lifecycle_status(state, starting) == "running"
-        assert "project_reaped" not in _events(state, seated)
         assert "project_reaped" not in _events(state, starting)
     finally:
         with orch._lock:
             orch._startup_project_ids.discard(starting)
         orch.shutdown()
 
-def test_reaper_leaves_unlinked_and_recent_projects_alone(state):
-    """Only a linked project with no activity for the threshold is reclaimed."""
+def test_reaper_leaves_projects_without_stale_activity_alone(state):
+    """Only a project with no activity for the threshold is reclaimed."""
 
-    unlinked = _make_project(state)
+    unobserved = _make_project(state)
     recent = _make_project(state)
-    _competition_link(state, recent, run_id="run-recent", challenge_id="ch-recent")
-    state.competition_engine_owner = "fixture-engine"
     _age_evidence(state, recent, minutes=0)
     orch = Orchestrator(state, max_workers=1)
     try:
@@ -368,32 +279,31 @@ def test_reaper_leaves_unlinked_and_recent_projects_alone(state):
 
         orch._reap_idle_projects(summaries)
 
-        assert _lifecycle_status(state, unlinked) == "running"
+        assert _lifecycle_status(state, unobserved) == "running"
         assert _lifecycle_status(state, recent) == "running"
         assert "project_reaped" not in _events(state, recent)
     finally:
         orch.shutdown()
 
 
-def test_reaper_waits_after_assignment_without_activity_records(state):
-    """An assigned challenge with no turns yet must not be reaped from an epoch fallback."""
+def test_reaper_leaves_a_project_with_a_pending_task_alone(state):
+    """A still-running task future keeps the project alive past the idle clock."""
 
     pid = _make_project(state)
-    _, challenge_id = _competition_link(state, pid)
-    state.competition_engine_owner = "fixture-engine"
-    with state.db.connect() as conn:
-        conn.execute(
-            "UPDATE competition_challenges SET first_assigned_at=now(), attempt_started_at=now() WHERE id=%s",
-            (challenge_id,),
-        )
+    _age_evidence(state, pid)
     orch = Orchestrator(state, max_workers=1)
     try:
+        pending: Future = Future()
+        with orch._lock:
+            orch._task_index[(pid, "42")] = pending
         with state.db.connect() as conn:
             summaries = project_store.project_summaries(conn)
         orch._reap_idle_projects(summaries)
         assert _lifecycle_status(state, pid) == "running"
         assert "project_reaped" not in _events(state, pid)
     finally:
+        with orch._lock:
+            orch._task_index.clear()
         orch.shutdown()
 
 
@@ -401,11 +311,6 @@ def test_park_convergence_reports_each_unsettled_signal(state):
     """The settle check must name every signal that is still live."""
 
     pid = _make_project(state)
-    run_id, challenge_id = _competition_link(
-        state, pid, run_id="run-convergence", challenge_id="ch-convergence",
-    )
-    _assign_member(state, run_id, challenge_id)
-    state.competition_engine_owner = "fixture-engine"
     orch = Orchestrator(state, max_workers=1)
     try:
         assert orch._ensure_project_lease(pid) is True
@@ -418,16 +323,11 @@ def test_park_convergence_reports_each_unsettled_signal(state):
         payload = orch._park_convergence(pid)
 
         assert payload["project_id"] == pid
-        assert payload["challenge_id"] == challenge_id
         assert payload["settled"] is False
         assert payload["startup_in_progress"] is True
         assert payload["pending_tasks"] == ["42"]
         assert payload["running_containers"] == ["pearl"]
-        assert payload["active_assignments"] == 1
         assert payload["active_members"] == []
-        assert orch._competition_members(pid) == {"pearl"}
-        assert orch._competition_preferred_member(pid) == "pearl"
-        assert orch._competition_assignment(pid, "pearl")["member"] == "pearl"
     finally:
         with orch._lock:
             orch._task_index.clear()
@@ -553,11 +453,6 @@ def test_park_settle_check_records_success_after_thirty_seconds(state):
 
 def test_park_settle_check_retries_once_then_reports_failure(state):
     pid = _make_project(state)
-    run_id, challenge_id = _competition_link(
-        state, pid, run_id="run-retry", challenge_id="ch-retry",
-    )
-    _assign_member(state, run_id, challenge_id)
-    state.competition_engine_owner = "fixture-engine"
     orch = Orchestrator(state, max_workers=1)
     try:
         stubborn = _Member(stubborn=True)
@@ -570,13 +465,6 @@ def test_park_settle_check_retries_once_then_reports_failure(state):
             orch._park_settle_checks[pid]["due"] = 0
         orch._process_park_settle_checks()
         assert pid in orch._park_settle_checks  # first failure schedules the retry
-        with state.db.connect() as conn:
-            seat = conn.execute(
-                "SELECT released_at FROM competition_assignments "
-                "WHERE challenge_id=%s",
-                (challenge_id,),
-            ).fetchone()
-        assert seat["released_at"] is not None
         with orch._lock:
             orch._park_settle_checks[pid]["due"] = 0
         orch._process_park_settle_checks()
@@ -637,21 +525,13 @@ def test_park_settle_check_skips_a_project_that_left_parked(state):
         orch.shutdown()
 
 
-def test_park_settle_check_skips_a_finished_run_event(state):
-    """A run that already finished must not receive a late park event."""
+def test_park_settle_never_writes_a_retired_run_event(state):
+    """Park evidence stays in the project log; competition run events are history."""
 
     pid = _make_project(state)
-    run_id, challenge_id = _competition_link(
-        state, pid, run_id="run-finished", challenge_id="ch-finished",
-    )
     orch = Orchestrator(state, max_workers=1)
     try:
         orch.park_project(pid, "reclaimed")
-        with state.db.connect() as conn:
-            conn.execute(
-                "UPDATE competition_runs SET status='finished' WHERE id=%s",
-                (run_id,),
-            )
         with orch._lock:
             orch._park_settle_checks[pid]["due"] = 0
 
@@ -665,8 +545,7 @@ def test_park_settle_check_skips_a_finished_run_event(state):
         with state.db.connect() as conn:
             late = conn.execute(
                 "SELECT 1 FROM competition_run_events "
-                "WHERE run_id=%s AND kind='challenge.park_settled'",
-                (run_id,),
+                "WHERE kind IN ('challenge.park_settled','project.reaped')",
             ).fetchall()
         assert late == []
 
@@ -674,25 +553,6 @@ def test_park_settle_check_skips_a_finished_run_event(state):
         orch._record_park_settled(pid, {"challenge_id": "ch-vanished"})
         assert "project_park_settled" in _events(state, pid)
     finally:
-        orch.shutdown()
-
-
-def test_park_diagnostics_do_not_need_a_wired_coordinator(state):
-    """Park evidence is durable competition data, not coordinator-owned state."""
-
-    from backend.competition.store import CompetitionStore
-
-    orch = Orchestrator(state, max_workers=1)
-    try:
-        state.competition = None
-        store = orch._competition_run_store()
-        assert isinstance(store, CompetitionStore)
-
-        wired = object()
-        state.competition = type("Coordinator", (), {"store": wired})()
-        assert orch._competition_run_store() is wired
-    finally:
-        state.competition = None
         orch.shutdown()
 
 
@@ -764,39 +624,5 @@ def test_parked_project_resume_transitions_status_back_to_running(state):
             time.sleep(0.02)
 
         assert _lifecycle_status(state, pid) == "running"
-    finally:
-        orch.shutdown()
-
-
-def test_stopped_run_projects_are_not_resurrected_by_recovery(state):
-    """A project whose only competition run has stopped is terminal.
-
-    The generic recovery loop must skip it: the coordinator already tore its
-    seat down, so a lingering ``running`` graph status is stale and reviving a
-    session would restart work the operator stopped. A project under a live run
-    stays coordinator-owned (active), and a plain non-competition project is
-    neither.
-    """
-
-    stopped_pid = _make_project(state)
-    active_pid = _make_project(state)
-    plain_pid = _make_project(state)
-    _competition_link(
-        state, stopped_pid, run_id="run-stopped", challenge_id="ch-stopped",
-        status="stopped",
-    )
-    _competition_link(
-        state, active_pid, run_id="run-active", challenge_id="ch-active",
-        status="running",
-    )
-
-    orch = Orchestrator(state, max_workers=1)
-    try:
-        with state.db.connect() as conn:
-            active, terminal = orch._competition_project_ownership(conn)
-        assert stopped_pid in terminal
-        assert active_pid in active
-        assert stopped_pid not in active
-        assert plain_pid not in active and plain_pid not in terminal
     finally:
         orch.shutdown()

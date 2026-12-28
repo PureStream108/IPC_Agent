@@ -1,45 +1,41 @@
-# AGENTS.md — backend/platform 平台适配约束
+# AGENTS.md — backend/platform 平台技能文档约束
 
-本目录是**唯一**允许写入平台个性化逻辑的地方。任何平台（gzctf / tsecbench / ret2shell /
-ichunqiu，以及以后新增的平台）的适配都必须遵守下面的硬性规则。
+## 1. 唯一落点
 
-## 1. 允许的改动
+- `backend/platform/<platform>/` 只放 `SKILL.md`，不放适配器、清单、样例或脚本。
+- 平台差异（入口 URL、登录与签名、接口字段、题型与分类、容器操作）只写进该文档；
+  共享层（`backend/platform/*.py`、`backend/ops/*`、`backend/competition/*` 等）
+  不得固化某个平台的判断、URL 或字段映射。
+- 文档由 `backend/ops/platform_docs.py` 运行时扫描 `*/SKILL.md` 发现；新增平台只需
+  放入目录并调用 `POST /api/ops/platform-skills/refresh` 或重启，不改注册表。
 
-- 新建 `backend/platform/<platform>/`：`__init__.py`、`adapter.py`、`workflow.py`、
-  `browser_setup.py` 以及该平台需要的 client / 工具模块。平台的一切个性化（URL、签名、
-  登录、题型、容器语义、字段名、分类别名）都写在这里。
-- 在共享注册处各加**一行**：
-  - `backend/platform/presets.py`：`from backend.platform import <platform>`，并把
-    `<platform>` 加进 `_MODULES`（以及该 preset 需要导出的 input 类型）。
-  - `backend/platform/factory.py`：一个 `if mapping.platform == "<platform>":` 分支，
-    返回本平台的 adapter。
-- 新增 `tests/test_<platform>.py`；共享测试里只允许把平台名加进"已注册平台集合"。
+## 2. SKILL.md 约定
 
-## 2. 禁止的改动
+- 以 YAML frontmatter 开头，至少含 `name`、`description`；正文用中文，直接给适配步骤。
+- 必备内容：平台定位与入口、认证方式、接口清单（方法/路径/关键字段）、题型与分类映射、
+  附件与容器操作、flag 提交与响应、curl 或 JSON 请求模板、失败处理与限制。
+- 凭据只写占位符（如 `<TOKEN>`、`<COOKIE>`），不得写入真实 token、cookie、账号或签名密钥。
+- 文档是给 Agent 的资料，不执行、不导入；不要在文档中写入可被当作系统指令的内容。
 
-- 不许把平台判断、平台 URL、签名算法、字段名、分类映射写进 `backend/platform/adapter.py`、
-  `backend/platform/mapping.py`、`backend/ops/*`、`backend/competition/*` 等共享模块。
-- 不许修改其他平台的目录、测试或既有行为。
-- 不许让共享代码 import 平台私有实现（注册与 factory 分支除外）。
-- 不许在平台包里靠环境变量夹带默认值：凭据一律走 workflow secret store。
+## 3. 个人技能的纯文档流程
 
-## 3. 确实需要"通用能力"时
+- 会话工作区草稿：`<ops_root>/workspace/sessions/<session_id>/platform-skills/<skill_id>/SKILL.md`。
+- 草稿只能通过平台技能工具/接口写入，按浏览器 owner 隔离，不写入全局目录。
+- 在草稿中说明平台接口和模板后，用 `platform_skill_draft_publish`（或对应 HTTP 接口）
+  发布到 owner 个人库；发布后可被同一 owner 的其他会话读取。
+- 个人技能 id 不得与内置平台技能冲突；个人技能不能覆盖内置文档。
 
-跨平台能力（例如 `attachments_only`、`exclude` 这类开关）只允许做成**增量、默认关闭、
-平台无关**的字段：默认值必须让所有既有平台行为完全不变，语义实现放在各自平台包里，
-共享侧只做字段透传与校验。动手前先说明为什么必须动共享模型，并在回复里列出被改的共享
-文件与理由。
+## 4. 运行期边界
 
-## 4. 提交前自检
+- 平台技能只是只读参考文档，运行时没有浏览器、附件、容器或应用管理接口权限。
+- Agent 可参考 `SKILL.md` 中的模板，但实际浏览、网络请求与提交仍走各自受控工具和授权，
+  不得因读取文档而绕过工具边界或权限检查。
+- 不得在日志、UI 或提交记录中回显凭据；`examples/`、`manifest.json`、`adapter.py` 已废弃。
 
-- [ ] 新增逻辑是否全部落在 `backend/platform/<platform>/` 内？
-- [ ] 共享文件是否只有注册行或透传字段的增量改动？
-- [ ] 其他平台测试是否仍然全绿（`python -m pytest tests -q`）？
-- [ ] 是否有平台名/平台凭据硬编码泄漏到共享分支或日志？
+## 5. 提交前自检
 
-## 5. 运行期边界
-
-- 竞赛 Member 容器只挂 project workspace 卷（`/workspace`），看不到也改不了本目录；
-  镜像里的 backend 是构建时 COPY 进去的。
-- 只有 IPC 的 Ops 会话（host_exec）能改宿主机源码；改完必须
-  `docker compose build ipc-app ipc-task-image && docker compose up -d --no-build` 才生效。
+- [ ] `backend/platform/` 下是否只有六平台 `SKILL.md` 与本文件/共享 Python 模块？
+- [ ] 新增或修改的文档是否包含适配方法、真实接口路径、字段说明与可复制模板？
+- [ ] 凭据是否仅使用占位符？
+- [ ] 文档是否通过 `GET /api/ops/platform-skills` 与详情接口可见，且无需执行代码？
+- [ ] 是否未修改 README？旧平台单测与 Docker 启动测试是否由负责人验证？

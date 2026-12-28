@@ -1,22 +1,16 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
-import logging
-import os
 import re
-import shlex
-import threading
 from pathlib import Path
 from typing import Any
 
 from backend.projects import store as project_store
 from backend.ops.attachments import UPLOAD_ID_RE, OpsAttachmentStore
-from backend.platform.presets import preset_tool_definitions, template_for_tool
-from backend.sandbox.docker_manager import _load_docker_sdk
 from backend.sandbox.guard import command_guard
 
-_recovery_logger = logging.getLogger(__name__)
 
 class OpsToolError(RuntimeError):
     """A tool call was invalid or could not be completed."""
@@ -28,77 +22,58 @@ _ACTIVE_PROJECT_STATES = {"running", "flag_found"}
 _OPS_MEMBER = "ops-agent"
 _MAX_COMMAND_LENGTH = 32_000
 _MAX_OUTPUT_LENGTH = 16_000
-_COMPETITION_LOCK = threading.Lock()
 
 
-_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
+_BASE_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "question",
-        "description": "Ask for missing platform information. Stop the dependent operation until answered; reuse the same operation_key when resuming. For credentials specify workflow_id and secret_name, never ask for credentials in chat.",
-        "parameters": {
-            "type": "object",
-            "properties": {"operation_key": {"type": "string"}, "title": {"type": "string"},
-                           "options": {"type": "array", "items": {"type": "string"}},
-                           "workflow_id": {"type": "string"}, "secret_name": {"type": "string"}},
-            "required": ["operation_key", "title"], "additionalProperties": False,
-        },
-    },
-    # One IPC tool per built-in platform preset; the platform package owns the
-    # tool schema and configure() implementation.
-    *preset_tool_definitions(),
-    {
-        "name": "platform_preflight",
-        "description": (
-            "Read a platform workflow's challenge list and solved flags. No confirmation "
-            "phrase is required: Start is the operator's own click. "
-            "This only queries the platform adapter; it does not create Projects, "
-            "CompetitionRuns, task sandboxes, or Member assignments. Use it before "
-            "platform_start to decide which challenges remain."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {"workflow_id": {"type": "string"}},
-            "required": ["workflow_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "platform_start",
-        "description": (
-            "Start one platform workflow. No confirmation phrase is required. This creates "
-            "the CompetitionRun, "
-            "imports every challenge Project, marks externally solved challenges, and "
-            "queues the remaining challenges for Member allocation. Task sandboxes are "
-            "created later by Project startup; never require an existing sandbox or ask "
-            "the operator to create one first. idempotency_key must be at least 8 chars; "
-            "select optionally limits the run to specific external challenge ids."
-        ),
+        "description": "Ask the operator for missing information or a decision. Stop the dependent operation until answered; reuse the same operation_key when resuming. Never ask for passwords or tokens in chat.",
         "parameters": {
             "type": "object",
             "properties": {
-                "workflow_id": {"type": "string"},
-                "idempotency_key": {"type": "string", "minLength": 8},
-                "select": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional external challenge ids; omit for all challenges.",
-                },
+                "operation_key": {"type": "string"},
+                "title": {"type": "string"},
+                "options": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["workflow_id", "idempotency_key"],
+            "required": ["operation_key", "title"],
             "additionalProperties": False,
         },
     },
     {
-        "name": "platform_status",
-        "description": (
-            "Read a CompetitionRun snapshot and its current Member seats. Use it after "
-            "platform_start to report which challenges were imported, solved elsewhere, "
-            "or assigned."
-        ),
+        "name": "workspace_list",
+        "description": "List files in the current IPC session workspace.",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "workspace_read",
+        "description": "Read a UTF-8 text file from the current IPC session workspace.",
         "parameters": {
             "type": "object",
-            "properties": {"run_id": {"type": "string"}},
-            "required": ["run_id"],
+            "properties": {"file_id": {"type": "string"}},
+            "required": ["file_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workspace_write",
+        "description": "Create a text file in the current IPC session workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["filename", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workspace_delete",
+        "description": "Delete a file from the current IPC session workspace.",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_id": {"type": "string"}},
+            "required": ["file_id"],
             "additionalProperties": False,
         },
     },
@@ -156,32 +131,22 @@ _TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
-    {
-        "name": "host_exec",
-        "description": (
-            "Execute a command as root on the Docker host. This is the highest-privilege "
-            "maintenance tool: it can read or modify the host filesystem, processes, "
-            "containers, and network. Only use it when the operator explicitly asks "
-            "for host-level diagnostics or changes."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "maxLength": _MAX_COMMAND_LENGTH},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 120},
-            },
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-        "dangerous": True,
-    },
 )
 
 
 def tool_definitions() -> list[dict[str, Any]]:
     """Return a detached, JSON-safe copy of the IPC tool catalogue."""
+    definitions = list(_BASE_TOOL_DEFINITIONS)
+    from backend.ops.browser_tools import browser_tool_definitions
+    from backend.ops.dispatch import dispatch_tool_definitions
+    from backend.ops.management import management_tool_definitions
+    from backend.platform_skills.tools import platform_skill_tool_definitions
 
-    return copy.deepcopy(list(_TOOL_DEFINITIONS))
+    definitions.extend(platform_skill_tool_definitions())
+    definitions.extend(browser_tool_definitions())
+    definitions.extend(management_tool_definitions())
+    definitions.extend(dispatch_tool_definitions())
+    return copy.deepcopy(definitions)
 
 
 def tool_prompt() -> str:
@@ -189,15 +154,7 @@ def tool_prompt() -> str:
 
 
 class OpsToolExecutor:
-    """Execute IPC's deliberately privileged tools.
-
-    ``task_sandbox_exec`` stays inside an admitted task container.  ``host_exec``
-    is intentionally stronger: the application already owns the Docker socket,
-    so it launches a short-lived privileged helper with the host root mounted at
-    ``/host`` and runs the requested command through ``chroot``.  There is no
-    useful way to make that capability safe from a compromised model; the
-    authenticated IPC action agent is therefore treated as a host administrator.
-    """
+    """Execute IPC tools without host access."""
 
     def __init__(self, state) -> None:
         self.state = state
@@ -205,7 +162,15 @@ class OpsToolExecutor:
     def catalog(self) -> list[dict[str, Any]]:
         return tool_definitions()
 
-    def execute(self, name: str, arguments: dict[str, Any] | None = None, *, session_id: str | None = None) -> dict[str, Any]:
+    def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+        owner: str = "",
+        last_assistant_message_id: int | None = None,
+    ) -> dict[str, Any]:
         args = arguments or {}
         if not isinstance(args, dict):
             raise OpsToolError("tool arguments must be an object")
@@ -217,18 +182,35 @@ class OpsToolExecutor:
                 return QuestionStore(self.state).create(session_id=session_id, **args)
             except (ValueError, TypeError, RuntimeError) as exc:
                 raise OpsToolError(str(exc)) from exc
-        template_id = template_for_tool(name)
-        if template_id is not None:
-            return self._configure_preset(template_id, args)
+        if name.startswith("workspace_"):
+            return self._workspace_tool(name, args, session_id or "", owner)
+        providers = (
+            ("backend.platform_skills.tools", "execute_platform_skill_tool"),
+            ("backend.ops.browser_tools", "execute_browser_tool"),
+            ("backend.ops.management", "execute_management_tool"),
+            ("backend.ops.dispatch", "execute_dispatch_tool"),
+        )
+        for module_name, function_name in providers:
+            module = __import__(module_name, fromlist=[function_name])
+            provider = getattr(module, function_name)
+            kwargs = {
+                "state": self.state,
+                "session_id": session_id or "",
+                "owner": owner,
+            }
+            if function_name == "execute_dispatch_tool":
+                kwargs["last_assistant_message_id"] = last_assistant_message_id
+            try:
+                result = provider(name, args, **kwargs)
+            except (ValueError, TypeError, RuntimeError) as exc:
+                raise OpsToolError(str(exc)) from exc
+            if result is not None:
+                return result
         handlers = {
-            "platform_preflight": self.platform_preflight,
-            "platform_start": self.platform_start,
-            "platform_status": self.platform_status,
             "list_task_sandboxes": self.list_task_sandboxes,
             "task_sandbox_health": self.task_sandbox_health,
             "task_sandbox_exec": self.task_sandbox_exec,
             "publish_upload": self.publish_upload,
-            "host_exec": self.host_exec,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -238,104 +220,50 @@ class OpsToolExecutor:
         except TypeError as exc:
             raise OpsToolError(f"invalid arguments for {name}: {exc}") from exc
 
-    def _configure_preset(
-        self, template_id: str, arguments: dict[str, Any]
+    def _workspace_tool(
+        self, name: str, args: dict[str, Any], session_id: str, owner: str
     ) -> dict[str, Any]:
-        """Create or update one native preset through the ops service."""
+        from backend.ops.store import OpsStore
+        from backend.ops.workspace import Workspace
 
-        unknown = set(arguments) - {"settings", "workflow_id"}
-        if unknown:
-            raise OpsToolError(
-                f"invalid arguments for the {template_id} preset: {sorted(unknown)}"
-            )
-        settings = arguments.get("settings")
-        if not isinstance(settings, dict):
-            raise OpsToolError("settings must be an object")
-        if "secrets" in settings:
-            raise OpsToolError(
-                "credentials must use question with workflow_id and secret_name, not settings"
-            )
-        workflow_id = arguments.get("workflow_id")
-        if workflow_id is not None and not isinstance(workflow_id, str):
-            raise OpsToolError("workflow_id must be a string")
-        service = getattr(self.state, "ops_agent_service", None)
-        if service is None:
-            from backend.ops.service import OpsAgentService
-
-            service = OpsAgentService(self.state)
-        configure = getattr(service, "configure_preset_workflow", None)
-        if configure is None:
-            raise OpsToolError("the preset is not available")
+        if not session_id:
+            raise OpsToolError(f"{name} requires a conversation session")
+        if not owner:
+            raise OpsToolError("workspace requires the browser workspace owner")
         try:
-            return configure(template_id, settings, workflow_id=workflow_id)
-        except (KeyError, TypeError, ValueError, RuntimeError) as exc:
+            workspace = Workspace(OpsStore(self.state.root, self.state.db), session_id, owner)
+            if name == "workspace_list":
+                return {"ok": True, "files": workspace.files()}
+            if name == "workspace_read":
+                if set(args) != {"file_id"}:
+                    raise OpsToolError("workspace_read accepts only file_id")
+                info, data = workspace.read(str(args.get("file_id") or ""))
+                if len(data) > 250_000:
+                    raise OpsToolError("workspace file is too large to read as text")
+                return {"ok": True, "file": info, "text": data.decode("utf-8", "replace")}
+            if name == "workspace_write":
+                if set(args) != {"filename", "content"}:
+                    raise OpsToolError("workspace_write accepts filename and content")
+                content = args.get("content")
+                if not isinstance(content, str):
+                    raise OpsToolError("content must be a string")
+                data = content.encode("utf-8")
+                if len(data) > 1_000_000:
+                    raise OpsToolError("workspace_write text is limited to 1 MB")
+                info = workspace.save(str(args.get("filename") or ""), io.BytesIO(data))
+                return {"ok": True, "file": info}
+            if name == "workspace_delete":
+                if set(args) != {"file_id"}:
+                    raise OpsToolError("workspace_delete accepts only file_id")
+                workspace.remove(str(args.get("file_id") or ""))
+                return {"ok": True}
+        except OpsToolError:
+            raise
+        except KeyError as exc:
+            raise OpsToolError(f"workspace item not found: {exc}") from exc
+        except (PermissionError, ValueError, OSError) as exc:
             raise OpsToolError(str(exc)) from exc
-
-    def _competition(self):
-        """Return one process-wide CompetitionService, creating it lazily."""
-        service = getattr(self.state, "competition", None)
-        if service is not None:
-            return service
-        with _COMPETITION_LOCK:
-            service = getattr(self.state, "competition", None)
-            if service is None:
-                from backend.competition.service import CompetitionService
-
-                service = CompetitionService(self.state)
-                self.state.competition = service
-                service.start_worker()
-        return service
-
-    def platform_preflight(self, workflow_id: str) -> dict[str, Any]:
-        """Read platform challenges without creating a run or a sandbox."""
-        workflow_id = str(workflow_id or "").strip()
-        if not workflow_id:
-            raise OpsToolError("workflow_id is required")
-        try:
-            result = self._competition().preflight(workflow_id)
-        except (KeyError, PermissionError, ValueError, RuntimeError) as exc:
-            raise OpsToolError(str(exc)) from exc
-        return {"ok": True, **result}
-
-    def platform_start(
-        self,
-        workflow_id: str,
-        idempotency_key: str,
-        select: list[str] | None = None,
-    ) -> dict[str, Any]:
-        """Create the CompetitionRun and import/schedule its challenges."""
-        workflow_id = str(workflow_id or "").strip()
-        idempotency_key = str(idempotency_key or "").strip()
-        if not workflow_id:
-            raise OpsToolError("workflow_id is required")
-        if len(idempotency_key) < 8:
-            raise OpsToolError("idempotency_key must contain at least 8 characters")
-        selected = [str(item) for item in select] if select is not None else None
-        try:
-            snapshot = self._competition().start(
-                workflow_id, idempotency_key, select=selected
-            )
-        except (KeyError, PermissionError, ValueError, RuntimeError) as exc:
-            raise OpsToolError(str(exc)) from exc
-        return {
-            "ok": True,
-            "workflow_id": workflow_id,
-            "run": snapshot.get("run", snapshot),
-            "capacity": snapshot.get("capacity"),
-        }
-
-    def platform_status(self, run_id: str) -> dict[str, Any]:
-        """Read the durable CompetitionRun and Member seat snapshot."""
-        run_id = str(run_id or "").strip()
-        if not run_id:
-            raise OpsToolError("run_id is required")
-        try:
-            service = self._competition()
-            run = service.store.run_snapshot(run_id)
-            members = service.store.member_snapshot(run_id)
-        except (KeyError, PermissionError, ValueError, RuntimeError) as exc:
-            raise OpsToolError(str(exc)) from exc
-        return {"ok": True, "run": run, "members": members}
+        raise OpsToolError(f"unknown workspace tool: {name}")
 
     def list_task_sandboxes(self) -> dict[str, Any]:
         active = set(self.state.pool.active_projects())
@@ -423,50 +351,6 @@ class OpsToolExecutor:
             "copied_into_container": copied > 0,
         }
 
-    def host_exec(self, command: str, timeout: int = 60) -> dict[str, Any]:
-        command, timeout = _validate_command(command, timeout)
-        docker = _load_docker_sdk()
-        client = docker.from_env()
-        image = _host_helper_image(client)
-        wrapped = (
-            f"timeout -k 5s {timeout}s "
-            f"chroot /host /bin/bash -lc {shlex.quote(command)}"
-        )
-        container = None
-        try:
-            container = client.containers.run(
-                image=image,
-                command=["sh", "-lc", wrapped],
-                remove=False,
-                detach=True,
-                privileged=True,
-                pid_mode="host",
-                network_mode="host",
-                volumes={"/": {"bind": "/host", "mode": "rw"}},
-            )
-            wait_result = container.wait(timeout=timeout + 15)
-            status_code = int(wait_result.get("StatusCode", 1)) if isinstance(wait_result, dict) else 1
-            output = container.logs(stdout=True, stderr=True)
-        except Exception as exc:
-            raise OpsToolError(f"host command failed to start: {type(exc).__name__}: {exc}") from exc
-        finally:
-            if container is not None:
-                try:
-                    container.remove(force=True)
-                except Exception:
-                    _recovery_logger.debug('Error handled in host_exec', exc_info=True)
-
-        stdout, stderr = _split_output(output)
-        return {
-            "ok": status_code == 0,
-            "privilege": "host-root",
-            "image": image,
-            "exit_code": status_code,
-            "timed_out": status_code in (124, 137),
-            "stdout": _clip(stdout),
-            "stderr": _clip(stderr),
-        }
-
     def _task_sandbox(self, project_id: str):
         if not isinstance(project_id, str) or not _PROJECT_ID_RE.fullmatch(project_id):
             raise OpsToolError("project_id must be a simple project identifier")
@@ -519,38 +403,6 @@ def _validate_command(command: str, timeout: int) -> tuple[str, int]:
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 120:
         raise OpsToolError("timeout must be an integer between 1 and 120 seconds")
     return command, timeout
-
-
-def _host_helper_image(client) -> str:
-    configured = (
-        os.environ.get("IPC_HOST_EXEC_IMAGE", "").strip()
-        or os.environ.get("IPC_TASK_IMAGE", "").strip()
-    )
-    if configured:
-        return configured
-    preferred = "ipc-task:latest"
-    try:
-        client.images.get(preferred)
-        return preferred
-    except Exception:
-        _recovery_logger.debug('Error handled in _host_helper_image', exc_info=True)
-        return "ipc-agent:latest"
-
-
-def _split_output(output: Any) -> tuple[str, str]:
-    if isinstance(output, tuple):
-        stdout, stderr = output
-    else:
-        stdout, stderr = output, ""
-    return _decode(stdout), _decode(stderr)
-
-
-def _decode(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", "replace")
-    return str(value)
 
 
 def _clip(value: str) -> str:

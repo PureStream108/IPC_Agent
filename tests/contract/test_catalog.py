@@ -187,7 +187,7 @@ def test_catalog_validation_rejects_duplicate_missing_and_broken_documents(tmp_p
 def test_catalog_mcp_search_browse_and_read(tmp_path):
     from backend.persistence.database import Database
 
-    store = MemoryStore(Database().configure()).configure()
+    store = MemoryStore(Database().configure(skip_if_migrated=True)).configure()
     server = build_memory_mcp(store, catalog=ToolCatalog.load())
     try:
         for query, expected in (
@@ -218,9 +218,9 @@ def test_catalog_mcp_search_browse_and_read(tmp_path):
 
 
 def test_catalog_web_api_and_path_traversal(tmp_path, monkeypatch):
-    write_mock_config(tmp_path / "config")
+    config_dir = write_mock_config(tmp_path / "config")
     monkeypatch.setenv("IPC_ROOT", str(tmp_path))
-    app = create_app(root=tmp_path)
+    app = create_app(root=tmp_path, config_dir=config_dir)
     with TestClient(app) as client:
         setup_test_auth(client)
         tree = client.get("/memory/catalog")

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from typing import Any
 
 from backend.agent.jobs import INLINE_LIMIT, AgentJobStore, JobConflict, new_job_id
 from backend.sandbox.guard import command_guard
+from backend.sandbox.process_runner import DEFAULT_JOB_TIMEOUT
 
 _recovery_logger = logging.getLogger(__name__)
 
@@ -68,10 +70,11 @@ class JobService:
             "state": "running",
             "pid": pid,
             "note": (
-                "Job runs without a timeout. Continue with other independent work "
-                "instead of blocking. Sugilite will review the completed output and "
-                "return a digest; use job_logs or job_wait only when you need the "
-                "raw result immediately."
+                f"Job runs in the background with a {max(1, DEFAULT_JOB_TIMEOUT // 60)}-minute "
+                "runtime cap, and leftover background child processes are cleaned up when it "
+                "exits. Continue with other independent work instead of blocking. Sugilite will "
+                "review the completed output and return a digest; use job_logs or job_wait only "
+                "when you need the raw result immediately."
             ),
         }
 
@@ -106,7 +109,12 @@ class JobService:
                 time.sleep(min(.5, remaining))
 
     def _reconcile(self, row: dict) -> dict:
-        """Fold the sandbox's observation of a running job into its row."""
+        """Fold the sandbox's observation of a running job into its row.
+
+        A status poll is not progress: ``last_progress_at`` only advances when
+        log bytes are actually read (``logs``) so idle sweeps measure real
+        silence rather than polling cadence.
+        """
         try:
             observed = self.sandbox.job_state(row["id"])
         except Exception:
@@ -114,11 +122,15 @@ class JobService:
             return row
         state = observed.get("state")
         if state == "running":
-            return self.store.note_progress(row["id"])
+            return row
         if state == "exited":
             return self.store.finish(
                 row["id"], "exited", exit_code=observed.get("exit_code")
             )
+        cancel = getattr(self.sandbox, "job_cancel", None)
+        if callable(cancel):
+            with suppress(Exception):
+                cancel(row["id"])
         return self.store.finish(row["id"], "lost")
 
     def jobs(self, *, active_only: bool = False) -> dict[str, Any]:
@@ -191,7 +203,7 @@ class JobService:
             return {"ok": True, "job_id": job_id, "state": row["state"],
                     "note": "job had already finished"}
         try:
-            self.sandbox.job_cancel(job_id)
+            cancelled = self.sandbox.job_cancel(job_id)
         except Exception as exc:
             _recovery_logger.debug('Error handled in cancel', exc_info=True)
             return {
@@ -199,8 +211,35 @@ class JobService:
                 "job_id": job_id,
                 "error": f"failed to cancel job: {type(exc).__name__}: {exc}",
             }
+        if cancelled is False:
+            return {
+                "ok": False,
+                "job_id": job_id,
+                "error": "failed to cancel job: sandbox reported process group still present",
+            }
         final = self.store.finish(job_id, "cancelled")
         return {"ok": True, "job_id": job_id, "state": final["state"]}
+
+    def cancel_active(self, *, limit: int = 20) -> list[str]:
+        """Cancel this session's running jobs and their sandbox process trees."""
+        cancelled_ids: list[str] = []
+        try:
+            rows = self.store.jobs(self.session_id, active_only=True, limit=limit)
+        except Exception:
+            _recovery_logger.debug('Error listing active jobs for cancel_active', exc_info=True)
+            return cancelled_ids
+        for row in rows:
+            try:
+                result = self.cancel(row["id"])
+            except Exception:
+                with suppress(Exception):
+                    if self.sandbox.job_cancel(row["id"]):
+                        self.store.finish(row["id"], "cancelled")
+                        cancelled_ids.append(row["id"])
+                continue
+            if result.get("ok"):
+                cancelled_ids.append(row["id"])
+        return cancelled_ids
 
 
     @staticmethod

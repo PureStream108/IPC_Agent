@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shutil
@@ -285,6 +286,8 @@ class LocalSandbox:
             if code is not None:
                 exit_code = int(code)
                 status_file.write_text(str(exit_code), encoding="utf-8")
+                with self._lock:
+                    self._jobs.pop(job_id, None)
         elif status_file.is_file():
             text = status_file.read_text(encoding="utf-8").strip()
             exit_code = int(text) if text.lstrip("-").isdigit() else None
@@ -318,6 +321,8 @@ class LocalSandbox:
         return chunk.decode("utf-8", errors="replace"), start + len(chunk)
 
     def job_cancel(self, job_id: str) -> bool:
+        directory = self._job_dir(job_id)
+        status_file = directory / "status"
         with self._lock:
             proc = self._jobs.get(job_id)
         if proc is not None:
@@ -326,15 +331,19 @@ class LocalSandbox:
                 with suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=10)
             code = proc.poll()
-            (self._job_dir(job_id) / "status").write_text(
+            status_file.write_text(
                 str(int(code if code is not None else -1)), encoding="utf-8"
             )
+            with self._lock:
+                self._jobs.pop(job_id, None)
             return True
-        pid_file = self._job_dir(job_id) / "pid"
+        if status_file.is_file():
+            return True
+        pid_file = directory / "pid"
         if not pid_file.is_file():
             return False
         pid = int(pid_file.read_text(encoding="utf-8").strip() or 0)
-        if not pid:
+        if pid <= 1 or not self._pid_alive(pid):
             return False
         try:
             if os.name == "nt":
@@ -347,6 +356,41 @@ class LocalSandbox:
         except (ProcessLookupError, PermissionError, OSError):
             return False
         return True
+
+    def job_scan(self) -> dict:
+        root = self.workspace / ".ipc" / "jobs"
+        result: dict[str, dict] = {}
+        if root.is_dir():
+            for child in root.iterdir():
+                if child.is_dir():
+                    result[child.name] = self.job_state(child.name)
+        return result
+
+    async def aexec(self, command: str, timeout: int = 60) -> ExecResult:
+        return await asyncio.to_thread(self.exec, command, timeout=timeout)
+
+    async def aread_page(
+        self, path: str, *, offset: int = 0, limit: int = 8192
+    ) -> dict:
+        return await asyncio.to_thread(self.read_page, path, offset=offset, limit=limit)
+
+    async def aexec_detached(self, job_id: str, command: str) -> int:
+        return await asyncio.to_thread(self.exec_detached, job_id, command)
+
+    async def ajob_state(self, job_id: str) -> dict:
+        return await asyncio.to_thread(self.job_state, job_id)
+
+    async def ajob_output(
+        self, job_id: str, stream: str = "stdout", *, offset: int = 0,
+        limit: int = 32_768,
+    ) -> tuple[str, int]:
+        return await asyncio.to_thread(self.job_output, job_id, stream, offset=offset, limit=limit)
+
+    async def ajob_cancel(self, job_id: str) -> bool:
+        return await asyncio.to_thread(self.job_cancel, job_id)
+
+    async def awrite_file(self, rel_path: str, content: str) -> None:
+        await asyncio.to_thread(self.write_file, rel_path, content)
 
     def _job_dir(self, job_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_id).strip("._") or "job"
