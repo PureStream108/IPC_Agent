@@ -66,33 +66,6 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install --no-deps -e . \
 # installs a package through the Skills API. Startup therefore never needs the
 # network and a run never inherits techniques it did not ask for.
 
-# wsrx (WebSocket Reflector X CLI from XDSEC, static musl build) tunnels the
-# ret2shell platform's ws://-proxied challenge ports to local TCP ports so
-# Members can reach dynamic instances over the docker network. The ret2shell
-# backend itself is only installed in this image because the tunnel
-# subprocesses are owned by the backend process (Members just connect to
-# ipc-app:<port>).
-ARG WSRX_VERSION=0.6.1
-ARG INSTALL_WSRX=1
-RUN if [ "$INSTALL_WSRX" = "1" ]; then \
-      url="https://github.com/XDSEC/WebSocketReflectorX/releases/download/$WSRX_VERSION/wsrx-cli-$WSRX_VERSION-linux-musl-x86_64.tar.gz"; \
-      ok=0; \
-      for candidate in "$url" "$GITHUB_RELEASE_PROXY$url"; do \
-        for attempt in 1 2 3; do \
-          if python -c "import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], '/tmp/wsrx.tar.gz')" "$candidate"; then ok=1; break 2; fi; \
-          sleep $((attempt * 3)); \
-        done; \
-      done; \
-      test "$ok" = 1 \
-      && tar -xzf /tmp/wsrx.tar.gz -C /tmp \
-      && install -m 0755 /tmp/wsrx /usr/local/bin/wsrx \
-      && rm -f /tmp/wsrx /tmp/wsrx.tar.gz \
-      && wsrx --version; \
-    else \
-      printf '#!/bin/sh\necho wsrx disabled in this image\nexit 127\n' > /usr/local/bin/wsrx \
-      && chmod +x /usr/local/bin/wsrx; \
-    fi
-
 # /app/data is bind-mounted by docker-compose.yml. PostgreSQL owns runtime
 # facts; filesystem workspaces and generated files share one Artifact tree.
 RUN mkdir -p /app/data/artifacts/projects \
