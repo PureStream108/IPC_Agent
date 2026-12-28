@@ -8,7 +8,14 @@ from backend.competition.repositories.support import (
     CompetitionConflict,
     new_id,
 )
-from backend.platform.verdict import cooldown_seconds
+
+COOLDOWN_SECONDS = (30, 60, 90, 120, 150, 300)
+
+
+def cooldown_seconds(wrong_count: int) -> int:
+    if wrong_count < 0:
+        raise ValueError("wrong count must not be negative")
+    return 0 if wrong_count == 0 else COOLDOWN_SECONDS[min(wrong_count, 6) - 1]
 
 
 class SubmissionRepositoryMixin:

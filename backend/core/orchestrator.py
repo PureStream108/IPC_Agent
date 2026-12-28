@@ -189,13 +189,6 @@ class Orchestrator(
         self._reap_finished_futures()
         with self.state.db.connect() as conn:
             summaries = project_store.project_summaries(conn)
-            competition_projects, competition_terminal_projects = (
-                self._competition_project_ownership(conn)
-            )
-        pentest_dispatch_projects = (
-            self._competition_pentest_dispatch_projects(competition_projects)
-            if competition_projects else set()
-        )
         if monotonic() - self._reap_last_scan >= 15:
             self._reap_last_scan = monotonic()
             try:
@@ -204,25 +197,7 @@ class Orchestrator(
                 _recovery_logger.debug("Error handled in _reap_idle_projects", exc_info=True)
                 self.state.logger.project("scheduler_error", "system", error=str(exc))
         self._tick_curators(summaries)
-        pentest_mode = bool(pentest_dispatch_projects) or any(
-            summary.category == "pentest" for summary in summaries
-        )
-        platform_linked: set[str] = set()
-        if pentest_mode:
-            pentest_ids = [s.id for s in summaries if s.category == "pentest"]
-            if pentest_ids:
-                with self.state.db.connect() as conn:
-                    try:
-                        platform_linked = {
-                            row["project_id"]
-                            for row in conn.execute(
-                                "SELECT DISTINCT project_id FROM competition_challenges "
-                                "WHERE project_id = ANY(%s)",
-                                (pentest_ids,),
-                            ).fetchall()
-                        }
-                    except (UndefinedTable, UndefinedColumn):
-                        _recovery_logger.debug("competition linkage read degraded", exc_info=True)
+        pentest_mode = any(summary.category == "pentest" for summary in summaries)
         for summary in summaries:
             if self._is_parked(summary):
                 continue
@@ -232,27 +207,7 @@ class Orchestrator(
                 if needs_cleanup:
                     self.stop_project(summary.id)
                 continue
-            if summary.id in pentest_dispatch_projects:
-                # START_MODE=pentest competition challenge: the Pentest/Diamond
-                # pipeline (_tick_pentest) owns its dispatch, never the
-                # competition foundation branch.
-                continue
-            if (
-                pentest_mode
-                and summary.category == "pentest"
-                and summary.id not in competition_projects
-                and summary.id not in platform_linked
-            ):
-                continue
-            if summary.id in competition_projects:
-                if summary.status == "running" and not self._startup_in_progress(summary.id):
-                    try:
-                        self._dispatch_project(summary.id)
-                    except Exception as exc:
-                        _recovery_logger.debug('Error handled in _tick', exc_info=True)
-                        self.state.logger.project("scheduler_error", summary.id, error=str(exc))
-                continue
-            if summary.id in competition_terminal_projects:
+            if pentest_mode and summary.category == "pentest":
                 continue
             if summary.status == "flag_found":
                 if self._ensure_project_lease(summary.id):
@@ -275,7 +230,7 @@ class Orchestrator(
             if self._startup_in_progress(summary.id):
                 continue
             if not self._acquire_task(summary.id):
-                self._queue_project(summary.id)
+                self._set_runtime_phase(summary.id, "queued_capacity")
                 continue
             try:
                 self._dispatch_project(summary.id)

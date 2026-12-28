@@ -35,21 +35,17 @@ def test_wp_status_is_a_persisted_hot_switch(client, monkeypatch):
     monkeypatch.delenv("IPC_WP_JOBS", raising=False)
 
     assert client.get("/wp/status").json() == {"enabled": True}
-    assert state.competition.writeups_active() is True
 
     response = client.put("/wp/status", json={"enabled": False})
     assert response.status_code == 200
     assert response.json() == {"enabled": False}
-    # The switch is hot: the running CompetitionService reads config, not a
-    # value copied during startup.
     assert state.config.wp_enabled is False
-    assert state.competition.writeups_active() is False
     assert client.get("/wp/status").json() == {"enabled": False}
     saved = (Path(state.config_dir) / "config.yaml").read_text(encoding="utf-8")
     assert "wp_enabled: false" in saved
 
     assert client.put("/wp/status", json={"enabled": True}).json() == {"enabled": True}
-    assert state.competition.writeups_active() is True
+    assert state.config.wp_enabled is True
 
 
 def test_wp_off_keeps_postprocess_writeup_jobs_pending(client):

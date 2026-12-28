@@ -20,7 +20,7 @@ pytestmark = pytest.mark.postgres
 
 @pytest.fixture
 def store():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     with db.connect() as c:
         c.execute("""INSERT INTO workflows
             (id,source,name,spec_json,spec_digest,created_at,updated_at)

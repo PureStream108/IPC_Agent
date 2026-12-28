@@ -66,6 +66,7 @@ class ProjectMeta(BaseModel):
     runtime_phase: str = "idle"
     runtime_error: str | None = None
     verdict: str | None = None
+    priority: int = 0
     created_at: str
     updated_at: str
     reason: ProjectReason | None = None
@@ -112,6 +113,7 @@ class CreateProjectRequest(BaseModel):
     hints: list[CreateHintInline] | None = None
     pentest: dict | None = None
     external_id: str | None = None
+    priority: int = 0
 
     _v = field_validator("title", "origin", "goal")(lambda cls, v: _non_empty(v))
 

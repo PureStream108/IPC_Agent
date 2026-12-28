@@ -53,24 +53,7 @@ def assert_flag_compatible(connection, project_id: str, flag: str) -> dict:
         raise ValueError("project not found")
     policy = str(project.get("completion_policy") or "verified_flag")
     if policy == "goals":
-        # Standalone Pentest projects have no platform flag judgement.  A
-        # START_MODE=pentest TSecBench challenge shares the same goal/evidence
-        # contract (the Pentest pipeline) but is ALSO scored by the platform
-        # flag verdict, so submit_flag must keep working for it.
-        platform_judged = False
-        try:
-            platform_judged = connection.execute(
-                """SELECT 1 FROM competition_challenges c
-                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                   JOIN competition_runs r ON r.id=rc.run_id
-                   WHERE c.project_id=%s AND r.status NOT IN ('finished','stopped')
-                     AND r.config_snapshot->>'dispatch_mode'='pentest' LIMIT 1""",
-                (project_id,),
-            ).fetchone() is not None
-        except Exception:
-            platform_judged = False
-        if not platform_judged:
-            raise FlagConflictError("independent pentest projects complete through evidence-backed goal proofs")
+        raise FlagConflictError("independent pentest projects complete through evidence-backed goal proofs")
     platform_flags = policy == "platform_flags"
     settled = str(project.get("status") or "") in {"solved", "completed"}
     existing_flag = str(project["flag"] or "").strip()
@@ -230,13 +213,7 @@ def submit_flag_candidate(
     ).fetchone()
     if project is None:
         raise ValueError("project not found")
-    owned_by_run = connection.execute(
-        """SELECT 1 FROM competition_challenges c
-           JOIN competition_runs r ON r.id = c.run_id
-           WHERE c.project_id = %s AND r.status NOT IN ('finished','stopped')""",
-        (project_id,),
-    ).fetchone() is not None
-    if requires_platform_verdict(project) or owned_by_run:
+    if requires_platform_verdict(project):
         return record_pending_flag(
             connection,
             project_id,

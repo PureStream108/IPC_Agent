@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.competition.service import CompetitionService
 from backend.competition.store import CompetitionStore
 from backend.core.orchestrator import Orchestrator
 from backend.core.state import AppState
@@ -37,7 +36,7 @@ from tests.support.config import write_mock_config
 
 @pytest.mark.parametrize(
     "entry_point",
-    [CompetitionService, CompetitionStore, BaseMember, Orchestrator],
+    [CompetitionStore, BaseMember, Orchestrator],
 )
 
 
@@ -170,7 +169,7 @@ def test_orchestrator_no_longer_builds_container_mcp_targets(tmp_path):
 
 @pytest.mark.postgres
 def test_postgres_pool_serves_concurrent_connections():
-    database = Database(min_size=1, max_size=8).configure()
+    database = Database(min_size=1, max_size=8).configure(skip_if_migrated=True)
 
     def query(value: int) -> int:
         with database.connect() as connection:
@@ -184,7 +183,7 @@ def test_postgres_pool_serves_concurrent_connections():
 
 @pytest.mark.postgres
 def test_storage_close_methods_are_idempotent_and_clear_local_cache():
-    database = Database().configure()
+    database = Database().configure(skip_if_migrated=True)
     memory = MemoryStore().configure()
     registry = ToolRegistry().load()
     registry._cache_results("query", ["tool"])

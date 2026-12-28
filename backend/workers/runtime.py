@@ -45,16 +45,7 @@ class WorkerRuntime:
 
     def owns_project(self, project_id: str) -> bool:
         try:
-            if self.orchestrator._category(project_id) != "pentest":
-                return False
-            with self.db.connect() as conn:
-                linked = conn.execute(
-                    "SELECT 1 FROM competition_challenges WHERE project_id=%s LIMIT 1",
-                    (project_id,),
-                ).fetchone()
-            if linked:
-                return bool(self.orchestrator._competition_pentest_dispatch(project_id))
-            return True
+            return self.orchestrator._category(project_id) == "pentest"
         except Exception:
             return False
 

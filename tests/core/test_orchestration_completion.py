@@ -19,7 +19,6 @@ from backend.core.orchestration.support import PostprocessLeaseLost
 from backend.core.orchestrator import Orchestrator
 from backend.core.postprocess_store import PostprocessJob, claim_next_job, enqueue_postprocess
 from backend.foundation import ledger
-from backend.platform.errors import PlatformError, PlatformPreflightError, PlatformRateLimitError
 from backend.projects import store as project_store
 from tests.core.support import (
     add_submission,
@@ -71,29 +70,14 @@ def test_submit_to_platform_maps_every_judge_outcome():
         "unknown", "external_id 'abc' is not a ret2shell challenge id"
     )
     assert submit(
-        _FakePlatformClient(error=PlatformPreflightError("challenge already solved")),
+        _FakePlatformClient(error=RuntimeError("challenge already solved")),
         "12",
         "flag{x}",
         "ret2shell",
     ) == ("unknown", "platform already solved externally; candidate remains unverified")
     assert submit(
-        _FakePlatformClient(error=PlatformPreflightError("no such challenge")),
-        "12",
-        "flag{x}",
-        "ret2shell",
-    ) == ("unknown", "submit preflight failed: no such challenge")
-    assert submit(
-        _FakePlatformClient(error=PlatformRateLimitError("quota exhausted")),
-        "12",
-        "flag{x}",
-        "ret2shell",
-    ) == ("unknown", "quota exhausted")
-    assert submit(
-        _FakePlatformClient(error=PlatformError("judge timeout")), "12", "flag{x}", "ret2shell"
-    ) == ("unknown", "platform submit failed: judge timeout")
-    assert submit(
         _FakePlatformClient(error=RuntimeError("socket closed")), "12", "flag{x}", "ret2shell"
-    ) == ("unknown", "RuntimeError: socket closed")
+    ) == ("unknown", "platform submit failed: socket closed")
 
 
 @pytest.mark.postgres
@@ -138,28 +122,9 @@ def test_platform_verdict_dispatch_submits_the_judging_round(state, monkeypatch)
 
 
 @pytest.mark.postgres
-def test_on_flag_found_hands_competition_projects_to_the_run(state, monkeypatch):
-    orchestrator = make_orchestrator(state)
-    project_id = create_project(state)
-    monkeypatch.setattr(orchestrator, "_competition_project", lambda _project_id: True)
-    woken = []
-    state.competition = SimpleNamespace(wake=lambda: woken.append(True))
-
-    orchestrator.on_flag_found(project_id)
-    assert woken == [True]
-    assert project_event(state, project_id, "foundation_verdict_pending") == []
-
-    state.competition = None
-    orchestrator.on_flag_found(project_id)
-    assert woken == [True]
-    assert project_id not in orchestrator._completing
-
-
-@pytest.mark.postgres
 def test_on_flag_found_releases_the_guard_when_finalization_raises(state, monkeypatch):
     orchestrator = make_orchestrator(state)
     project_id = create_project(state)
-    monkeypatch.setattr(orchestrator, "_competition_project", lambda _project_id: False)
 
     def explode(_project_id):
         raise RuntimeError("recompute exploded")
@@ -174,7 +139,6 @@ def test_on_flag_found_releases_the_guard_when_finalization_raises(state, monkey
 def test_on_flag_found_records_a_pending_verdict_and_skips_duplicates(state, monkeypatch):
     orchestrator = make_orchestrator(state)
     project_id = create_project(state)
-    monkeypatch.setattr(orchestrator, "_competition_project", lambda _project_id: False)
 
     orchestrator.on_flag_found(project_id)
     pending = project_event(state, project_id, "foundation_verdict_pending")
@@ -194,7 +158,6 @@ def test_on_flag_found_records_a_pending_verdict_and_skips_duplicates(state, mon
 def test_platform_linked_flag_found_marks_the_status_and_defers(state, monkeypatch):
     orchestrator = make_orchestrator(state)
     project_id = create_project(state, platform="ret2shell", external_id="42")
-    monkeypatch.setattr(orchestrator, "_competition_project", lambda _project_id: False)
     orchestrator.state.platform_clients = {}
 
     orchestrator.on_flag_found(project_id)
@@ -228,7 +191,6 @@ def test_supported_foundation_verdict_closes_through_the_close_out(state, monkey
         project_store.set_flag(connection, project_id, "flag{local}")
         ledger.flag_accepted(connection, project_id, candidate="flag{local}", source="member:test")
     stopped, dispatched = capture_close_out(orchestrator, monkeypatch)
-    monkeypatch.setattr(orchestrator, "_competition_project", lambda _project_id: False)
 
     orchestrator.on_flag_found(project_id)
 
@@ -632,6 +594,8 @@ def test_runtime_status_and_category_read_the_project_row(state):
         "status": "running",
         "phase": "idle",
         "error": None,
+        "priority": 0,
+        "queued": False,
     }
     assert orchestrator._category(project_id) == "web"
     assert orchestrator._category("proj_missing") == "misc"
@@ -660,5 +624,3 @@ def test_platform_observation_never_breaks_the_verdict_worker(state, monkeypatch
     orchestrator._record_platform_observation(
         project_id, submission, platform="ret2shell", status="correct", complete=True
     )
-
-

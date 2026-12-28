@@ -187,7 +187,7 @@ class Sandbox:
 
 @pytest.mark.postgres
 def test_curator_project_and_job_digest_round_trip():
-    database = Database().configure()
+    database = Database().configure(skip_if_migrated=True)
     try:
         with database.connect() as connection:
             project_id = project_store.create_project(
@@ -235,73 +235,56 @@ def test_curator_project_and_job_digest_round_trip():
 
 
 @pytest.mark.postgres
-def test_competition_project_uses_curator_scope_without_a_dedicated_seat():
-    database = Database().configure()
+def test_curator_scope_follows_project_category_and_policy():
+    database = Database().configure(skip_if_migrated=True)
     try:
         suffix = uuid.uuid4().hex[:10]
         with database.connect() as connection:
             standalone_id = project_store.create_project(
                 connection, f"standalone-{suffix}", "origin", "goal", "web"
             )
-            competition_id = project_store.create_project(
+            platform_id = project_store.create_project(
                 connection,
-                f"competition-{suffix}",
+                f"linked-{suffix}",
                 "origin",
                 "goal",
                 "web",
                 platform="tsecbench",
             )
-            connection.execute(
-                """INSERT INTO competition_challenges
-                       (id, identity_key, external_id, project_id, state)
-                   VALUES (%s, %s, %s, %s, 'discovered')""",
-                (
-                    f"ch_{suffix}",
-                    f"https://example.invalid/{suffix}",
-                    f"g-{suffix}",
-                    competition_id,
-                ),
+            pentest_id = project_store.create_project(
+                connection, f"pentest-{suffix}", "origin", "goal", "pentest"
             )
 
         assert is_curator_project(database, standalone_id) is True
         assert curator_scope(database, standalone_id) is True
-        assert is_curator_project(database, competition_id) is False
-        assert curator_scope(database, competition_id) is True
+        assert is_curator_project(database, platform_id) is False
+        assert curator_scope(database, platform_id) is False
+        assert is_curator_project(database, pentest_id) is False
+        assert curator_scope(database, pentest_id) is False
 
         config = AppConfig(member=LLMConfig(api_format="mock"))
         solver_names = {
             member.name
-            for member in Diamond(database, config, Logger())._solver_members(competition_id)
+            for member in Diamond(database, config, Logger())._solver_members(standalone_id)
         }
-        assert "sugilite" in solver_names
+        assert solver_names
+        assert "sugilite" not in solver_names
     finally:
         database.close()
 
 
 @pytest.mark.postgres
-def test_competition_curator_start_keeps_sugilite_member_role():
-    database = Database().configure()
+def test_curator_start_keeps_sugilite_member_role():
+    database = Database().configure(skip_if_migrated=True)
     try:
         suffix = uuid.uuid4().hex[:10]
         with database.connect() as connection:
             project_id = project_store.create_project(
                 connection,
-                f"competition-curator-{suffix}",
+                f"curator-{suffix}",
                 "origin",
                 "goal",
                 "web",
-                platform="tsecbench",
-            )
-            connection.execute(
-                """INSERT INTO competition_challenges
-                       (id, identity_key, external_id, project_id, state)
-                   VALUES (%s, %s, %s, %s, 'discovered')""",
-                (
-                    f"ch2_{suffix}",
-                    f"https://example.invalid/{suffix}/two",
-                    f"g2-{suffix}",
-                    project_id,
-                ),
             )
             work_id = foundation_store.ensure_work(
                 connection, project_id, "flag", "capture the flag"

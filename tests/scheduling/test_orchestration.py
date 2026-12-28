@@ -303,22 +303,22 @@ def test_orchestrator_adds_members_without_per_member_admission(state):
         orch.shutdown()
 
 
-def test_dispatch_skips_a_competition_project_without_seats(state, monkeypatch):
-    """A competition project with no live seat must not start a solver."""
+def test_dispatch_runs_foundation_work_without_competition_seats(state, monkeypatch):
+    """A CTF project is dispatched by the ordinary scheduler, seats or not."""
 
-    pid = _make_project(state, "web")
+    pid = _make_project(state, "pwn")
     orch = Orchestrator(state, max_workers=1)
+    state.orchestrator = orch
     launched: list[tuple] = []
-    try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        monkeypatch.setattr(orch, "_competition_members", lambda project_id: set())
-        monkeypatch.setattr(
-            orch, "_launch_member",
-            lambda *args, **kwargs: launched.append(args) or True,
-        )
 
-        assert orch._dispatch_project(pid) == 0
-        assert launched == []
+    def capture_launch(project_id, member_name, work_id, category, is_initial):
+        launched.append((project_id, member_name, str(work_id), category, is_initial))
+        return True
+
+    monkeypatch.setattr(orch, "_launch_member", capture_launch)
+    try:
+        assert orch._dispatch_project(pid) == 1
+        assert launched and launched[0][0] == pid
     finally:
         orch.shutdown()
 
@@ -550,38 +550,6 @@ def test_run_member_closes_member_resources_when_the_task_finishes(state):
     assert stopped == [True]
 
 
-def test_legacy_block_logging_is_rate_limited(state):
-    """A hot legacy-block loop collapses to one line per backoff window.
-
-    While a competition owns a project every legacy dispatch attempt is
-    rejected; logging each one produced thousands of identical lines.  The
-    first attempt logs, subsequent ones inside the window are suppressed, and
-    the suppressed attempts surface as a running ``attempts`` count.
-    """
-
-    pid = _make_project(state, "web")
-    orch = Orchestrator(state, max_workers=1)
-    try:
-        for _ in range(50):
-            orch._log_legacy_block(pid, "jade", "intent-1")
-        entries = [
-            entry for entry in state.logger.read_log("project", pid, None)
-            if entry["event"] == "legacy_member_blocked_by_competition"
-        ]
-        assert len(entries) == 1
-        assert entries[0]["attempts"] == 1
-        assert entries[0]["member"] == "jade"
-
-        orch._log_legacy_block(pid, "topaz", "intent-2")
-        entries = [
-            entry for entry in state.logger.read_log("project", pid, None)
-            if entry["event"] == "legacy_member_blocked_by_competition"
-        ]
-        assert len(entries) == 2
-    finally:
-        orch.shutdown()
-
-
 def test_engine_lease_conflict_logging_is_rate_limited(state):
     """A stop-window engine-lease race collapses to one line per project.
 
@@ -642,26 +610,16 @@ def test_engine_claim_conflict_is_reported_through_the_claim_path(state, monkeyp
         orch.shutdown()
 
 
-def test_engine_context_uses_the_competition_owner_for_a_linked_project(state, monkeypatch):
+def test_engine_context_is_always_solo_for_the_local_owner(state):
     pid = _make_project(state)
     orch = Orchestrator(state, max_workers=1)
     try:
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: False)
         assert orch._engine_context(pid) == ("solo", orch._engine_owner)
-
-        monkeypatch.setattr(orch, "_competition_project", lambda project_id: True)
-        state.competition_engine_owner = None
-        assert orch._engine_context(pid) is None
-        assert orch._claim_project_engine_lease(pid) is False
-
-        state.competition_engine_owner = "coordinator:fixture"
-        assert orch._engine_context(pid) == ("competition", "coordinator:fixture")
         assert orch._claim_project_engine_lease(pid) is True
         kind, owner, epoch = orch._engine_leases[pid]
-        assert (kind, owner) == ("competition", "coordinator:fixture")
+        assert (kind, owner) == ("solo", orch._engine_owner)
         assert epoch >= 1
     finally:
-        state.competition_engine_owner = None
         orch.shutdown()
 
 

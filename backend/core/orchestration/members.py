@@ -152,133 +152,6 @@ class MemberCoordinationMixin:
                 return m
         return None
 
-    def _competition_project(self, project_id: str) -> bool:
-        try:
-            with self.state.db.connect() as connection:
-                return bool(connection.execute(
-                    """SELECT 1 FROM competition_challenges c
-                       JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                       JOIN competition_runs r ON r.id=rc.run_id
-                       WHERE c.project_id=%s AND r.status NOT IN ('finished','stopped')
-                       LIMIT 1""",
-                    (project_id,),
-                ).fetchone())
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_project', exc_info=True)
-            return False
-
-    def _competition_running(self, project_id: str) -> bool:
-        with self.state.db.connect() as connection:
-            return bool(connection.execute(
-                """SELECT 1 FROM competition_challenges c
-                   JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                   JOIN competition_runs r ON r.id=rc.run_id
-                   WHERE c.project_id=%s AND r.status='running' LIMIT 1""",
-                (project_id,),
-            ).fetchone())
-
-    def _competition_pentest_dispatch(self, project_id: str) -> bool:
-        """True when this competition project was started in Pentest dispatch mode."""
-        try:
-            with self.state.db.connect() as connection:
-                row = connection.execute(
-                    """SELECT r.config_snapshot->>'dispatch_mode' AS dispatch_mode
-                       FROM competition_challenges c
-                       JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                       JOIN competition_runs r ON r.id=rc.run_id
-                       WHERE c.project_id=%s AND r.status NOT IN ('finished','stopped') LIMIT 1""",
-                    (project_id,),
-                ).fetchone()
-            return bool(row and str(row["dispatch_mode"] or "") == "pentest")
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_pentest_dispatch', exc_info=True)
-            return False
-
-    def _competition_pentest_dispatch_projects(self, project_ids) -> set[str]:
-        """Subset of active competition projects dispatched by START_MODE=pentest."""
-        ids = sorted({str(pid) for pid in project_ids if pid})
-        if not ids:
-            return set()
-        try:
-            with self.state.db.connect() as connection:
-                rows = connection.execute(
-                    """SELECT DISTINCT c.project_id
-                       FROM competition_challenges c
-                       JOIN competition_run_challenges rc ON rc.challenge_id=c.id
-                       JOIN competition_runs r ON r.id=rc.run_id
-                       WHERE c.project_id = ANY(%s)
-                         AND r.status NOT IN ('finished','stopped')
-                         AND r.config_snapshot->>'dispatch_mode' = 'pentest'""",
-                    (ids,),
-                ).fetchall()
-            return {row["project_id"] for row in rows}
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_pentest_dispatch_projects', exc_info=True)
-            return set()
-
-    def _competition_members(self, project_id: str) -> set[str] | None:
-        """Return durable seats for a competition project, if one exists.
-
-        START_MODE=pentest competition projects deliberately have no
-        competition seat: they share the Pentest/Diamond worker pool
-        (max_members_per_project). Return None, which every seat filter
-        already treats as "no seat restriction".
-        """
-        if self._competition_pentest_dispatch(project_id):
-            return None
-        try:
-            with self.state.db.connect() as connection:
-                rows = connection.execute(
-                    """SELECT DISTINCT a.member
-                       FROM competition_assignments a
-                       JOIN competition_challenges c ON c.id=a.challenge_id
-                       JOIN competition_runs r ON r.id=a.run_id
-                       WHERE c.project_id=%s AND a.role<>'wp'
-                         AND a.released_at IS NULL
-                         AND r.status NOT IN ('finished','stopped')""",
-                    (project_id,),
-                ).fetchall()
-            return {row["member"] for row in rows}
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_members', exc_info=True)
-            return None
-
-    def _competition_preferred_member(self, project_id: str) -> str | None:
-        """Use a persisted competition seat when bootstrapping a project."""
-        try:
-            with self.state.db.connect() as connection:
-                row = connection.execute(
-                    """SELECT a.member FROM competition_assignments a
-                       JOIN competition_challenges c ON c.id=a.challenge_id
-                       JOIN competition_runs r ON r.id=a.run_id
-                       WHERE c.project_id=%s AND a.role<>'wp'
-                         AND a.released_at IS NULL
-                         AND r.status IN ('running','paused','draining')
-                       ORDER BY a.position,a.id LIMIT 1""",
-                    (project_id,),
-                ).fetchone()
-            return row["member"] if row else None
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_preferred_member', exc_info=True)
-            return None
-
-    def _competition_assignment(self, project_id: str, member_name: str) -> dict | None:
-        """Load the active durable assignment for a Member/project pair."""
-        try:
-            with self.state.db.connect() as connection:
-                return connection.execute(
-                    """SELECT a.*,c.instance_generation,c.metadata AS challenge_metadata FROM competition_assignments a
-                       JOIN competition_challenges c ON c.id=a.challenge_id
-                       JOIN competition_runs r ON r.id=a.run_id
-                       WHERE c.project_id=%s AND a.member=%s AND a.role<>'wp'
-                         AND a.released_at IS NULL AND r.status='running'
-                       ORDER BY a.position,a.id LIMIT 1""",
-                    (project_id, member_name),
-                ).fetchone()
-        except Exception:
-            _recovery_logger.debug('Error handled in _competition_assignment', exc_info=True)
-            return None
-
     def _global_active_members_locked(self) -> set[str]:
         return {
             name for project_members in self._members.values()
@@ -326,37 +199,6 @@ class MemberCoordinationMixin:
             **fields,
         )
 
-    def _log_legacy_block(self, project_id: str, member_name: str, intent_id: str) -> None:
-        """Rate-limit the ``legacy_member_blocked_by_competition`` event.
-
-        While a competition owns a project, every legacy dispatch attempt for a
-        non-seated Member is rejected here.  That is expected steady state, but
-        logging it on each attempt produced thousands of identical lines (one
-        project emitted one per second).  Emit the first occurrence per
-        (project, member, intent), then back off exponentially (1, 2, 4, ...
-        seconds, capped at 300) and fold the suppressed attempts into an
-        ``attempts`` count on the next line that does fire.
-        """
-        key = (project_id, member_name, intent_id or "")
-        count = self._legacy_block_counts.get(key, 0) + 1
-        self._legacy_block_counts[key] = count
-        now = monotonic()
-        due = self._legacy_block_next_log.get(key)
-        if due is not None and now < due:
-            return
-        emitted = self._legacy_block_emitted_counts.get(key, 0)
-        delay = min(2.0 ** emitted, 300.0)
-        self._legacy_block_next_log[key] = now + delay
-        self._legacy_block_emitted_counts[key] = emitted + 1
-        self.state.logger.project(
-            "legacy_member_blocked_by_competition",
-            project_id,
-            member=member_name,
-            intent=intent_id,
-            attempts=count,
-            next_log_in_seconds=round(delay, 1),
-        )
-
     def _launch_refusal_reason(self, project_id: str, member_name: str) -> str:
         """Name the fence that refused a Member launch.
 
@@ -365,13 +207,6 @@ class MemberCoordinationMixin:
         the wrong configuration: a seat conflict looked like missing config.
         """
 
-        if self._competition_project(project_id):
-            seats = self._competition_members(project_id)
-            if seats is not None and member_name not in seats:
-                return (
-                    f"seat conflict: {member_name} holds no active seat on this "
-                    "challenge; refusing to start an unseated Member"
-                )
         if self._member_config(member_name) is None:
             return f"configured member is unavailable: {member_name}"
         with self._lock:
@@ -385,21 +220,6 @@ class MemberCoordinationMixin:
         return f"member launch was refused: {member_name}"
 
     def _effective_member_category(self, project_id: str, category: str) -> str:
-        """Competition challenges use a regular CTF toolset, never Pentest mode.
-
-        A platform may label a challenge ``pentest`` (TSecBench bctf2026-09 did).
-        Inside a CompetitionRun the only judgement is the platform FLAG
-        verdict, so the Member must not receive the Pentest board actions
-        (pentest_register_asset/pentest_record_evidence/...): those actions
-        cannot advance a verified-flag challenge and only burn turns.  Treat
-        them as the generic web+pwn CTF toolset instead.
-        """
-        if (
-            category == "pentest"
-            and self._competition_project(project_id)
-            and self._competition_members(project_id) is not None
-        ):
-            return "web+pwn"
         return category
 
     def _launch_member(
@@ -412,13 +232,7 @@ class MemberCoordinationMixin:
         if self._stop.is_set():
             return False
         if member_name == SUGILITE and is_curator_project(self.state.db, project_id):
-            self._log_legacy_block(project_id, member_name, intent_id)
             return False
-        if self._competition_project(project_id):
-            seats = self._competition_members(project_id)
-            if seats is not None and member_name not in seats:
-                self._log_legacy_block(project_id, member_name, intent_id)
-                return False
         cfg = self._member_config(member_name)
         if cfg is None:
             return False
@@ -468,19 +282,6 @@ class MemberCoordinationMixin:
         member = None
         try:
             sandbox = self.resources.sandbox_for(project_id, member_name)
-            competition_assignment = (
-                self._competition_assignment(project_id, member_name)
-                if (not worker_mode and self._competition_project(project_id)) else None
-            )
-            competition_store = None
-            competition_service = getattr(self.state, "competition", None)
-            job_store = None
-            if competition_assignment is not None:
-                from backend.agent.jobs import AgentJobStore
-                from backend.competition.store import CompetitionStore
-
-                competition_store = CompetitionStore(self.state.db)
-                job_store = AgentJobStore(self.state.db)
             runtime = getattr(self, "worker_runtime", None)
             deps = MemberDeps(
                 db=self.state.db,
@@ -495,23 +296,7 @@ class MemberCoordinationMixin:
                 on_flag=self.on_flag_found,
                 lease_owner=lease_owner,
                 lease_token=lease_token,
-                competition_store=competition_store,
-                competition_assignment=competition_assignment,
-                competition_native=competition_assignment is not None,
-                competition_recon_endpoint=(
-                    competition_service.recon_endpoint
-                    if competition_service is not None else None
-                ),
-                competition_recon_replay=(
-                    competition_store.replay_messages
-                    if competition_store is not None else None
-                ),
-                competition_recon_advance=(
-                    competition_store.advance_message_cursor
-                    if competition_store is not None else None
-                ),
                 runtime=self.state.config.runtime,
-                job_store=job_store,
                 skills=self.state.skills,
                 pentest_intent=None,
                 worker_service=runtime.service if worker_mode and runtime is not None else None,
@@ -612,14 +397,6 @@ class MemberCoordinationMixin:
 
     def _run_member(self, project_id, member, intent_id, category, is_initial):
         try:
-            seat = getattr(member.deps, "competition_assignment", None)
-            if seat is not None:
-                member.deps.competition_store.append_run_event(
-                    seat["run_id"], "member.started",
-                    {"assignment_id": seat["id"], "challenge_id": seat["challenge_id"],
-                     "session_id": seat["session_id"], "member": member.name,
-                     "intent_id": intent_id, "epoch": seat["epoch"]},
-                )
             return asyncio.run(
                 member.solve_async(project_id, intent_id, category, is_initial=is_initial)
             )
@@ -630,7 +407,9 @@ class MemberCoordinationMixin:
             with suppress(Exception):
                 member.stop()
             with self._lock:
-                self._members.get(project_id, {}).pop(member.name, None)
+                # 只清理当前线程对应的实例，避免误删仍存活的同名成员登记
+                if self._members.get(project_id, {}).get(member.name) is member:
+                    self._members[project_id].pop(member.name, None)
 
     def _run_worker_turn(self, project_id, member, intent_id, category, is_initial, worker):
         runtime = getattr(self, "worker_runtime", None)

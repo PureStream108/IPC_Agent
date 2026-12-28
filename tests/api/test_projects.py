@@ -102,32 +102,31 @@ def test_start_returns_before_slow_sandbox_bootstrap(client, monkeypatch):
     orchestrator = client.app.state.ipc.orchestrator
     monkeypatch.setattr(orchestrator.projects, "start_challenge_env", slow_start)
     started_at = time.monotonic()
-    response = client.post(f"/projects/{pid}/start")
-    elapsed = time.monotonic() - started_at
+    try:
+        response = client.post(f"/projects/{pid}/start")
+        elapsed = time.monotonic() - started_at
+        assert response.status_code == 200
+        # The bootstrap blocks for 15 s: returning inside a few seconds proves
+        # the endpoint queued work instead of waiting for the sandbox.
+        assert elapsed < 5
+        assert bootstrap_started.wait(5), "the queued project never reached the sandbox bootstrap"
+        assert not release.is_set()
+        body = response.json()
+        assert body["project_id"] == pid
+        assert body["status"] in {"created", "running"}
+        assert body["phase"] != "ready"
+        assert "run_id" not in body
+        detail = client.get(f"/projects/{pid}").json()
+        assert detail["ownership"]["ownership"] == "standalone"
+        assert detail["ownership"]["run_id"] == ""
 
-    assert response.status_code == 200
-    # The bootstrap blocks for 15 s: returning inside a few seconds proves the
-    # endpoint queued the run instead of waiting for the sandbox to come up.
-    assert elapsed < 5
-    assert bootstrap_started.wait(5), "the queued run never reached the sandbox bootstrap"
-    assert not release.is_set()
-    body = response.json()
-    assert body["phase"] == "queued"
-    assert body["run_id"]
-    assert body["status"] in {"preflight", "importing", "running"}
-
-    # The one-challenge local run now owns the project, so the legacy
-    # per-project stop is refused with an actionable run control instead of
-    # silently ending a competition.
-    detail = client.get(f"/projects/{pid}").json()
-    assert detail["ownership"]["ownership"] == "competition"
-    assert detail["ownership"]["run_id"] == body["run_id"]
-
-    stopped = client.post(f"/projects/{pid}/stop")
-    release.set()
-    assert stopped.status_code == 409
-    assert stopped.json()["detail"]["run_id"] == body["run_id"]
-    assert stopped.json()["detail"]["control"].endswith("/stop")
+        stopped = client.post(f"/projects/{pid}/stop")
+        assert stopped.status_code == 200
+        assert stopped.json()["status"] == "stopped"
+        assert stopped.json()["phase"] == "stopped"
+    finally:
+        release.set()
+    assert client.get(f"/projects/{pid}").json()["project"]["status"] == "stopped"
 
 
 def test_removed_blackboard_endpoints_are_gone(client):
@@ -460,7 +459,7 @@ def test_exports_survive_a_fresh_app_state_and_share_one_log_suffix(
 
     def make_snapshot(root: Path, content: str) -> tuple[dict, dict]:
         config_dir = write_mock_config(root / "config")
-        app = create_app(root=root)
+        app = create_app(root=root, config_dir=config_dir)
         with TestClient(app) as current:
             setup_test_auth(current)
             current.app.state.ipc.config_dir = config_dir
@@ -795,16 +794,19 @@ def test_log_archive_manifest_rejects_unsafe_filenames(client):
     assert client.get("/logs/archive:arch-unsafe").status_code == 404
 
 
-def test_run_owned_flag_submission_is_queued_for_the_run(client):
+def test_platform_linked_flag_submission_waits_for_verdict(client):
     from backend.core.ipc import submit_flag_candidate
 
     state = client.app.state.ipc
     pid = client.post(
         "/projects",
-        json={"title": "Run owned", "origin": "o", "goal": "g", "category": "web"},
+        json={"title": "Platform linked", "origin": "o", "goal": "g", "category": "web"},
     ).json()["project"]["id"]
-    started = client.post(f"/projects/{pid}/start").json()
-    assert started["run_id"]
+    with state.db.connect() as conn:
+        conn.execute(
+            "UPDATE projects SET platform = %s, external_id = %s WHERE id = %s",
+            ("ctf", "ext-verdict", pid),
+        )
 
     with state.db.connect() as conn:
         result = submit_flag_candidate(conn, pid, "flag{local}", source="test")

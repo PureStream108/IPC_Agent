@@ -16,18 +16,7 @@ class OrchestrationLeasesMixin:
     """
 
     def _engine_context(self, project_id: str) -> tuple[str, str] | None:
-        """Select the scheduler identity that may own a Project.
-
-        Competition projects are executed by the legacy Member runtime for
-        compatibility, but the competition coordinator remains the scheduler
-        owner.  Reusing its owner token lets both components renew one fence
-        without allowing a standalone legacy start to steal it.
-        """
-        if self._competition_project(project_id):
-            owner = getattr(self.state, "competition_engine_owner", None)
-            if not owner:
-                return None
-            return "competition", str(owner)
+        """Select the scheduler identity that may own a Project."""
         return "solo", self._engine_owner
 
     def _claim_project_engine_lease(self, project_id: str) -> bool:
@@ -140,4 +129,3 @@ class OrchestrationLeasesMixin:
                 "WHERE project_id = %s AND status = 'claimed' AND lease_owner LIKE %s",
                 (project_id, owner_prefix),
             )
-
