@@ -8,6 +8,7 @@ storms are throttled. Database-backed cases use a real AppState and PostgreSQL.
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -706,6 +707,108 @@ def test_ensure_project_lease_releases_the_engine_lease_when_the_task_lease_is_t
         assert pid not in orch._engine_leases
     finally:
         orch.shutdown()
+
+
+def test_heartbeat_renews_a_stopped_project_while_its_startup_is_pending(state):
+    pid = _make_project(state)
+    with state.db.connect() as conn:
+        project_store.set_status(conn, pid, "stopped")
+    orch = Orchestrator(state, max_workers=1)
+    try:
+        assert orch._ensure_project_lease(pid) is True
+        with orch._lock:
+            token = orch._project_leases[pid]
+            orch._startup_project_ids.add(pid)
+
+        orch._heartbeat_project_leases()
+
+        with orch._lock:
+            assert orch._project_leases.get(pid) == token
+        with state.db.connect() as conn:
+            row = conn.execute(
+                "SELECT lease_owner, lease_token FROM projects WHERE id=%s", (pid,)
+            ).fetchone()
+        assert row["lease_owner"] == state.instance_id
+        assert row["lease_token"] == token
+
+        with orch._lock:
+            orch._startup_project_ids.discard(pid)
+        orch._heartbeat_project_leases()
+        with orch._lock:
+            assert pid not in orch._project_leases
+        with state.db.connect() as conn:
+            row = conn.execute(
+                "SELECT lease_owner, lease_token FROM projects WHERE id=%s", (pid,)
+            ).fetchone()
+        assert row["lease_owner"] is None
+        assert row["lease_token"] is None
+    finally:
+        orch.shutdown()
+
+
+def test_release_project_lease_serializes_with_a_concurrent_claim(state, monkeypatch):
+    from backend.core.orchestration import leases as leases_module
+
+    pid = _make_project(state)
+    with state.db.connect() as conn:
+        project_store.set_status(conn, pid, "stopped")
+    orch = Orchestrator(state, max_workers=1)
+    entered = threading.Event()
+    allow = threading.Event()
+    errors: list[BaseException] = []
+    results: list[bool] = []
+    release_thread = None
+    claim_thread = None
+    original_release = project_store.release_project_lease
+
+    def blocking_release(connection, project_id, owner, token):
+        entered.set()
+        assert allow.wait(5)
+        return original_release(connection, project_id, owner, token)
+
+    monkeypatch.setattr(
+        leases_module.project_store, "release_project_lease", blocking_release
+    )
+    try:
+        assert orch._ensure_project_lease(pid) is True
+
+        def release():
+            try:
+                orch._release_project_lease(pid)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def claim():
+            try:
+                results.append(orch._ensure_project_lease(pid))
+            except BaseException as exc:
+                errors.append(exc)
+
+        release_thread = threading.Thread(target=release)
+        release_thread.start()
+        assert entered.wait(5)
+        claim_thread = threading.Thread(target=claim)
+        claim_thread.start()
+        time.sleep(0.1)
+        assert claim_thread.is_alive()
+        assert results == []
+        allow.set()
+        release_thread.join(5)
+        claim_thread.join(5)
+        assert not release_thread.is_alive()
+        assert not claim_thread.is_alive()
+        assert errors == []
+        assert results == [True]
+        with orch._lock:
+            assert pid in orch._project_leases
+    finally:
+        allow.set()
+        if release_thread is not None:
+            release_thread.join(5)
+        if claim_thread is not None:
+            claim_thread.join(5)
+        orch.shutdown()
+
 
 def test_assign_initial_is_gone():
     """The code-level bootstrap hand-off was removed, not renamed at the call site."""

@@ -89,6 +89,7 @@ class Orchestrator(
         self._engine_leases: dict[str, tuple[str, str, int]] = {}
         self._engine_owner = f"{state.instance_id}:solo"
         self._lock = threading.Lock()
+        self._lease_lock = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._loop_thread: threading.Thread | None = None
