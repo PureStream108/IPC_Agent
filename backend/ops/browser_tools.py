@@ -4,7 +4,6 @@ import logging
 from typing import Any
 
 from backend.browser.service import (
-    DEFAULT_SCROLL_AMOUNT,
     MAX_FILL_VALUE_CHARS,
     MAX_READ_CHARS,
     MAX_SCROLL_AMOUNT,

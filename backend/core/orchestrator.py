@@ -7,8 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from psycopg.errors import UndefinedColumn, UndefinedTable
-
 from backend.projects import store as project_store
 from backend.core.curator import SugiliteCurator
 from backend.core.diamond import Diamond

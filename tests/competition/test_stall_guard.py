@@ -1,9 +1,6 @@
 """Stall guard: empty turns, hang streaks and direction nudges."""
 from __future__ import annotations
 
-from types import SimpleNamespace
-
-from backend.agent.watchdog import Verdict
 from backend.competition.plans import progress_metadata
 from backend.competition.stall_guard import (
     is_empty_turn,

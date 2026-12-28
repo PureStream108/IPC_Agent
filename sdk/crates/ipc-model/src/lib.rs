@@ -254,9 +254,9 @@ pub fn encode_messages(protocol: Protocol, messages: &[Message]) -> Result<Vec<V
                     // merge parallel tool results into one user message
                     if let Some(last) = out.last_mut() {
                         let is_tool_results = last["role"] == "user"
-                            && last["content"]
-                                .as_array()
-                                .is_some_and(|blocks| blocks.iter().all(|b| b["type"] == "tool_result"));
+                            && last["content"].as_array().is_some_and(|blocks| {
+                                blocks.iter().all(|b| b["type"] == "tool_result")
+                            });
                         if is_tool_results {
                             if let Some(blocks) = last["content"].as_array_mut() {
                                 blocks.push(block);

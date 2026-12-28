@@ -384,7 +384,7 @@ class ProjectDispatchMixin:
             self._remove_queued_project(project_id)
             try:
                 self._submit_queued_startup(project_id, status)
-            except Exception as exc:
+            except Exception:
                 _recovery_logger.debug("queued startup rejected", exc_info=True)
                 return
 

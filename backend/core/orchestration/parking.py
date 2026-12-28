@@ -10,9 +10,6 @@ from time import monotonic
 from typing import Any
 
 from backend.foundation import store as foundation_store
-from backend.core.orchestration.support import (
-    _recovery_logger,
-)
 
 
 def _coerce_timestamp(value: Any) -> datetime | None:

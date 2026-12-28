@@ -10,7 +10,6 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from backend.projects import store as project_store
 from backend.core.config import LLMConfig
 from backend.mcp.mcp_client import MCPClient
 from backend.members.adapters import (
