@@ -1494,6 +1494,8 @@ class ClaudeAdapter(BaseAdapter):
             request_body["temperature"] = temperature
         if system_prompt:
             request_body["system"] = system_prompt
+        if self.config.reasoning_effort not in {"auto", "none", "minimal"}:
+            request_body["output_config"] = {"effort": self.config.reasoning_effort}
         resp = _post_with_retries(
             self._endpoint(),
             headers=self._headers(),

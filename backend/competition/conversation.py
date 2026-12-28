@@ -215,6 +215,8 @@ class ConversationAdapter:
             endpoint = _anthropic_endpoint(config.base_url)
             body.update(system=system, messages=messages, max_tokens=self.max_output_tokens,
                         tools=[{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]} for t in tools])
+            if config.reasoning_effort not in {"auto", "none", "minimal"}:
+                body["output_config"] = {"effort": config.reasoning_effort}
         elif self.surface == "responses":
             endpoint = _openai_endpoint(config.base_url, "responses")
             body.update(input=messages, instructions=system, store=False,

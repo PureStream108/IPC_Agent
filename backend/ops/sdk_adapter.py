@@ -88,7 +88,7 @@ class SdkConversationAdapter(ConversationAdapter):
             getattr(self, "_provider_session", "") or "ipc-session",
         )
         _effort = getattr(self.config, "reasoning_effort", None)
-        if _effort not in {"low", "medium", "high", "max"}:
+        if _effort not in {"low", "medium", "high", "xhigh", "max"}:
             _effort = None
         if "reasoning_effort" in getattr(ModelConfig, "__dataclass_fields__", {}):
             config = ModelConfig(protocol, self.config.model, endpoint, self.config.api_key, _effort)
