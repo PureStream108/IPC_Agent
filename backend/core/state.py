@@ -20,7 +20,6 @@ from backend.mcp.mcp_client import MCPRegistry
 from backend.memory.memory_mcp import build_memory_mcp
 from backend.memory.memory_seed import seed_builtin_memories
 from backend.memory.memory_store import MemoryStore
-from backend.platform.presets import deployment_presets
 from backend.sandbox.container_pool import ContainerPool
 from backend.sandbox.network_manager import NetworkManager
 from backend.sandbox.resource_limiter import TaskSlotLimiter
@@ -121,15 +120,7 @@ class AppState:
         self.mcps.register(build_skills_mcp(self.skills))
         self.mcps.register(build_memory_mcp(self.memory, catalog=self.catalog))
         self.mcps.register(build_tool_search_mcp(self.registry))
-        # Deployment-level platform clients back the Member MCPs and the legacy
-        # /api/platform import path.  They are optional: a competition that is
-        # configured through an IPC workflow owns its own authenticated adapter,
-        # and Members receive target addresses from the CompetitionRun.
         self.platform_clients: dict[str, Any] = {}
-        for deployment in deployment_presets():
-            self.platform_clients[deployment["platform"]] = deployment["client"]
-            if deployment.get("mcp") is not None:
-                self.mcps.register(deployment["mcp"])
 
         self.orchestrator = None
 
