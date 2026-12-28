@@ -34,46 +34,15 @@ function ipcProjects() {
         return order[this.projectStatusGroup(status)] ?? 3;
       },
       projectStatusGroupCount(key){
-        return this.competitionProjects().filter(project=>this.projectStatusGroup(project.status)===key).length;
+        return this.workspaceProjects().filter(project=>this.projectStatusGroup(project.status)===key).length;
       },
       toggleProjectStatusFilter(key){
         this.projectStatusFilter=this.projectStatusFilter.includes(key)
           ? this.projectStatusFilter.filter(item=>item!==key)
           : [...this.projectStatusFilter,key];
       },
-      async loadCompetitions(){
-        try{
-          const data=await this.api("GET","/projects/competitions");
-          this.competitions=data.competitions||[];
-        }catch(error){ this.competitions=[]; }
-        if(this.competitionFilterId && !this.competitions.some(item=>item.id===this.competitionFilterId)){
-          this.competitionFilterId="";
-        }
-      },
-      selectCompetitionFilter(id){
-        this.competitionFilterId=this.competitionFilterId===id ? "" : id;
-        this.competitionFilterOpen=false;
-      },
-      clearCompetitionFilter(){ this.competitionFilterId=""; this.competitionFilterOpen=false; },
-      competitionProjects(){
-        if(!this.competitionFilterId) return this.workspaceProjects();
-        const group=this.competitions.find(item=>item.id===this.competitionFilterId);
-        const ids=new Set(group?.project_ids||[]);
-        return this.workspaceProjects().filter(project=>ids.has(project.id));
-      },
-      competitionProjectCount(item){
-        const ids=new Set(item?.project_ids||[]);
-        return this.workspaceProjects().filter(project=>ids.has(project.id)).length;
-      },
-      visibleCompetitions(){
-        return this.competitions.filter(item=>this.competitionProjectCount(item)>0);
-      },
-      competitionFilterLabel(){
-        const group=this.competitions.find(item=>item.id===this.competitionFilterId);
-        return group?.label || "";
-      },
       filteredProjects(){
-        const base=this.competitionProjects();
+        const base=this.workspaceProjects();
         if(!this.projectStatusFilter.length) return base;
         return base.filter(project=>
           this.projectStatusFilter.includes(this.projectStatusGroup(project.status)));
@@ -191,49 +160,12 @@ function ipcProjects() {
       async resumeSolve(){ const r=await this.api("POST","/projects/"+this.selectedId+"/resume"); this.flash("IPC queued: "+(r.phase||r.status)); await this.loadProject(this.selectedId); this.renderGraph(); },
       async stopSolve(){ await this.api("POST","/projects/"+this.selectedId+"/stop"); await this.loadProject(this.selectedId); },
       async stopAll(){
-        await this.loadRuns();
-        const run=this.activeRun();
-        if(this.workspaceMode!=="pentest" && run){
-          if(!confirm("Stop run "+run.id+"? Assignments are released and instances are stopped.")) return;
-          await this.api("POST","/api/runs/"+encodeURIComponent(run.id)+"/stop",{revision:run.revision});
-          await Promise.all([this.loadProjects(),this.loadRuns()]);
-          return;
-        }
         const active = this.workspaceProjects().filter(p=>!["solved","completed","stopped","timeout","infra_error","failed"].includes(p.status));
+        if(!active.length) return;
+        if(!confirm("Stop active projects in this workspace?")) return;
         for(const project of active) await this.api("POST","/projects/"+project.id+"/stop");
         await this.loadProjects();
       },
-      async loadRuns(){
-        try{ const data=await this.api("GET","/api/runs?limit=50"); this.runs=data.runs||[]; }
-        catch(error){ this.runs=[]; }
-      },
-      async openRuns(){
-        this.showRuns=true;
-        await this.loadRuns();
-        if(!this.runs.some(item=>item.id===this.selectedRunId)) this.selectedRunId=this.runs[0]?.id||null;
-        if(this.selectedRunId) await this.selectRun(this.selectedRunId);
-        else this.runSnapshot=null;
-      },
-      async selectRun(runId){
-        if(!runId) return;
-        this.selectedRunId=runId;
-        try{ this.runSnapshot=await this.api("GET","/api/runs/"+encodeURIComponent(runId)); }
-        catch(error){ this.runSnapshot=null; }
-      },
-      async runControl(action){
-        const run=this.runSnapshot?.run; if(!run||this.runControlBusy) return;
-        if(action==="stop" && !confirm("Stop run "+run.id+"? Assignments are released and instances are stopped.")) return;
-        this.runControlBusy=true;
-        try{
-          await this.api("POST","/api/runs/"+encodeURIComponent(run.id)+"/"+action,{revision:run.revision});
-          await this.loadRuns();
-          await this.selectRun(run.id);
-          await Promise.all([this.loadProjects(),this.loadCompetitions()]);
-        }catch(error){}
-        finally{ this.runControlBusy=false; }
-      },
-      runStatusClass(status){ return {running:"bg-teal-50 text-teal-700",paused:"bg-amber-50 text-amber-700",blocked:"bg-rose-50 text-rose-700",stopped:"bg-slate-100 text-slate-600",finished:"bg-emerald-50 text-emerald-700",draining:"bg-sky-50 text-sky-700"}[status]||"bg-slate-100 text-slate-600"; },
-      activeRun(){ return this.runs.find(item=>!["finished","stopped"].includes(item.status))||null; },
       async deleteProject(){
         if(!this.projectReady() || this.deletingId) return;
         const id=this.selectedId, name=this.current.project.title;
@@ -244,7 +176,7 @@ function ipcProjects() {
           if(result?.cleanup_pending) this.flash('Project deleted. File cleanup pending.');
           if(this.selectedId===id) this.resetSelection(null);
           this.hintDrafts.delete(id);
-          await Promise.all([this.loadProjects(),this.loadCompetitions()]);
+          await this.loadProjects();
         }finally{ this.deletingId=null; }
       },
   };

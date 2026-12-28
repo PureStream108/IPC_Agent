@@ -52,18 +52,12 @@ function ipcApp() {
       _removedMembers: [],
       memoryTab: "catalog", catalogTree: [], catalogOpen: {}, selectedCatalog: null,
       globalLogs: [], selectedLogProjectId: null, globalLogKind: "project_log", completedWPs: [], selectedCompletedWPId: null,
-      globalLogEntries: [], globalLogLoading: false, globalLogToken: 0, logCompetitionFilterId: "", _ticking: false, _loadingLog: false,
+      globalLogEntries: [], globalLogLoading: false, globalLogToken: 0, _ticking: false, _loadingLog: false,
       opsBusy: false, opsStreaming: false, opsInterrupting: false, opsUploading: false, opsCompacting: false, opsRunId: null, opsNextCalls: [], opsSessions: [], opsSessionId: null, opsMessages: [], opsInput: "", opsAttachments: [], opsAtBottom: true,
       opsAnswer: "", opsReasoning: "", opsReasoningOpen: false, opsToolNames: [], opsToolsOpen: false,
       opsError: "", opsRetryMessage: null, opsRunStartedAt: 0, projectPhaseErrorOpen: false,
-      opsWorkflows: [], opsWorkflowId: null, workflowTokens: {}, workflowTemplates: [],
-      opsConfirmInput: "", opsResult: null,
-      opsWorkflowBusy: false, opsConfirmError: "",
-      opsStartBusy: false, opsStartError: "",
       projectStatusFilter: [], projectFilterOpen: false,
-      competitions: [], competitionFilterId: "", competitionFilterOpen: false,
-      runs: [], showRuns: false, selectedRunId: null, runSnapshot: null, runsLoading: false, runControlBusy: false,
-      competitionRun: null, wpEnabled: true,
+      wpEnabled: true,
       nowMs: Date.now(), selectedNode: null, cy: null, _poll: null, _clock: null,
       edgeFlowEnabled: true, ctfReducedMotion: false, ctfInspectorOpen: false, _flowFrame: null, _lastFlowAt: 0,
 
@@ -89,10 +83,10 @@ function ipcApp() {
           const config=await this.api("GET","/config");
           if(epoch!==this._startEpoch) return;
           this.cfg=config; this.applyStartMode(config);
-          await Promise.all([this.loadProjects(), this.loadCompetitions()]);
+          await this.loadProjects();
           if(epoch!==this._startEpoch) return;
           await Promise.allSettled([
-            this.loadRuns(),this.loadBroadcasts(),
+            this.loadBroadcasts(),
             this.api("GET","/logs/status").then(s=>{ this.logEnabled=s.enabled; }),
             this.api("GET","/wp/status").then(s=>{ this.wpEnabled=!!s.enabled; }),
           ]);
@@ -196,7 +190,9 @@ function ipcApp() {
       ...ipcCtfGraph(),
       ...ipcWriteups(),
       ...ipcOpsChat(),
-      ...ipcWorkflows(),
+      ...ipcOpsCommands(),
+      ...ipcOpsPanel(),
+      categoryLabel(category){ return category==="web+pwn" ? "Web/Pwn" : (category||"misc"); },
       ...ipcSettings(),
     };
 }

@@ -53,7 +53,6 @@
     </div>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openGlobalLogs()">Logs</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openGlobalWP()">WP</button>
-    <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-slate-200 text-xs text-slate-500 hover:bg-slate-50 hover:text-slate-700 transition items-center" @click="openRuns()">Runs</button>
     <button data-testid="ctf-workspace" x-show="modeEnabled('ctf')" class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='ctf' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('ctf')">CTF</button>
     <button data-testid="pentest-workspace" x-show="modeEnabled('pentest')" class="h-7 px-2.5 rounded-lg border text-xs transition" :class="workspaceMode==='pentest' ? 'border-brand-300 bg-brand-50 text-brand-700' : 'border-slate-200 text-slate-500'" @click="switchWorkspace('pentest')">Pentest</button>
     <button class="hidden sm:inline-flex h-7 px-2.5 rounded-lg border border-brand-200 bg-brand-50 text-xs text-brand-700 hover:bg-brand-100 transition items-center" @click="openOpsAgent()">IPC</button>
@@ -80,11 +79,6 @@
         <span class="px-2 py-1 rounded-lg chip uppercase tracking-wide" x-text="current.project.category==='pentest'?'渗透':categoryLabel(current.project.category)"></span>
         <span class="truncate max-w-[320px]" x-text="current.project.title"></span>
         <span class="font-medium" :class="statusColor(current.project.status)" x-text="current.project.category==='pentest'?pentestStatusLabel(current.project.status):current.project.status"></span>
-        <button x-show="current.ownership && current.ownership.ownership==='competition'" x-cloak
-          class="rounded-md bg-teal-50 px-1.5 py-0.5 font-mono text-[10px] text-teal-700 hover:bg-teal-100 transition"
-          :title="'Scheduled by competition run ' + (current.ownership.run_id||'') + ' (challenge ' + (current.ownership.challenge_id||'') + ')'"
-          @click="openRuns()"
-          x-text="'run ' + (current.ownership.run_id||'').slice(0,8)"></button>
         <span x-show="current.project.runtime_phase && current.project.runtime_phase!=='idle'"
           class="rounded-md bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] text-sky-700"
           :title="(current.project.category==='pentest'?'项目阶段：':'Project phase: ')+current.project.runtime_phase"
@@ -103,38 +97,11 @@
       :class="sidebarOpen ? 'project-sidebar w-64' : 'project-sidebar sidebar-closed w-0 border-r-0'">
       <div class="px-4 py-3 border-b border-slate-100 flex items-center justify-between">
         <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-400">Projects</div>
-        <div class="relative flex items-center gap-1" @click.outside="competitionFilterOpen=false">
-          <button class="h-6 rounded-md border px-1.5 text-[10px] inline-flex items-center gap-1"
-            :class="competitionFilterId?'border-teal-300 bg-teal-50 text-teal-700':'border-slate-200 text-slate-400 hover:bg-slate-50'"
-            @click="projectFilterOpen=false; competitionFilterOpen=!competitionFilterOpen; competitionFilterOpen && loadCompetitions()"
-            :title="competitionFilterId ? ('当前比赛：'+competitionFilterLabel()) : '按同一场比赛筛选题目'">
-            <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 4h8v5a4 4 0 0 1-8 0V4Z"/><path d="M8 5H5v1a3 3 0 0 0 3 3"/><path d="M16 5h3v1a3 3 0 0 1-3 3"/><path d="M12 13v4"/><path d="M9 20h6"/></svg>
-            <span>com</span>
-            <span x-show="competitionFilterId" x-cloak class="tabular-nums" x-text="competitionProjects().length"></span>
-          </button>
-          <div class="absolute right-0 top-7 z-20 w-56 rounded-xl border border-slate-200 bg-white p-2 shadow-lg"
-            x-show="competitionFilterOpen" x-cloak>
-            <div class="mb-1 flex items-center justify-between px-1.5">
-              <span class="text-[10px] font-semibold uppercase tracking-[0.12em] text-slate-400">Competition</span>
-              <button class="text-[10px] text-brand-600 hover:text-brand-700" @click="clearCompetitionFilter()">All</button>
-            </div>
-            <template x-for="item in visibleCompetitions()" :key="item.id">
-              <button class="mb-0.5 w-full rounded-lg px-1.5 py-1 text-left text-[11px] transition"
-                :class="competitionFilterId===item.id?'bg-teal-50 text-teal-700':'text-slate-600 hover:bg-slate-50'"
-                @click="selectCompetitionFilter(item.id)">
-                <div class="flex items-center gap-2">
-                  <span class="min-w-0 flex-1 truncate" x-text="item.label"></span>
-                  <span class="shrink-0 tabular-nums text-slate-400" x-text="competitionProjectCount(item)"></span>
-                </div>
-                <div class="truncate text-[10px] text-slate-400" x-show="item.platform" x-text="item.platform"></div>
-              </button>
-            </template>
-            <div x-show="!visibleCompetitions().length" class="px-1.5 py-2 text-[11px] text-slate-400">暂无比赛分组</div>
-          </div>
+        <div class="relative flex items-center gap-1">
           <div class="relative">
             <button class="h-6 rounded-md border px-1.5 text-[10px] inline-flex items-center gap-1"
               :class="projectStatusFilter.length?'border-brand-300 bg-brand-50 text-brand-700':'border-slate-200 text-slate-400 hover:bg-slate-50'"
-              @click="competitionFilterOpen=false; projectFilterOpen=!projectFilterOpen" title="Filter by status">
+              @click="projectFilterOpen=!projectFilterOpen" title="Filter by status">
               <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M3 5h18"/><path d="M6 12h12"/><path d="M10 19h4"/></svg>
               <span x-text="projectStatusFilter.length?projectStatusFilter.length:'All'"></span>
             </button>
@@ -159,10 +126,6 @@
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
           </button>
         </div>
-      </div>
-      <div x-show="competitionFilterId" x-cloak class="flex items-center gap-1.5 border-b border-teal-100 bg-teal-50/60 px-3 py-1.5">
-        <span class="min-w-0 flex-1 truncate text-[10px] text-teal-700" x-text="competitionFilterLabel()"></span>
-        <button class="shrink-0 text-[10px] text-teal-600 hover:text-teal-800" @click="clearCompetitionFilter()" title="清除比赛筛选">清除</button>
       </div>
       <div class="flex-1 overflow-y-auto p-2">
         <template x-for="p in filteredProjects()" :key="p.id">
@@ -194,10 +157,9 @@
           <button x-show="workspaceMode==='pentest'" class="h-7 w-7 bg-white/90 backdrop-blur rounded-lg shadow-sm border border-slate-200/60 text-slate-500 hover:text-slate-700 hover:bg-white transition inline-flex items-center justify-center" @click="fit()" title="Fit graph">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
           </button>
-          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && current.project.status==='created'" @click="startSolve()">Start</button>
-          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && ['stopped','timeout','infra_error','failed'].includes(current.project.status)" @click="resumeSolve()">Resume</button>
-          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="workspaceMode==='pentest' && current && current.project.status==='running'" @click="stopSolve()">Stop</button>
-          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="workspaceMode!=='pentest'" @click="openRuns()" title="CTF challenges are scheduled by a competition run">Runs</button>
+          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.status==='created'" @click="startSolve()">Start</button>
+          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="current && ['stopped','timeout','infra_error','failed'].includes(current.project.status)" @click="resumeSolve()">Resume</button>
+          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.status==='running'" @click="stopSolve()">Stop</button>
           <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.wp_path" @click="openWP()">WP</button>
           <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=yaml'" download>Export</a>
           <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=timeline'" download>Timeline</a>
@@ -946,14 +908,8 @@
             <input type="checkbox" x-model="logEnabled" :disabled="savingLog" @change="toggleLog()" />
             Enabled
           </label>
-          <select aria-label="Filter logs by competition" class="rounded-lg px-2 py-1.5 text-sm max-w-[180px]" x-model="logCompetitionFilterId" @change="logCompetitionFilterChanged()">
-            <option value="">All competitions</option>
-            <template x-for="item in logCompetitionChoices()" :key="item.id">
-              <option :value="item.id" x-text="item.label"></option>
-            </template>
-          </select>
           <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" @click="refreshGlobalLogs()">Refresh</button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveLogs()" :title="logCompetitionFilterId ? '导出当前分组的在库项目' : '导出全部在库项目'" x-text="logCompetitionFilterId ? 'Export group' : 'Export live'"></button>
+          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveLogs()" title="导出全部在库项目">Export live</button>
           <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="showGlobalLogs=false">Close</button>
         </div>
       </div>
@@ -1014,69 +970,6 @@
     </div>
   </div>
 
-  <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showRuns" x-cloak>
-    <div class="panel rounded-2xl w-[960px] max-w-[calc(100vw-2rem)] max-h-[90vh] overflow-hidden p-5 flex flex-col">
-      <div class="flex items-center justify-between mb-4 shrink-0 gap-3">
-        <div class="min-w-0">
-          <div class="text-lg font-semibold text-slate-700">Runs</div>
-          <div class="text-[11px] text-slate-400 truncate">Every CTF challenge is scheduled and submitted by one competition run.</div>
-        </div>
-        <div class="flex items-center gap-2">
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="openRuns()">Refresh</button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="showRuns=false">Close</button>
-        </div>
-      </div>
-      <div class="grid md:grid-cols-[280px_1fr] min-h-0 flex-1 border border-slate-200 rounded-2xl overflow-hidden bg-white">
-        <div class="border-r border-slate-100 overflow-y-auto p-2 bg-slate-50/70">
-          <template x-for="run in runs" :key="run.id">
-            <button class="w-full text-left rounded-xl p-3 mb-1 transition"
-              :class="selectedRunId===run.id ? 'bg-brand-50 text-brand-700' : 'hover:bg-white text-slate-600'"
-              @click="selectRun(run.id)">
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[10px] font-mono text-slate-400 truncate" x-text="run.id"></span>
-                <span class="text-[9px] rounded px-1.5 py-0.5" :class="runStatusClass(run.status)" x-text="run.status"></span>
-              </div>
-              <div class="mt-1 text-xs font-semibold truncate" x-text="run.workflow_id"></div>
-              <div class="mt-1 text-[10px] text-slate-400" x-text="String(run.created_at||'').slice(0,19)"></div>
-            </button>
-          </template>
-          <div x-show="runs.length===0" class="text-xs text-slate-400 p-4">No runs yet</div>
-        </div>
-        <div class="overflow-y-auto p-4 min-w-0">
-          <template x-if="runSnapshot && runSnapshot.run">
-            <div>
-              <div class="mb-3">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-sm font-semibold text-slate-700 font-mono" x-text="runSnapshot.run.id"></span>
-                  <span class="text-[10px] rounded px-2 py-0.5" :class="runStatusClass(runSnapshot.run.status)" x-text="runSnapshot.run.status"></span>
-                  <span class="text-[11px] text-slate-400" x-text="'revision '+runSnapshot.run.revision"></span>
-                  <span class="text-[11px] text-slate-400" x-text="(runSnapshot.challenges||[]).length+' challenges'"></span>
-                </div>
-                <div class="mt-2 flex flex-wrap items-center gap-2">
-                  <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs disabled:opacity-40" :disabled="runControlBusy" @click="runControl('pause')">Pause</button>
-                  <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs disabled:opacity-40" :disabled="runControlBusy" @click="runControl('resume')">Resume</button>
-                  <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs disabled:opacity-40" :disabled="runControlBusy" @click="runControl('refresh')">Refresh run</button>
-                  <button class="btn-ghost btn-danger h-7 px-2.5 rounded-lg text-xs disabled:opacity-40" :disabled="runControlBusy" @click="runControl('stop')">Stop</button>
-                </div>
-              </div>
-              <div class="text-[11px] text-rose-600 mb-2" x-show="runSnapshot.run.last_error" x-cloak x-text="runSnapshot.run.last_error"></div>
-              <template x-for="challenge in (runSnapshot.challenges||[])" :key="challenge.id">
-                <div class="rounded-xl border border-slate-100 bg-slate-50/70 p-3 mb-2">
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-sm font-semibold text-slate-700" x-text="(challenge.metadata||{}).title || challenge.external_id"></span>
-                    <span class="text-[10px] rounded px-1.5 py-0.5 chip" x-text="challenge.state"></span>
-                    <span class="text-[10px] text-slate-400" x-text="challenge.project_id || ''"></span>
-                  </div>
-                </div>
-              </template>
-            </div>
-          </template>
-          <div x-show="!runSnapshot" class="text-xs text-slate-400">Select a run</div>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showGlobalWP" x-cloak>
     <div class="panel rounded-2xl w-[860px] max-w-[calc(100vw-2rem)] max-h-[90vh] overflow-hidden p-5 flex flex-col">
       <div class="flex items-center justify-between mb-4 shrink-0">
@@ -1126,31 +1019,41 @@
     </div>
   </div>
 
-  <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-3" x-show="showOps" x-cloak>
+  <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-3" x-show="showOps" x-cloak @keydown.window="opsShortcut($event)" @pagehide.window="stopOpsShare()">
     <div class="panel rounded-2xl w-[1240px] max-w-[98vw] h-[90vh] overflow-hidden flex flex-col">
-      <div class="flex items-center justify-between px-5 py-4 border-b border-slate-100 shrink-0">
-        <div>
-          <div class="text-lg font-semibold text-slate-700">IPC</div>
-        </div>
-        <div class="flex items-center gap-2">
-          <span class="text-[11px]" :class="opsCfg?.configured?'text-emerald-600':'text-amber-600'" x-text="opsCfg?.configured?'API configured':'Configure API in Config'"></span>
-          <button x-show="opsBusy" x-cloak class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 hover:bg-rose-100 disabled:opacity-50" :disabled="opsInterrupting" @click="interruptOpsRun()" x-text="opsInterrupting?'Interrupting…':'Interrupt IPC'"></button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-xs" @click="showOps=false;openIPCConfig()">Config</button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-xs" @click="openSkills()" title="Skills assigned to Members by challenge category">Skill</button>
-          <button class="btn-ghost px-3 py-1.5 rounded-lg text-xs" @click="showOps=false">Close</button>
-        </div>
+      <div class="ops-head border-b border-slate-100">
+        <button type="button" class="ops-icon" :aria-pressed="opsSidebar" aria-label="Conversations" title="Conversations" @click="opsSidebar=!opsSidebar; if(opsSidebar && window.innerWidth<=760) opsPanel=''">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/></svg>
+        </button>
+        <strong class="text-lg text-slate-700">IPC</strong>
+        <div class="flex-1"></div>
+        <span x-show="opsSharing" class="ops-live"><button @click="closeOpsTab('browser')">Stop sharing</button></span>
+        <span class="hidden sm:inline text-[11px]" :class="opsCfg?.configured?'text-emerald-600':'text-amber-600'" x-text="opsCfg?.configured?'API configured':'Configure API in Config'"></span>
+        <button x-show="opsBusy" x-cloak class="hidden md:block rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 hover:bg-rose-100 disabled:opacity-50" :disabled="opsInterrupting" @click="interruptOpsRun()" x-text="opsInterrupting?'Interrupting…':'Interrupt IPC'"></button>
+        <button class="btn-ghost px-3 py-1.5 rounded-lg text-xs" @click="closeOps();openIPCConfig()">Config</button>
+        <button class="btn-ghost px-3 py-1.5 rounded-lg text-xs" @click="openSkills()" title="Skills">Skill</button>
+        <span class="ops-divider"></span>
+        <button type="button" class="ops-icon" :aria-pressed="opsPanel==='summary'" aria-label="Summary" title="Summary · Alt+1" @click="toggleOpsPanel('summary')">
+          <svg viewBox="0 0 24 24"><path d="M11 6h10M11 12h8M11 18h6M3 6l1.5 1.5L7 4.5"/><circle cx="5" cy="12" r="1.7"/><circle cx="5" cy="18" r="1.7"/></svg>
+        </button>
+        <button type="button" class="ops-icon" :aria-pressed="opsPanel==='tabs'" aria-label="Work tabs" title="Work tabs · Alt+2" @click="toggleOpsPanel('tabs')">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M15 4v16"/></svg>
+        </button>
+        <button type="button" class="ops-icon" title="Close" aria-label="Close IPC" @click="closeOps()"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></svg></button>
       </div>
-
-      <div class="grid grid-cols-[220px_minmax(360px,1fr)_350px] min-h-0 flex-1">
-        <aside class="border-r border-slate-100 bg-slate-50/70 p-3 overflow-y-auto">
-          <button class="btn w-full rounded-lg px-3 py-2 text-xs mb-3 disabled:opacity-40" :disabled="opsBusy" @click="newOpsSession()">+ New conversation</button>
+      <div class="ops-layout" :style="{'--ops-width':opsWidth+'px'}">
+        <aside class="ops-history border-r border-slate-100" x-show="opsSidebar">
+          <button class="btn w-full rounded-lg px-3 py-2 text-xs mb-3 disabled:opacity-40" :disabled="opsBusy || opsFileBusy" @click="newOpsSession();opsSidebar=window.innerWidth>760">+ New conversation</button>
           <template x-for="session in opsSessions" :key="session.id">
-            <div class="group rounded-xl border mb-2 transition" :class="opsSessionId===session.id?'border-brand-200 bg-brand-50':'border-transparent hover:border-slate-200 hover:bg-white'">
-              <button class="w-full text-left px-3 pt-2.5 pb-1 disabled:opacity-40" :disabled="opsBusy && opsSessionId!==session.id" @click="selectOpsSession(session.id)">
-                <div class="text-xs font-medium text-slate-700 break-words" x-text="session.title"></div>
-                <div class="text-[10px] text-slate-400 mt-1" x-text="formatTime(session.updated_at)"></div>
+            <div class="ops-session" :class="{'ops-current':opsSessionId===session.id}">
+              <button class="ops-session-select" :disabled="(opsBusy || opsFileBusy) && opsSessionId!==session.id" @click="selectOpsSession(session.id)" :title="opsShortTitle(session.title)">
+                <span class="truncate" x-text="opsShortTitle(session.title)"></span>
+                <small><span x-show="opsBusy && opsSessionId===session.id" class="ops-live">Working · </span><span x-text="formatTime(session.updated_at)"></span></small>
               </button>
-              <button class="px-3 pb-2 text-[10px] text-rose-400 opacity-0 group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-20" :disabled="opsBusy && opsSessionId===session.id" @click="deleteOpsSession(session.id)">Delete</button>
+              <div class="ops-session-menu">
+                <button title="Rename" aria-label="Rename conversation" @click="renameOpsSession(session)"><svg viewBox="0 0 24 24"><path d="m15 5 4 4M4 20l4-1L21 6l-4-4L4 15Z"/></svg></button>
+                <button title="Delete" aria-label="Delete conversation" :disabled="(opsBusy || opsFileBusy) && opsSessionId===session.id" @click="deleteOpsSession(session.id)"><svg viewBox="0 0 24 24"><path d="M4 6h16M9 6V3h6v3m3 0-1 15H7L6 6m4 4v7m4-7v7"/></svg></button>
+              </div>
             </div>
           </template>
           <div class="text-xs text-slate-400 text-center py-8" x-show="opsSessions.length===0">No conversations yet.</div>
@@ -1160,15 +1063,9 @@
           <div class="relative flex-1 min-h-0">
             <div class="h-full overflow-y-auto p-5 space-y-3 ops-chat-scroll" x-ref="opsMessages" @scroll="updateOpsScrollState()">
               <div class="rounded-2xl border border-dashed border-slate-200 p-6 text-center text-sm text-slate-400" x-show="opsMessages.length===0">
-                <div>Ask IPC to inspect a task sandbox, run host diagnostics, connect a CTF platform, or solve a challenge with durable logs and a writeup.</div>
-                <div class="mt-4 flex flex-wrap justify-center gap-2">
-                  <button type="button" class="rounded-lg border border-brand-200 bg-brand-50 px-3 py-1.5 text-xs font-medium text-brand-700 hover:bg-brand-100"
-                    @click="startPresetWithIpc('gzctf')">配置 GZCTF 预设</button>
-                  <button type="button" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:border-brand-200 hover:text-brand-700"
-                    @click="startPresetWithIpc('tsecbench')">配置 TSecBench 预设</button>
-                </div>
-              </div>
-              <template x-for="message in opsMessages" :key="message.id || message.created_at">
+                <div>Start a conversation or open your workspace.</div>
+          </div>
+          <template x-for="message in opsMessages" :key="message.id || message.created_at">
                 <div class="flex" :class="message.role==='user'?'justify-end':'justify-start'">
                   <div class="rounded-2xl text-sm break-words ops-markdown"
                     :class="message.role==='user'?'max-w-[88%] bg-brand-500 text-white rounded-br-md px-4 py-3 ops-markdown-invert':(message.role==='note'?'mx-auto rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[11px] text-amber-700':'w-full bg-transparent text-slate-700 px-1 py-1')"
@@ -1278,7 +1175,54 @@
                 </span>
               </template>
             </div>
-            <div class="rounded-2xl border border-slate-200 bg-white px-3 py-2 shadow-sm transition focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100">
+            <div class="ops-composer rounded-2xl border border-slate-200 bg-white px-3 py-2 shadow-sm transition focus-within:border-brand-300 focus-within:ring-2 focus-within:ring-brand-100"
+              @click.outside="if(opsPopover) dismissOpsCommand()">
+              <div class="ops-command-menu" x-show="opsPopover==='slash'" x-ref="opsPalette" x-cloak id="ops-commands" role="listbox" aria-label="快捷指令">
+                <template x-for="(item,i) in opsMatches" :key="item.key">
+                  <div>
+                    <div class="ops-command-group" x-show="!i || opsMatches[i-1]?.group!==item.group" x-text="item.group"></div>
+                    <button type="button" class="ops-command-row" role="option" tabindex="-1" :aria-selected="opsChoice===i" :id="'ops-command-'+item.key"
+                      @pointermove="opsChoice=i" @mousedown.prevent @click="runOpsCommand(item.key)">
+                      <svg x-show="item.icon" viewBox="0 0 24 24" aria-hidden="true"><path :d="item.icon||''"/></svg>
+                      <span x-text="item.label||item.key"></span>
+                      <small x-show="item.label" x-text="item.key"></small>
+                      <span class="ops-command-hint" x-text="item.key==='plan' && opsPrefs.plan?'退出计划模式':item.detail"></span>
+                    </button>
+                  </div>
+                </template>
+              </div>
+              <div class="ops-command-menu ops-command-sheet" x-show="opsPopover && opsPopover!=='slash'" x-cloak @keydown.escape.stop.prevent="dismissOpsCommand();$refs.opsInputBox.focus()">
+                <div class="ops-command-heading"><b x-text="({model:'当前会话模型',permission:'工具权限',feedback:'会话反馈',acp:'上下文', 'acp-cache':'提示缓存'})[opsPopover]"></b>
+                  <button type="button" class="ops-x" aria-label="关闭弹窗" @click="dismissOpsCommand();$refs.opsInputBox.focus()">×</button></div>
+                <div x-show="opsPopover==='permission'">
+                  <button type="button" class="ops-command-row" :class="{'ops-option-active':!opsPrefs.chatOnly}" @click="setOpsPermission(false)">默认权限<span class="ops-command-hint">沿用 IPC 已有工具权限</span></button>
+                  <button type="button" class="ops-command-row" :class="{'ops-option-active':opsPrefs.chatOnly}" @click="setOpsPermission(true)">仅对话<span class="ops-command-hint">不调用工具</span></button>
+                  <p x-show="opsPrefs.plan">计划模式下所有工具已停用。</p>
+                </div>
+                <div x-show="opsPopover==='model' || opsPopover==='feedback'">
+                  <input x-show="opsPopover==='model'" x-ref="opsCommandEntry" class="ops-search" type="text" maxlength="256" x-model="opsDraft" autocomplete="off" aria-label="模型 ID"
+                    :placeholder="opsCfg?.model || '当前服务商的模型 ID'" @keydown.enter.prevent="if(!$event.isComposing) applyOpsDraft()">
+                  <textarea x-show="opsPopover==='feedback'" x-ref="opsFeedbackEntry" class="ops-search" rows="3" maxlength="4000" x-model="opsDraft" aria-label="会话反馈" placeholder="反馈仅保存至当前会话工作区"></textarea>
+                  <div class="ops-command-actions">
+                    <button type="button" class="ops-link" x-show="opsPopover==='model'" @click="opsDraft='';applyOpsDraft()">恢复默认模型</button>
+                    <button type="button" class="btn rounded-lg px-3 py-1.5" :disabled="opsSaving || (opsPopover==='feedback' && !opsDraft.trim())" @click="applyOpsDraft()" x-text="opsPopover==='feedback'?'保存反馈':'应用'"></button>
+                  </div>
+                </div>
+                <div x-show="opsPopover==='acp' || opsPopover==='acp-cache'" class="ops-command-info">
+                  <template x-if="opsPopover==='acp'"><div>
+                    <strong x-text="opsUsageLabel()"></strong>
+                    <div class="ops-context-track" x-show="opsUsagePercent()!==null"><span :style="{width:(opsUsagePercent()||0)+'%'}"></span></div>
+                    <p x-show="opsContext?.limit" x-text="'自动压缩阈值 '+Math.round((opsContext?.trigger_ratio||0)*100)+'% · '+(opsContext?.compacted?'已压缩':'尚未压缩')"></p>
+                    <button type="button" class="ops-link" :disabled="!opsSessionId || opsBusy || opsCompacting || !opsCfg?.configured" @click="dismissOpsCommand();compactOpsSession('')">立即压缩</button>
+                  </div></template>
+                  <p x-show="opsPopover==='acp-cache'" x-text="opsContextLoading?'正在读取…':opsContext?.cached_tokens==null?'当前会话暂无缓存命中数据':'命中 '+opsContext.cached_tokens+' tokens'"></p>
+                  <p x-show="opsContext?.prompt_tokens!=null || opsContext?.output_tokens!=null" x-text="'最近一轮：输入 '+(opsContext?.prompt_tokens??'—')+' · 输出 '+(opsContext?.output_tokens??'—')+' tokens'"></p>
+                </div>
+              </div>
+              <div class="ops-mode-line" x-show="opsPrefs.plan || opsPrefs.chatOnly" x-cloak>
+                <button class="ops-mode-pill" x-show="opsPrefs.plan" @click="opsPrefs.plan=false;rememberOpsPrefs()" title="退出计划模式">计划模式 ×</button>
+                <button class="ops-mode-pill" x-show="opsPrefs.chatOnly && !opsPrefs.plan" @click="showOpsPopover('permission')">仅对话</button>
+              </div>
               <div class="flex flex-wrap items-center gap-1.5 pb-2" x-show="opsAttachments.length" x-cloak>
                 <template x-for="attachment in opsAttachments" :key="attachment.id">
                   <span class="inline-flex max-w-full items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-600">
@@ -1289,20 +1233,30 @@
               </div>
               <textarea class="w-full resize-none border-0 bg-transparent px-0 py-1 text-sm leading-relaxed text-slate-700 placeholder:text-slate-400 focus:ring-0"
                 x-ref="opsInputBox" rows="1" x-model="opsInput"
-                @input="autoGrowOpsInput()"
+                role="combobox" aria-autocomplete="list" aria-controls="ops-commands" aria-label="IPC 消息"
+                :aria-expanded="opsPopover==='slash'" :aria-activedescendant="opsPopover==='slash'?'ops-command-'+opsMatches[opsChoice]?.key:null"
+                @input="autoGrowOpsInput();filterOpsCommands($event)" @compositionend="filterOpsCommands($event)" @keydown="opsCommandKey($event)"
                 @keydown.enter="onOpsInputEnter($event)"
-                :placeholder="opsBusy?'IPC is working — your message is queued and sent next.':'Describe the platform API, task, or credentials for IPC. /compact summarizes this chat.'"></textarea>
-              <div class="flex items-center gap-1.5 pt-1">
+                :placeholder="opsBusy?'IPC is working — your message is queued and sent next.':'Message IPC… 输入 / 查看指令'"></textarea>
+              <div class="ops-compose-bar flex items-center gap-1.5 pt-1">
                 <input type="file" x-ref="opsFileInput" class="hidden" multiple @change="uploadOpsFiles($event)" />
                 <button type="button" class="h-8 w-8 rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-600 disabled:opacity-40 inline-flex items-center justify-center"
                   title="Attach platform API documentation" :disabled="opsUploading" @click="$refs.opsFileInput.click()">
                   <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
                 </button>
+                <button type="button" class="ops-link" @click="openOpsTab('');refreshOpsFiles()">Workspace</button>
+                <button type="button" class="ops-link" title="Local preview only" @click="opsSharing?openOpsTab('browser'):shareOpsTab()" x-text="opsSharing?'Shared tab':'Share tab'"></button>
+                <button type="button" class="ops-link" @click="openOpsTab('edge')">Edge</button>
                 <span class="text-[10px] text-slate-400" x-show="opsUploading" x-cloak>Uploading…</span>
                 <div class="flex-1"></div>
-                <span class="hidden sm:inline text-[10px] text-slate-400" x-text="opsBusy?'Enter to queue the next message':'Enter to send · Shift+Enter for newline'"></span>
+                <div class="ops-model-status">
+                  <button type="button" class="ops-meter" data-ops-context aria-label="上下文用量" :title="opsUsageLabel()" @click="showOpsPopover('acp')">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><circle cx="10" cy="10" r="7.5" pathLength="100" :stroke-dasharray="(opsUsagePercent()??0)+' 100'" :class="{'ops-meter-high':opsUsagePercent()>=90}"/></svg>
+                  </button>
+                  <button type="button" class="ops-model-name" aria-label="选择模型" :title="opsModelName()+' '+opsEffort()" @click="showOpsPopover('model')"><span class="truncate" x-text="opsModelName()"></span><small x-show="opsEffort()" x-text="opsEffort()"></small></button>
+                </div>
                 <button type="button" class="h-8 w-8 rounded-lg bg-brand-500 text-white transition hover:bg-brand-600 disabled:opacity-30 inline-flex items-center justify-center"
-                  :disabled="!opsInput.trim() || !opsCfg?.configured" @click="sendOpsMessage()"
+                  :disabled="!opsInput.trim() || (!opsCfg?.configured && opsPopover!=='slash' && !opsExactCommand(opsInput.trim()))" @click="sendOpsMessage()"
                   :title="opsBusy?'Queue as the next message':'Send'">
                   <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg>
                 </button>
@@ -1313,100 +1267,130 @@
                 </button>
               </div>
             </div>
-            <div class="mt-1.5 text-[10px] text-slate-400">Chat content is retained in this conversation.</div>
+            <div class="mt-1.5 text-[10px] text-slate-400 flex justify-between gap-2"><span>Chat content is retained in this conversation.</span><span class="hidden lg:inline" x-text="opsBusy?'Enter to queue the next message':'Enter to send · Shift+Enter for newline'"></span></div>
           </div>
         </section>
 
-        <aside class="border-l border-slate-100 bg-slate-50/50 p-3 overflow-y-auto">
-          <div class="flex items-center justify-between mb-3">
-            <div class="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-400">Workflows</div>
-            <button class="text-[11px] text-brand-600" @click="loadOpsWorkflows()">Refresh</button>
+        <aside class="ops-drawer" x-show="opsPanel" x-cloak aria-label="Conversation details">
+          <div class="ops-grip" role="separator" aria-label="Resize panel" aria-orientation="vertical" @pointerdown.prevent="resizeOpsPanel($event)"></div>
+          <div class="ops-drawer-head">
+            <strong x-text="opsPanel==='summary'?'Summary':'Work tabs'"></strong>
+            <button class="ops-icon" title="Close panel" aria-label="Close panel" @click="opsPanel=''">×</button>
           </div>
-          <div class="mb-3 rounded-xl border border-brand-100 bg-brand-50/60 p-2.5">
-            <div class="mb-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-brand-500">Platform presets</div>
-            <template x-for="preset in workflowTemplates" :key="preset.id">
-              <button type="button" class="mb-1.5 w-full rounded-lg border border-brand-100 bg-white px-2.5 py-2 text-left transition hover:border-brand-300 hover:bg-brand-50"
-                @click="startPresetWithIpc(preset.id)" :title="'Let IPC collect your '+preset.name+' details'">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-[11px] font-semibold text-slate-700" x-text="preset.name"></span>
-                  <span class="text-[9px] font-semibold uppercase tracking-wide text-brand-500">IPC</span>
-                </div>
-                <div class="mt-0.5 text-[10px] leading-relaxed text-slate-400" x-text="preset.ipc_setup?.summary || ''"></div>
-              </button>
-            </template>
-            <div x-show="!workflowTemplates.length" class="text-[10px] text-slate-400">Open IPC to load the built-in presets.</div>
-          </div>
-          <div class="flex flex-col gap-1.5 pb-2 mb-2">
-            <template x-for="workflow in opsWorkflows" :key="workflow.id">
-              <div class="group flex items-stretch gap-1">
-                <button class="min-w-0 flex-1 rounded-lg border px-2.5 py-2 text-left text-[11px] transition"
-                  :class="opsWorkflowId===workflow.id?'border-brand-300 bg-brand-50 text-brand-700':'border-slate-200 bg-white text-slate-500 hover:border-slate-300'"
-                  @click="selectOpsWorkflow(workflow.id)"
-                  :title="opsWorkflowId===workflow.id?'Click again to deselect and adapt a new platform':'Select this configured platform'">
-                  <div class="flex items-center gap-1.5">
-                    <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="opsWorkflowId===workflow.id?'bg-brand-500':'bg-slate-300'"></span>
-                    <span class="min-w-0 flex-1 break-words font-medium" x-text="workflow.name"></span>
-                  </div>
-                </button>
-                <button class="shrink-0 rounded-lg border border-transparent px-2 text-[11px] text-slate-300 opacity-0 transition group-hover:opacity-100 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed"
-                  :disabled="opsWorkflowBusy" title="Delete this workflow"
-                  @click="deleteOpsWorkflow(workflow)">&times;</button>
-              </div>
-            </template>
-          </div>
-          <div class="mb-2 rounded-lg border border-dashed border-slate-200 px-2.5 py-2 text-[10px] leading-relaxed text-slate-400"
-            x-show="opsWorkflows.length && !opsWorkflowId" x-cloak>
-            No workflow selected: use the built-in GZCTF workflow setup, then provide only your platform and competition details.
-          </div>
-          <template x-if="selectedOpsWorkflow()">
-            <div class="space-y-3">
-              <div class="rounded-xl border border-slate-200 bg-white p-3">
-                <div class="flex items-center justify-between gap-2">
-                  <div class="text-sm font-semibold text-slate-700" x-text="selectedOpsWorkflow().name"></div>
-                  <span class="rounded-full px-2 py-0.5 text-[10px]" :class="selectedOpsWorkflow().status==='confirmed'?'bg-emerald-50 text-emerald-700':'bg-amber-50 text-amber-700'" x-text="selectedOpsWorkflow().status"></span>
-                </div>
-                <div class="mt-2 text-[10px] text-slate-400 break-all" x-text="selectedOpsWorkflow().spec.challenges.list_url"></div>
-                <div class="mt-1 text-[10px] text-slate-400" x-show="selectedOpsWorkflow().spec.submit" x-text="selectedOpsWorkflow().spec.submit?.method+' '+selectedOpsWorkflow().spec.submit?.url"></div>
-                <pre class="mt-2 max-h-40 overflow-auto rounded-lg bg-slate-900 p-2 text-[10px] text-slate-300 whitespace-pre-wrap" x-text="JSON.stringify(selectedOpsWorkflow().spec,null,2)"></pre>
-              </div>
-
-              <div class="rounded-xl border border-amber-200 bg-amber-50/60 p-3" x-show="!workflowTokens[selectedOpsWorkflow().id]">
-                <div class="text-[11px] leading-relaxed text-amber-800">Start does not need this. Authorize only to use the read-only Preview from this tab.</div>
-                <button class="mt-2 btn w-full rounded-lg px-2 py-1.5 text-xs disabled:opacity-40"
-                  :disabled="opsWorkflowBusy" @click="authorizeOpsWorkflow()"
-                  x-text="opsWorkflowBusy?'Authorizing…':'Authorize workflow'"></button>
-                <div class="mt-1.5 text-[10px] text-rose-600" x-show="opsConfirmError" x-cloak x-text="opsConfirmError"></div>
-              </div>
-
-              <div class="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 space-y-2" x-show="workflowTokens[selectedOpsWorkflow().id]">
-                <div class="text-[11px] text-emerald-700">Execution capability is held only in this browser tab.</div>
-                <div class="grid grid-cols-2 gap-2">
-                  <button class="btn-ghost rounded-lg px-2 py-1.5 text-xs" @click="executeOpsWorkflow('preview')">Preview</button>
-                  <button class="btn-ghost rounded-lg px-2 py-1.5 text-xs" @click="openRuns()">Runs</button>
-                </div>
-                <button class="w-full text-[10px] text-rose-500" @click="revokeOpsWorkflow()">Revoke capability</button>
-              </div>
-              <div class="rounded-xl border border-brand-200 bg-brand-50/50 p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2">
-                  <div class="text-xs font-semibold text-slate-600">Start solving</div>
-                  <span class="text-[10px] text-slate-400" x-text="opsStartSelectionLabel()"></span>
-                </div>
-                <button class="btn w-full rounded-lg px-2 py-2 text-xs disabled:opacity-40"
-                  :disabled="!opsStartReady() || opsStartBusy"
-                  :title="opsStartBlockedReason()||'Allocate challenges and begin solving'"
-                  @click="startOpsRun()"
-                  x-text="opsStartBusy?'Starting…':'Start'"></button>
-                <div class="text-[10px] text-slate-500" x-show="opsStartBlockedReason()" x-cloak x-text="opsStartBlockedReason()"></div>
-                <div class="text-[10px] text-rose-600" x-show="opsStartError" x-cloak x-text="opsStartError"></div>
-                <div class="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-2 py-1.5"
-                  x-show="competitionRun" x-cloak>
-                  <span class="text-[10px] text-emerald-700" x-text="'Run '+(competitionRun?.run?.status||competitionRun?.status||'started')"></span>
-                </div>
-              </div>
-              <pre class="rounded-xl border border-slate-200 bg-white p-3 text-[10px] text-slate-500 whitespace-pre-wrap max-h-48 overflow-auto" x-show="opsResult" x-text="JSON.stringify(opsResult,null,2)"></pre>
+          <div class="ops-scroll" x-show="opsPanel==='summary'">
+            <div class="ops-summary-block">
+              <div class="ops-kicker">Current request</div>
+              <p x-text="opsExcerpt('user')||'No messages yet.'"></p>
+              <div class="ops-meta" x-text="(opsBusy?'Working':'Idle')+' · '+Math.max(opsSummary?.message_count||0,opsMessages.length)+' messages'"></div>
             </div>
-          </template>
-          <div class="rounded-xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-400" x-show="opsWorkflows.length===0">No workflow proposal yet.</div>
+            <div class="ops-summary-block" x-show="opsPending().length">
+              <div class="ops-kicker">Waiting for you</div>
+              <template x-for="q in opsPending()" :key="q.id"><p x-text="q.title"></p></template>
+            </div>
+            <div class="ops-summary-block" x-show="opsAnswer || opsExcerpt('assistant')">
+              <div class="ops-kicker">Latest reply</div>
+              <p x-text="opsAnswer?opsAnswer.slice(-400):opsExcerpt('assistant')"></p>
+            </div>
+            <div class="ops-summary-block">
+              <button class="ops-row" @click="openOpsTab('activity')"><b>Activity</b><span class="ops-meta" x-text="opsRecentEvents().length+' ›'"></span></button>
+              <template x-for="(entry,i) in opsRecentEvents().slice(0,3)" :key="i"><div class="ops-meta truncate" x-text="entry.label"></div></template>
+            </div>
+            <div class="ops-summary-block" x-show="opsProjectIds.length">
+              <div class="ops-kicker">Projects</div>
+              <template x-for="p in opsProjects()" :key="p.id"><button class="ops-row" @click="openOpsTab('project:'+p.id)"><span class="truncate" x-text="p.title||p.id"></span><small x-text="p.status||'—'"></small></button></template>
+            </div>
+            <div class="ops-summary-block">
+              <button class="ops-row" @click="openOpsTab('')"><b>Workspace</b><span class="ops-meta" x-text="opsFiles.length+' ›'"></span></button>
+              <template x-for="f in opsFiles" :key="f.id"><button class="ops-row" @click="openOpsTab(f.id)"><span class="truncate" x-text="f.name"></span></button></template>
+            </div>
+          </div>
+          <div class="ops-tabbar" x-ref="opsTabbar" x-show="opsPanel==='tabs'">
+            <button class="ops-tab" :class="{'ops-tab-selected':!opsTab}" @click="openOpsTab('')">Workspace</button>
+            <template x-for="key in opsTabs" :key="key">
+              <div class="ops-tab" :class="{'ops-tab-selected':opsTab===key}">
+                <button class="truncate" :title="opsTabTitle(key)" @click="openOpsTab(key)" x-text="opsTabTitle(key)"></button>
+                <button class="ops-x" aria-label="Close tab" @click="closeOpsTab(key)">×</button>
+              </div>
+            </template>
+          </div>
+          <div class="ops-scroll" x-show="opsPanel==='tabs'">
+            <div class="ops-file-actions" x-show="opsTab && opsTabs.length>1"><button class="ops-link" @click="closeOpsTab(opsTab,true)">Close other tabs</button></div>
+            <div x-show="!opsTab">
+              <input type="file" multiple x-ref="opsWorkspacePicker" hidden @change="pickOpsFiles($event)">
+              <input type="file" multiple webkitdirectory x-ref="opsDirectoryPicker" hidden @change="chooseOpsDirectory($event)">
+              <div class="ops-file-actions">
+                <button class="btn rounded-lg px-3 py-1.5" :disabled="opsFileBusy || !!opsWorkspaceNotice" @click="$refs.opsWorkspacePicker.click()" x-text="opsFileBusy?'Importing…':'Import files'"></button>
+                <button class="btn-ghost rounded-lg px-3 py-1.5" :disabled="opsFileBusy" @click="$refs.opsDirectoryPicker.click()">Browse folder</button>
+              </div>
+              <div class="ops-meta">Stored on the server for this browser. Attach separately to share with IPC.</div>
+              <p x-show="opsWorkspaceNotice" class="text-amber-700 mt-2" x-text="opsWorkspaceNotice"></p>
+              <div x-show="opsLocalFiles.length" class="ops-summary-block">
+                <div class="ops-row"><b>Local files</b><button class="ops-link" @click="opsLocalFiles=[]">Disconnect</button></div>
+                <input class="ops-search" type="search" x-model="opsLocalSearch" placeholder="Filter by relative path">
+                <template x-for="f in matchingOpsFiles()" :key="f.webkitRelativePath"><button class="ops-row" :disabled="opsFileBusy" :title="f.webkitRelativePath" @click="importOpsFiles([f])"><span class="truncate" x-text="f.webkitRelativePath"></span><small>Import</small></button></template>
+              </div>
+              <div class="ops-summary-block">
+                <div class="ops-kicker">Files</div>
+                <div class="ops-meta" x-show="!opsFiles.length">No files yet.</div>
+                <template x-for="f in opsFiles" :key="f.id">
+                  <div class="ops-row"><button class="truncate flex-1 text-left" @click="openOpsTab(f.id)" :title="f.name" x-text="f.name"></button><small x-text="Math.ceil(f.size/1024)+' KB'"></small><button class="ops-x" title="Remove file" aria-label="Remove file" @click="removeOpsFile(f)">×</button></div>
+                </template>
+              </div>
+              <button class="ops-row" @click="showOpsDocs()"><b>Platform skill docs</b><span>›</span></button>
+              <button class="ops-row" @click="openOpsTab('activity')"><b>Conversation activity</b><span>›</span></button>
+              <template x-for="p in opsProjects()" :key="p.id"><button class="ops-row" @click="openOpsTab('project:'+p.id)"><span class="truncate" x-text="p.title||p.id"></span><small x-text="p.status||'—'"></small></button></template>
+            </div>
+            <div x-show="opsTab==='docs'">
+              <div class="ops-row"><b>Platform skill docs</b><button class="ops-link" @click="loadOpsDocs()">Refresh</button></div>
+              <template x-for="doc in opsDocuments" :key="doc.id">
+                <button class="ops-row ops-summary-block" @click="openOpsTab('doc:'+doc.id)"><span><b x-text="doc.name"></b><span class="ops-meta block" x-text="doc.description"></span></span><span>›</span></button>
+              </template>
+              <div class="ops-meta" x-show="!opsDocuments.length">No documents available.</div>
+            </div>
+            <template x-if="opsTab.startsWith('doc:') && opsDocument"><div class="ops-markdown" x-html="renderOpsDocument(opsDocument?.content)"></div></template>
+            <div x-show="opsTab==='browser'">
+              <video x-ref="opsVideo" muted autoplay playsinline class="w-full rounded-lg bg-slate-100"></video>
+              <div class="ops-meta">Local preview only · No recording or upload</div>
+              <div class="ops-file-actions"><button class="ops-link" @click="pauseOpsShare()" x-text="opsPaused?'Resume':'Pause'"></button><button class="ops-link" @click="closeOpsTab('browser')">Stop sharing</button></div>
+            </div>
+            <div x-show="opsTab==='edge'" x-cloak>
+              <div class="ops-row"><b>Edge browser</b><small x-text="opsBrowserStatusText()"></small></div>
+              <p class="ops-meta" x-show="opsBrowserError" x-text="opsBrowserError"></p>
+              <template x-for="tab in opsBrowserTabs()" :key="tab.tab_id">
+                <div class="ops-summary-block"><div class="ops-kicker" x-text="tab.origin"></div><p x-text="tab.title||tab.url_path"></p><small class="ops-meta" x-text="'Tab '+tab.tab_id+(tab.refs_valid?' · Ready':' · Re-authorize')"></small></div>
+              </template>
+              <div class="ops-file-actions" x-show="opsBrowser?.connection">
+                <button type="button" class="ops-link" x-show="opsBrowserActive()" :disabled="opsBrowserBusy" @click="opsBrowserPause()">Pause</button>
+                <button type="button" class="ops-link" x-show="opsBrowserPaused()" :disabled="opsBrowserBusy" @click="opsBrowserResume()">Resume</button>
+                <button type="button" class="ops-link" x-show="!opsBrowserLive() && (opsBrowserActive() || opsBrowserPaused())" :disabled="opsBrowserBusy" @click="opsBrowserTakeover()">Take over</button>
+                <button type="button" class="ops-link" x-show="opsBrowser?.connection?.status!=='disconnected' && opsBrowser?.connection?.status!=='revoked'" :disabled="opsBrowserBusy" @click="opsBrowserDisconnect()">Disconnect</button>
+                <button type="button" class="ops-link" x-show="opsBrowser?.connection?.status!=='revoked'" :disabled="opsBrowserBusy" @click="opsBrowserRevoke()">Revoke</button>
+              </div>
+              <div class="ops-summary-block" x-show="opsBrowserCode">
+                <div class="ops-kicker">Pair Edge extension</div>
+                <p><b x-text="opsBrowserCode"></b> <small class="ops-meta" x-text="opsBrowserSecondsLeft+'s'"></small></p>
+                <div class="ops-file-actions"><button type="button" class="ops-link" :disabled="opsBrowserBusy" @click="opsBrowserPair()">New code</button></div>
+              </div>
+              <div class="ops-summary-block" x-show="!opsBrowserCode">
+                <div class="ops-kicker">Edge extension</div>
+                <div class="ops-file-actions"><button type="button" class="ops-link" :disabled="opsBrowserBusy" @click="opsBrowserPair()">Generate code</button></div>
+              </div>
+            </div>
+            <div x-show="opsTab==='activity'">
+              <div class="ops-meta" x-show="!opsRecentEvents().length">No activity yet.</div>
+              <template x-for="(event,index) in opsRecentEvents()" :key="index"><div class="ops-summary-block"><small class="ops-meta" x-text="event.created_at?formatTime(event.created_at):'Now'"></small><p x-text="event.label"></p></div></template>
+            </div>
+            <template x-for="p in opsProjects().filter(p=>opsTab==='project:'+p.id)" :key="p.id"><div class="ops-summary-block"><div class="ops-kicker" x-text="p.status||'Project'"></div><b x-text="p.title||p.id"></b><p class="ops-meta" x-text="p.id"></p><p x-text="p.description||''"></p></div></template>
+            <template x-if="opsPreview">
+              <div class="ops-preview" x-data="{raw:false}">
+                <div class="ops-row"><b class="truncate" x-text="opsPreview?.file.name"></b><button x-show="opsPreview?.markdown" class="ops-link" @click="raw=!raw" x-text="raw?'Preview':'Source'"></button><a class="ops-link" :href="opsFileUrl(opsPreview?.file.id)" download>Export</a></div>
+                <p class="ops-meta" x-show="opsPreview?.notice" x-text="opsPreview?.notice"></p>
+                <template x-if="opsPreview?.image"><img class="max-w-full" :src="opsPreview?.image" alt="File preview"></template>
+                <template x-if="opsPreview?.markdown && !raw"><div class="ops-markdown" x-html="renderOpsDocument(opsPreview?.text)"></div></template>
+                <pre x-show="!opsPreview?.markdown || raw" x-text="opsPreview?.text"></pre>
+              </div>
+            </template>
+          </div>
         </aside>
       </div>
     </div>
@@ -1495,8 +1479,10 @@
   <script src="/static/js/logs.js"></script>
   <script src="/static/js/ctf-graph.js"></script>
   <script src="/static/js/writeups.js"></script>
+  <script src="/static/js/ops-commands.js"></script>
   <script src="/static/js/ops-chat.js"></script>
-  <script src="/static/js/workflows.js"></script>
+<script src="/static/js/ops-browser.js"></script>
+<script src="/static/js/ops-panel.js"></script>
   <script src="/static/js/settings.js"></script>
   <template x-if="reviewId && reviewId===selectedId">
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" @click.self="closeReview()" @keydown.escape.window="closeReview()">

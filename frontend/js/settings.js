@@ -26,11 +26,12 @@ function ipcSettings() {
       _edits: {},
       pendingQuestions: [], questionAnswers: {}, questionExpanded: {}, questionCollapsed: {}, questionBusy: false, questionError: "",
       async loadQuestions(){
-        if(!this.opsSessionId){ this.pendingQuestions=[]; return; }
+        const sessionId=this.opsSessionId;
+        if(!sessionId){ this.pendingQuestions=[]; return; }
         try{
-          const result=await this.api("GET","/questions?session_id="+encodeURIComponent(this.opsSessionId));
-          this.pendingQuestions=result.questions||[];
-        }catch(error){ this.pendingQuestions=[]; }
+          const result=await this.api("GET","/questions?session_id="+encodeURIComponent(sessionId));
+          if(sessionId===this.opsSessionId) this.pendingQuestions=result.questions||[];
+        }catch(error){ if(sessionId===this.opsSessionId) this.pendingQuestions=[]; }
       },
       async answerQuestion(questionId){
         const question=this.pendingQuestions.find(item=>item.id===questionId)||this.pendingQuestions[0];

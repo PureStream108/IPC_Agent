@@ -21,7 +21,7 @@ def client(tmp_path):
     """Unauthenticated app rooted in tmp_path for public markup and assets."""
 
     cfgdir = write_mock_config(tmp_path / "config")
-    app = create_app(root=tmp_path)
+    app = create_app(root=tmp_path, config_dir=cfgdir)
     with TestClient(app) as c:
         c.app.state.ipc.config_dir = cfgdir
         c.app.state.ipc.reload_config()
@@ -96,18 +96,15 @@ def test_index_served(client):
     assert "已回答问题" in body
     assert "Project phase: " in body
     assert "IPC startup: " not in body
-    assert "deleteOpsWorkflow" in body
-    assert "authorizeOpsWorkflow" in body
-    assert "/confirmation" in body
+    assert "startOpsRun" not in body
+    assert "confirmOpsWorkflow" not in body
+    assert "loadWorkflowPresets" not in body
+    assert "Platform presets" not in body
     assert "onQuestionEnter($event, question.id)" in body
     assert "Workflow secret" not in body
     assert 'question.sensitive?"******"' not in body
     assert 'placeholder="confirmation phrase"' not in body
     assert "Review every URL, method and template above, then type:" not in body
-    assert "startOpsRun" in body
-    assert "opsStartBlockedReason" in body
-    assert "/preflight" in body
-    assert "payload.select=selection" in body
     assert "projectStatusFilter" in body
     assert "filteredProjects()" in body
     assert "projectStatusGroup(status)" in body
@@ -123,27 +120,20 @@ def test_index_served(client):
     assert "autoGrowOpsInput" in body
     assert "Enter to send · Shift+Enter for newline" in body
     assert "Ctrl+Enter to send" not in body
-    assert 'showOps=false;openIPCConfig()' in body
+    assert 'closeOps();openIPCConfig()' in body
     assert '@click="openSkills()"' in body
-    assert "flex flex-col gap-1.5 pb-2 mb-2" in body
-    assert "this.opsWorkflowId===workflowId ? null : workflowId" in body
-    assert "built-in GZCTF workflow setup" in body
-    assert "New GZCTF" not in body
-    assert "GZCTF via IPC" not in body
-    assert "startPresetWithIpc" in body
-    assert "loadWorkflowPresets" in body
-    assert "Platform presets" in body
-    assert "配置 GZCTF 预设" in body
-    assert "secret_name=gzctf_token" not in body
+    assert 'aria-label="Work tabs"' in page and 'aria-label="Summary"' in page
+    assert 'aria-label="Rename conversation"' in page
     assert "Search loaded logs" in body
     # The log catalog is metadata-only; entry bodies load per selection.
     assert '"/logs/projects"+query' in body
     assert "loadGlobalLogCatalog" in body
     assert "loadSelectedLogEntries" in body
     assert "selectLogKind" in body
-    assert "logCompetitionFilterId" in body
+    assert "logCompetitionFilterId" not in body
+    assert "competitionFilterId" not in body
     assert "/logs/projects?limit=500" not in body
-    assert "workflow_id:this.opsWorkflowId" in body
+    assert "workflow_id:this.opsWorkflowId" not in body
     assert "skillSearchResults" in body
     assert "installSkillSpec" in body
     assert "uploadSkillFile" in body
@@ -151,23 +141,19 @@ def test_index_served(client):
     assert "/skills/upload" in body
     assert '"/skills/move"' in body
     assert '"/skills/add"' in body
-    assert "credentials for IPC" in body
+    assert "Message IPC" in body
     assert "pollOpsRun" in body
     assert "token/value (never added to chat history)" not in body
     assert "openOpsAgent" in body
     assert '"/api/ops/chat"' in body
-    assert "confirmOpsWorkflow" in body
-    # CTF execution is run-owned: the bypass buttons are gone and the run view
-    # is the control surface instead.
+    # CTF execution is project-owned; the bypass buttons and old run console are gone.
     assert "submitFoundFlags" not in body
     assert "Import all" not in body
     assert "Submit all found flags" not in body
-    assert "openRuns()" in body
-    assert "/api/runs" in body
-    assert "runControl(action)" in body
-    assert "current.ownership.ownership==='competition'" in body
-    assert "'run ' + (current.ownership.run_id||'').slice(0,8)" in body
-    assert "activeRun()" in body
+    assert "openRuns()" not in body
+    assert "/api/runs" not in body
+    assert "runControl(action)" not in body
+    assert "activeRun()" not in body
     assert "addMember" not in body
     assert "API surface" in body
     assert "chat_completions" in body
@@ -204,19 +190,19 @@ def test_index_served(client):
     assert 'etype:kind' not in body
     assert '"taxi-direction":"vertical"' in body
     assert '"control-point-distances":"data(curveDistances)"' in body
-    # The standalone Competition console is gone; its per-contest view is a
-    # project filter in the sidebar instead.
+    # The standalone Competition console and contest filter are gone; projects
+    # are organized with the project status filter.
     assert 'x-show="showCompetition"' not in body
     assert "openCompetition()" not in body
     assert "loadCompetitionRuns" not in body
     assert "memberHealthDot(item)" not in body
     assert "mergedEvents()" not in body
     assert "formatQuietSeconds" not in body
-    assert "/projects/competitions" in body
-    assert "competitionFilterId" in body
-    assert "competitionFilterOpen=!competitionFilterOpen" in body
-    assert "loadCompetitions" in body
-    assert "competitionProjects()" in body
+    assert "/projects/competitions" not in body
+    assert "competitionFilterId" not in body
+    assert "competitionFilterOpen=!competitionFilterOpen" not in body
+    assert "loadCompetitions" not in body
+    assert "competitionProjects()" not in body
     assert body.count("formatDuration(ms)") == 1
     # WP is a hot switch on the WP pages, mirroring the Logs "Enabled" toggle.
     assert "wpEnabled" in body
@@ -241,11 +227,12 @@ def test_static_assets(client):
     ("script", "expected"),
     [
         ("ops_chat_checks.mjs", "ok"),
+        ("ops_browser_checks.mjs", "ops browser checks passed"),
         ("wp_viewer_checks.mjs", "ok"),
         ("interface_regressions.mjs", "Interface regressions passed"),
         ("ctf_graph_checks.mjs", "ctf graph checks passed"),
     ],
-    ids=["ops_chat", "wp_viewer", "interface_regressions", "ctf_graph"],
+    ids=["ops_chat", "ops_browser", "wp_viewer", "interface_regressions", "ctf_graph"],
 )
 def test_frontend_helpers_execute(script, expected):
     """Execute the browser helpers instead of only asserting that markup exists.
