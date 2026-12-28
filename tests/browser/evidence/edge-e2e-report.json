@@ -1,0 +1,654 @@
+{
+  "ok": true,
+  "generated_at": "2026-12-27T17:10:52.572866+00:00",
+  "duration_ms": 38342.2,
+  "edge_executable": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "extension_id": "kfjkknhkhieilpiceejkfmkekeigdcne",
+  "service_worker": "chrome-extension://kfjkknhkhieilpiceejkfmkekeigdcne/background.js",
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
+  "ua_version": "159.0.0.0",
+  "edge_version": "159.0.4402.78",
+  "tab_id": 877880414,
+  "tab_targets": [
+    [
+      "B20016910391B41AC65D170DF365C58B",
+      "IPC Edge Bridge",
+      "chrome-extension://kfjkknhkhieilpiceejkfmkekeigdcne/popup.html"
+    ],
+    [
+      "57094451598A2C0E212BA693F6459AE6",
+      "IPC Edge Test Page",
+      "http://127.0.0.1:8000/testpage"
+    ],
+    [
+      "2B89A5E122C3B54751ADC6C0268B3D57",
+      "about:blank",
+      "about:blank"
+    ]
+  ],
+  "stale_payload": {
+    "ref": "e7",
+    "snapshot_id": "sf2039cf910bd340de427c70b"
+  },
+  "screenshot_outcome": {
+    "id": "cmd_0018",
+    "kind": "screenshot",
+    "tab_id": 877880414,
+    "ok": true,
+    "result": {
+      "origin": "http://127.0.0.1:8000",
+      "path": "/testpage",
+      "title": "IPC Edge Test Page",
+      "media_type": "image/jpeg",
+      "data": "<base64:19212>"
+    },
+    "error_code": null,
+    "error": null,
+    "received_at": "2026-12-27T17:10:40.396864+00:00"
+  },
+  "paused_command": "cmd_0019",
+  "storage_after_revoke": {
+    "has_connection": false,
+    "has_revoked": true,
+    "revoked_origin": "http://127.0.0.1:8000"
+  },
+  "mock": {
+    "events": [
+      {
+        "at": "2026-12-27T17:10:34.294873+00:00",
+        "event": "pair_claim"
+      },
+      {
+        "at": "2026-12-27T17:10:34.858179+00:00",
+        "event": "tab_authorized",
+        "tab_id": 877880414,
+        "origin": "http://127.0.0.1:8000",
+        "path": "/testpage"
+      },
+      {
+        "at": "2026-12-27T17:10:36.766529+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0001",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:36.766797+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0001",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:36.807059+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0001",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:36.933730+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0002",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:36.933882+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0002",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:36.962623+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0002",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:37.114821+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0003",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.119184+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0003",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.152683+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0003",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:37.424195+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0004",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:37.425466+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0004",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:37.441538+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0004",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:37.595352+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0005",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.598573+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0005",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.621854+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0005",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:37.767240+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0006",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:37.767534+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0006",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:37.791983+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0006",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:37.948302+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0007",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.948818+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0007",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:37.979824+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0007",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:38.134924+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0008",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:38.135060+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0008",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:38.155569+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0008",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:38.307500+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0009",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:38.308269+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0009",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:38.335386+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0009",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:38.506797+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0010",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:38.507780+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0010",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:38.524537+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0010",
+        "ok": false,
+        "error_code": "stale_ref"
+      },
+      {
+        "at": "2026-12-27T17:10:38.696070+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0011",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:38.698227+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0011",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:38.752510+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0011",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:38.853224+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0012",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:38.854286+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0012",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:38.892471+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0012",
+        "ok": false,
+        "error_code": "sensitive_field"
+      },
+      {
+        "at": "2026-12-27T17:10:39.037086+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0013",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:39.037219+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0013",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:39.067503+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0013",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:39.205876+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0014",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:39.209229+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0014",
+        "kind": "fill"
+      },
+      {
+        "at": "2026-12-27T17:10:39.226463+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0014",
+        "ok": false,
+        "error_code": "sensitive_field"
+      },
+      {
+        "at": "2026-12-27T17:10:39.381837+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0015",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:39.383281+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0015",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:39.402915+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0015",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:39.544030+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0016",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:39.544735+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0016",
+        "kind": "click"
+      },
+      {
+        "at": "2026-12-27T17:10:39.570207+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0016",
+        "ok": false,
+        "error_code": "blocked_action"
+      },
+      {
+        "at": "2026-12-27T17:10:39.718791+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0017",
+        "kind": "scroll"
+      },
+      {
+        "at": "2026-12-27T17:10:39.719298+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0017",
+        "kind": "scroll"
+      },
+      {
+        "at": "2026-12-27T17:10:39.751563+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0017",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:40.189180+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0018",
+        "kind": "screenshot"
+      },
+      {
+        "at": "2026-12-27T17:10:40.231067+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0018",
+        "kind": "screenshot"
+      },
+      {
+        "at": "2026-12-27T17:10:40.396883+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0018",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:40.567225+00:00",
+        "event": "control_pause"
+      },
+      {
+        "at": "2026-12-27T17:10:40.750716+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0019",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:42.999060+00:00",
+        "event": "control_resume"
+      },
+      {
+        "at": "2026-12-27T17:10:43.073578+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0019",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:43.100768+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0019",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:43.244442+00:00",
+        "event": "disconnect"
+      },
+      {
+        "at": "2026-12-27T17:10:43.810602+00:00",
+        "event": "tab_authorized",
+        "tab_id": 877880414,
+        "origin": "http://127.0.0.1:8000",
+        "path": "/testpage"
+      },
+      {
+        "at": "2026-12-27T17:10:43.981927+00:00",
+        "event": "tab_revoked",
+        "tab_id": 877880414,
+        "reason": "cross_origin_navigation",
+        "existed": true
+      },
+      {
+        "at": "2026-12-27T17:10:44.505290+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0020",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:44.612787+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0020",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:44.630457+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0020",
+        "ok": false,
+        "error_code": "tab_not_authorized"
+      },
+      {
+        "at": "2026-12-27T17:10:45.033097+00:00",
+        "event": "tab_authorized",
+        "tab_id": 877880414,
+        "origin": "http://127.0.0.1:8000",
+        "path": "/testpage"
+      },
+      {
+        "at": "2026-12-27T17:10:45.057418+00:00",
+        "event": "command_queued",
+        "command_id": "cmd_0021",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:45.060098+00:00",
+        "event": "command_leased",
+        "command_id": "cmd_0021",
+        "kind": "read"
+      },
+      {
+        "at": "2026-12-27T17:10:45.112614+00:00",
+        "event": "command_result",
+        "command_id": "cmd_0021",
+        "ok": true,
+        "error_code": null
+      },
+      {
+        "at": "2026-12-27T17:10:45.287384+00:00",
+        "event": "control_revoke"
+      }
+    ],
+    "heartbeats": 1,
+    "results_count": 21
+  },
+  "checks": [
+    {
+      "name": "extension_loaded_in_edge",
+      "ok": true,
+      "duration_ms": 0.0,
+      "detail": "extension_id=kfjkknhkhieilpiceejkfmkekeigdcne edge=159.0.4402.78"
+    },
+    {
+      "name": "popup_pair_with_code",
+      "ok": true,
+      "duration_ms": 464.1,
+      "detail": "token_length=48 prefix=ipcb_"
+    },
+    {
+      "name": "popup_authorize_active_tab",
+      "ok": true,
+      "duration_ms": 544.3,
+      "detail": "tab_id=877880414 origin=http://127.0.0.1:8000"
+    },
+    {
+      "name": "invoke_extension_action",
+      "ok": true,
+      "duration_ms": 1013.6,
+      "detail": "real action invoked on test page tab target 57094451598A2C0E212BA693F6459AE6"
+    },
+    {
+      "name": "popup_shows_connection_and_tab",
+      "ok": true,
+      "duration_ms": 770.0,
+      "detail": "popup lists 1 authorized tab; status Active"
+    },
+    {
+      "name": "read_visible_text_tables_controls",
+      "ok": true,
+      "duration_ms": 194.9,
+      "detail": "snapshot=s1ffc4135ffefea082fc383ed controls=9 tables=1"
+    },
+    {
+      "name": "fill_text_input",
+      "ok": true,
+      "duration_ms": 471.6,
+      "detail": "ref=e1 value='Ada Lovelace'"
+    },
+    {
+      "name": "fill_select_option",
+      "ok": true,
+      "duration_ms": 366.0,
+      "detail": "ref=e5 value='blue'"
+    },
+    {
+      "name": "fill_textarea",
+      "ok": true,
+      "duration_ms": 364.3,
+      "detail": "ref=e6 value='Edge bridge note'"
+    },
+    {
+      "name": "click_button_runs_page_handler",
+      "ok": true,
+      "duration_ms": 374.1,
+      "detail": "ref=e7 count=1"
+    },
+    {
+      "name": "stale_ref_rejected",
+      "ok": true,
+      "duration_ms": 186.2,
+      "detail": "error_code=stale_ref"
+    },
+    {
+      "name": "sensitive_password_rejected",
+      "ok": true,
+      "duration_ms": 336.4,
+      "detail": "error_code=sensitive_field name='Password'"
+    },
+    {
+      "name": "sensitive_card_field_rejected",
+      "ok": true,
+      "duration_ms": 352.8,
+      "detail": "error_code=sensitive_field autocomplete='cc-number'"
+    },
+    {
+      "name": "payment_button_blocked",
+      "ok": true,
+      "duration_ms": 337.9,
+      "detail": "error_code=blocked_action name='Pay now'"
+    },
+    {
+      "name": "scroll_down",
+      "ok": true,
+      "duration_ms": 248.9,
+      "detail": "scroll_y=1013 window.scrollY=1012.6666870117188"
+    },
+    {
+      "name": "screenshot_visible_tab",
+      "ok": true,
+      "duration_ms": 568.5,
+      "detail": "jpeg_bytes=14409 origin=http://127.0.0.1:8000"
+    },
+    {
+      "name": "pause_blocks_command_dispatch",
+      "ok": true,
+      "duration_ms": 2459.9,
+      "detail": "pending=1 after 2.2s, no lease during pause"
+    },
+    {
+      "name": "resume_dispatches_pending_command",
+      "ok": true,
+      "duration_ms": 192.5,
+      "detail": "queued read completed after resume"
+    },
+    {
+      "name": "popup_disconnect_clears_tabs",
+      "ok": true,
+      "duration_ms": 206.1,
+      "detail": "status=disconnected tabs=0"
+    },
+    {
+      "name": "reauthorize_after_disconnect",
+      "ok": true,
+      "duration_ms": 504.5,
+      "detail": "tab re-authorized, status active"
+    },
+    {
+      "name": "cross_origin_navigation_revokes_tab",
+      "ok": true,
+      "duration_ms": 777.2,
+      "detail": "tab revoked on cross-origin navigation; command rejected: tab_not_authorized"
+    },
+    {
+      "name": "reauthorize_after_cross_origin",
+      "ok": true,
+      "duration_ms": 536.2,
+      "detail": "tab re-authorized and readable"
+    },
+    {
+      "name": "heartbeat_posted",
+      "ok": true,
+      "duration_ms": 5.7,
+      "detail": "heartbeats=1"
+    },
+    {
+      "name": "revoke_clears_extension_token",
+      "ok": true,
+      "duration_ms": 1307.2,
+      "detail": "token removed; revoked marker stored; pair form shown"
+    }
+  ]
+}

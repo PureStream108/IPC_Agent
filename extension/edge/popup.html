@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IPC Edge Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup">
+    <header class="head">
+      <img class="mark" src="icons/icon32.png" alt="" width="24" height="24">
+      <h1>IPC Edge Bridge</h1>
+      <span id="statusPill" class="pill idle">Not paired</span>
+    </header>
+    <p id="statusLine" class="status">Pair with a code from the IPC Edge panel.</p>
+    <p id="errorBox" class="error" role="alert" hidden></p>
+
+    <form id="pairForm" class="section" novalidate>
+      <label class="field"><span>IPC origin</span><input id="originInput" type="text" inputmode="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:8000"></label>
+      <label class="field"><span>Pairing code</span><input id="codeInput" type="text" spellcheck="false" autocomplete="off" placeholder="Code from IPC"></label>
+      <button id="pairButton" class="primary" type="submit">Pair</button>
+    </form>
+
+    <section id="connectedSection" class="section" hidden>
+      <div class="summary">
+        <div class="summary-row"><span class="label">Origin</span><span id="originText" class="value"></span></div>
+        <div id="metaText" class="meta"></div>
+      </div>
+      <div class="section-head"><h2>Authorized tabs</h2><span id="tabCount" class="count"></span></div>
+      <ul id="tabList" class="tabs"></ul>
+      <p id="noTabs" class="empty">No tabs authorized.</p>
+      <button id="authorizeButton" class="primary" type="button">Authorize current tab</button>
+      <button id="disconnectButton" class="ghost" type="button">Disconnect</button>
+    </section>
+
+    <footer id="currentTab" class="foot"></footer>
+  </main>
+  <script src="popup.js" defer></script>
+</body>
+</html>
