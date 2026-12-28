@@ -196,4 +196,3 @@ def test_standalone_member_binds_background_jobs_to_its_project_session(deps):
     payload = json.loads(result.observation.removeprefix("[job_status] "))
     assert payload["ok"] is True
     assert payload["jobs"] == []
-

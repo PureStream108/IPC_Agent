@@ -626,4 +626,3 @@ def test_parked_project_resume_transitions_status_back_to_running(state):
         assert _lifecycle_status(state, pid) == "running"
     finally:
         orch.shutdown()
-

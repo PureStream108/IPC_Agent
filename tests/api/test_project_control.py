@@ -115,4 +115,3 @@ def test_ops_project_control_http_lifecycle(client, monkeypatch):
     _wait_ready(orchestrator, pid)
 
     assert client.post(f"/api/ops/projects/{pid}/pause").status_code == 200
-

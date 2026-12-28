@@ -1142,4 +1142,3 @@ def _llm_error_message(exc: requests.RequestException) -> str:
         pass
     suffix = f": {detail[:240]}" if detail else ""
     return f"IPC LLM returned HTTP {status_code}{suffix}"
-
