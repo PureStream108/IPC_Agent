@@ -181,6 +181,21 @@ class ContainerPool:
         with self._lock:
             return self._tasks.get(project_id)
 
+    def existing_member_sandbox(self, project_id: str, member: str):
+        """Return a view onto an existing container without starting or creating one."""
+        with self._lock:
+            cached = self._sandboxes.get(self._key(project_id, member))
+            task = self._tasks.get(project_id)
+        if cached is not None:
+            return cached
+        if self.backend != "docker":
+            return None
+        from backend.sandbox.task_sandbox import MemberSandbox, member_workdir
+
+        if task is None:
+            task = self._new_task(project_id, None)
+        return MemberSandbox(task, member, member_workdir(member))
+
     def stop_project(self, project_id: str) -> None:
         with self._lock:
             keys = [k for k in self._sandboxes if k[0] == project_id]

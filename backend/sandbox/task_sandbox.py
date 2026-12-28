@@ -9,7 +9,6 @@ import shlex
 import tarfile
 import threading
 import time
-import uuid
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
@@ -20,10 +19,13 @@ from backend.sandbox.errors import (
     SandboxStartupError,
     classify_docker_startup_error,
 )
-from backend.sandbox.output import (
-    DEFAULT_OUTPUT_BYTES,
-    OUTPUT_FINALIZER,
-    OUTPUT_PAGE_READER,
+from backend.sandbox.output import DEFAULT_OUTPUT_BYTES
+from backend.sandbox.process_runner import (
+    DEFAULT_JOB_TIMEOUT,
+    RUNNER_CONTAINER_PATH,
+    RUNNER_FILENAME,
+    RUNNER_SOURCE,
+    runner_script_command,
 )
 from backend.sandbox.sandbox import ExecResult
 from backend.sandbox.webui_proxy import webui_proxy_manager
@@ -36,6 +38,7 @@ DEFAULT_CONTAINER_ENV: dict[str, str] = {"MALLOC_ARENA_MAX": "2"}
 ATTACHMENTS_DIR = f"{WORKSPACE}/attachments"
 SHARED_DIR = f"{WORKSPACE}/shared"
 JOBS_DIR = f"{WORKSPACE}/.ipc/jobs"
+INTERNAL_OUT_DIR = "/tmp/.ipc-sandbox-run/out"
 
 
 def _safe_segment(value: str) -> str:
@@ -49,89 +52,21 @@ def job_dir(job_id: str) -> str:
     return f"{JOBS_DIR}/{_safe_segment(job_id)}"
 
 
-
-
-def job_launch_script(directory: str, command: str, workdir: str) -> str:
-    """Shell that starts ``command`` detached and records its exit status.
-
-    Two details carry the durability:
-
-    * ``set -m`` enables job control, which puts the background job in its own
-      process group.  That is what lets ``job_cancel_script`` kill the whole
-      tree with one negative PID instead of orphaning grandchildren that still
-      hold the output files open.  ``setsid`` would do the same but is not
-      present in every shell the tests and dev sandboxes use, and a silent
-      ``command not found`` there means the job never starts at all.
-    * The supervisor writes ``status`` only after the real command exits, so a
-      missing ``status`` file means "did not finish", never "succeeded".
-
-    Written as separate statements rather than one ``&&`` chain on purpose:
-    ``&`` binds more loosely than ``&&``, so a single chain ending in ``&``
-    backgrounds the *whole* chain - including the ``mkdir`` - and the following
-    write of the pid file then races a directory that does not exist yet.
-    """
-    quoted = shlex.quote(directory)
-    supervisor = (
-        f"bash -lc {shlex.quote(command)} "
-        f"> {quoted}/stdout 2> {quoted}/stderr < /dev/null; "
-        f"printf '%s' \"$?\" > {quoted}/status"
+def job_launch_script(directory: str, command: str, workdir: str, timeout: int = DEFAULT_JOB_TIMEOUT) -> str:
+    """Launch a detached job through the unified sandbox process runner."""
+    return runner_script_command(
+        "job-start", "--dir", directory, "--workdir", workdir, "--timeout", str(timeout), "--", command
     )
-    return "\n".join((
-        "set -e",
-        f"mkdir -p {quoted}",
-        f"cd {shlex.quote(workdir)}",
-        "set -m",
-        f"nohup bash -c {shlex.quote(supervisor)} >/dev/null 2>&1 < /dev/null &",
-        "child=$!",
-        f"printf '%s' \"$child\" > {quoted}/pid",
-        (f"(sed 's/.*) //' /proc/$child/stat 2>/dev/null | awk '{{print $20}}' "
-        f"|| true) > {quoted}/starttime"),
-        f"cat {quoted}/pid",
-    ))
 
 
 def job_probe_script(directory: str) -> str:
-    """Shell that reports a job's pid, recorded status and liveness.
-
-    Liveness requires both that the pid exists *and* that its start time still
-    matches what was recorded at launch. Without the second check a recycled
-    pid - routine after a container restart, where pids begin again from low
-    numbers - makes a long-dead job look like it is still running.
-    """
-    quoted = shlex.quote(directory)
-    return (
-        f"pid=$(cat {quoted}/pid 2>/dev/null || true); "
-        f"status=$(cat {quoted}/status 2>/dev/null || true); "
-        f"want=$(cat {quoted}/starttime 2>/dev/null || true); "
-        f"alive=no; "
-        f'if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then alive=yes; fi; '
-        f"have=$(sed 's/.*) //' /proc/$pid/stat 2>/dev/null | awk '{{print $20}}' || true); "
-        f'if [ "$alive" = yes ] && [ -n "$want" ] && [ -n "$have" ] '
-        f'&& [ "$want" != "$have" ]; then alive=no; fi; '
-        f"out=$(wc -c < {quoted}/stdout 2>/dev/null || echo 0); "
-        f"err=$(wc -c < {quoted}/stderr 2>/dev/null || echo 0); "
-        f"printf 'pid=%s status=%s alive=%s stdout=%s stderr=%s' "
-        f'"$pid" "$status" "$alive" "$out" "$err"'
-    )
+    """Report a detached job's pid, status and start-time-checked liveness."""
+    return runner_script_command("job-probe", "--dir", directory)
 
 
 def job_cancel_script(directory: str) -> str:
-    """Shell that kills a job's whole process group, then the leader.
-
-    Same reasoning as the exec timeout path (commit 3612261): killing only the
-    leader leaves grandchildren alive holding the output files open. The
-    negative PID targets the process group that ``set -m`` created in
-    ``job_launch_script`` for exactly this.
-    """
-    quoted = shlex.quote(directory)
-    return (
-        f"pid=$(cat {quoted}/pid 2>/dev/null || true); "
-        f'if [ -z "$pid" ]; then exit 1; fi; '
-        f'kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; '
-        f"sleep 2; "
-        f'kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; '
-        f"exit 0"
-    )
+    """Cancel a detached job's supervisor and whole process group."""
+    return runner_script_command("job-cancel", "--dir", directory)
 
 
 def parse_job_probe(output: str) -> dict:
@@ -198,6 +133,7 @@ class TaskSandbox:
         self._lock = threading.RLock()
         self._member_dirs: set[str] = set()
         self._exec_slots = threading.BoundedSemaphore(MAX_CONCURRENT_EXECS)
+        self.output_limit = DEFAULT_OUTPUT_BYTES
 
     def _docker(self):
         if self._client is None:
@@ -249,64 +185,103 @@ class TaskSandbox:
                 return name
         return next(iter(networks), None)
 
+    def _image_matches(self, container, client) -> bool:
+        attrs = getattr(container, "attrs", {}) or {}
+        cfg_image = (attrs.get("Config") or {}).get("Image")
+        if cfg_image and cfg_image == self.image:
+            return True
+        try:
+            expected = client.images.get(self.image).id
+            return bool(expected and attrs.get("Image") == expected)
+        except Exception:
+            return False
+
+    def _is_compatible_container(self, container, client) -> bool:
+        attrs = getattr(container, "attrs", {}) or {}
+        init_ok = (attrs.get("HostConfig") or {}).get("Init") is True
+        return bool(init_ok and self._image_matches(container, client))
+
+    def _create_container(self, client):
+        from docker.errors import ImageNotFound
+
+        run_kwargs = {
+            "image": self.image,
+            "command": ["sleep", "infinity"],
+            "detach": True,
+            "name": self._container_name,
+            "working_dir": "/",
+            "init": True,
+            "extra_hosts": {"host.docker.internal": "host-gateway"},
+            "volumes": {self._volume_name: {"bind": WORKSPACE, "mode": "rw"}},
+            "environment": dict(self.env) or None,
+        }
+        if self.mem_limit:
+            run_kwargs["mem_limit"] = self.mem_limit
+        if self.pids_limit:
+            run_kwargs["pids_limit"] = int(self.pids_limit)
+        if self.network:
+            self._shared_network = self._shared_network_name()
+            if self._shared_network:
+                run_kwargs["network"] = self._shared_network
+            else:
+                run_kwargs["network_mode"] = "bridge"
+        else:
+            run_kwargs["network_mode"] = "none"
+        try:
+            container = client.containers.run(**run_kwargs)
+        except ImageNotFound as exc:
+            raise DockerImageError(
+                f"task image '{self.image}' is unavailable; "
+                "build the ipc-task-image service first",
+                operation="create task container",
+            ) from exc
+        except Exception as exc:
+            raise classify_docker_startup_error(
+                exc,
+                "create task container",
+            ) from exc
+        return container, True
 
     def start(self) -> None:
         with self._lock:
             if self._container is not None:
                 return
             client = self._docker()
-            from docker.errors import ImageNotFound, NotFound
+            from docker.errors import NotFound
 
             created = False
+            container = None
             try:
                 try:
-                    container = client.containers.get(self._container_name)
-                    container.reload()
-                    mounts = getattr(container, "attrs", {}).get("Mounts")
+                    existing = client.containers.get(self._container_name)
+                    existing.reload()
+                    mounts = getattr(existing, "attrs", {}).get("Mounts")
                     if mounts is not None and not any(m.get("Destination") == WORKSPACE for m in mounts):
                         raise DockerConfigurationError(
                             "legacy task container has no persistent workspace; export /workspace before recreating it",
                             operation="validate workspace persistence",
                         )
-                    if getattr(container, "status", "running") != "running":
-                        container.start()
-                except NotFound:
-                    run_kwargs = {
-                        "image": self.image,
-                        "command": ["sleep", "infinity"],
-                        "detach": True,
-                        "name": self._container_name,
-                        "working_dir": "/",
-                        "extra_hosts": {"host.docker.internal": "host-gateway"},
-                        "volumes": {self._volume_name: {"bind": WORKSPACE, "mode": "rw"}},
-                        "environment": dict(self.env) or None,
-                    }
-                    if self.mem_limit:
-                        run_kwargs["mem_limit"] = self.mem_limit
-                    if self.pids_limit:
-                        run_kwargs["pids_limit"] = int(self.pids_limit)
-                    if self.network:
-                        self._shared_network = self._shared_network_name()
-                        if self._shared_network:
-                            run_kwargs["network"] = self._shared_network
-                        else:
-                            run_kwargs["network_mode"] = "bridge"
+                    if self._is_compatible_container(existing, client):
+                        container = existing
+                        if getattr(container, "status", "running") != "running":
+                            container.start()
+                        networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
+                        self._shared_network = next(
+                            (name for name in networks if name != "bridge"), None
+                        )
                     else:
-                        run_kwargs["network_mode"] = "none"
-                    try:
-                        container = client.containers.run(**run_kwargs)
-                        created = True
-                    except ImageNotFound as exc:
-                        raise DockerImageError(
-                            f"task image '{self.image}' is unavailable; "
-                            "build the ipc-task-image service first",
-                            operation="create task container",
-                        ) from exc
-                    except Exception as exc:
-                        raise classify_docker_startup_error(
-                            exc,
-                            "create task container",
-                        ) from exc
+                        attrs = getattr(existing, "attrs", {}) or {}
+                        _recovery_logger.info(
+                            "replacing legacy task container %s (init=%s) while preserving volume %s",
+                            self._container_name,
+                            (attrs.get("HostConfig") or {}).get("Init"),
+                            self._volume_name,
+                        )
+                        with suppress(Exception):
+                            existing.remove(force=True)
+                        container, created = self._create_container(client)
+                except NotFound:
+                    container, created = self._create_container(client)
                 except Exception as exc:
                     if isinstance(exc, SandboxStartupError):
                         raise
@@ -314,18 +289,14 @@ class TaskSandbox:
                         exc,
                         "inspect or start task container",
                     ) from exc
-                else:
-                    networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
-                    self._shared_network = next(
-                        (name for name in networks if name != "bridge"), None
-                    )
 
                 self._container = container
                 self._init_workspace(container)
                 self._copy_attachments()
+                self._install_runner(container)
             except Exception as exc:
                 with suppress(Exception):
-                    if created and "container" in locals():
+                    if created and container is not None:
                         container.remove(force=True)
                 self._container = None
                 if isinstance(exc, SandboxStartupError):
@@ -334,6 +305,34 @@ class TaskSandbox:
                     exc,
                     "initialize task container",
                 ) from exc
+
+    def attach_existing(self) -> bool:
+        """Attach to an already running container without creating or starting one."""
+        with self._lock:
+            if self._container is not None:
+                return True
+            try:
+                client = self._docker()
+            except Exception:
+                raise
+            from docker.errors import NotFound
+
+            try:
+                container = client.containers.get(self._container_name)
+                container.reload()
+            except NotFound:
+                return False
+            if getattr(container, "status", "running") != "running":
+                return False
+            self._container = container
+            return True
+
+    @staticmethod
+    def _is_container_gone_error(exc: Exception) -> bool:
+        code = getattr(exc, "status_code", None) or getattr(
+            getattr(exc, "response", None), "status_code", None
+        )
+        return code == 404
 
     def _init_workspace(self, container) -> None:
         setup = (
@@ -351,6 +350,17 @@ class TaskSandbox:
                 f"failed to initialize task workspace: {detail.strip()}",
                 operation="initialize task container",
             )
+
+    def _install_runner(self, container) -> None:
+        data = RUNNER_SOURCE.encode("utf-8")
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as tar:
+            info = tarfile.TarInfo(name=RUNNER_FILENAME)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
+        stream.seek(0)
+        container.put_archive("/opt", stream.getvalue())
 
     @staticmethod
     def _decode_output(output) -> str:
@@ -395,12 +405,15 @@ class TaskSandbox:
     def stop(self) -> None:
         webui_proxy_manager.close_project(self.project_id)
         with self._lock:
-            if self._container is not None:
+            container = self._container
+            if container is None and self._client is not None:
                 with suppress(Exception):
-                    self._container.remove(force=True)
-                self._container = None
+                    container = self._client.containers.get(self._container_name)
+            if container is not None:
+                with suppress(Exception):
+                    container.remove(force=True)
+            self._container = None
             self._member_dirs.clear()
-
 
     def member_view(self, member: str) -> MemberSandbox:
         workdir = member_workdir(member)
@@ -412,53 +425,111 @@ class TaskSandbox:
                 self._member_dirs.add(workdir)
         return MemberSandbox(self, member, workdir)
 
-
     def exec(self, command: str, workdir: str, timeout: int = 60) -> ExecResult:
         if self._container is None:
             self.start()
-        return self._raw_exec(command, workdir=workdir, timeout=timeout)
+        return self._exec_via_runner(
+            command, workdir=workdir, timeout=timeout,
+            preview_bytes=8 * 1024 * 1024, out_dir=INTERNAL_OUT_DIR,
+            keep_artifacts=False,
+        )
 
     def _raw_exec(self, command: str, workdir: str, timeout: int = 60) -> ExecResult:
-        wrapped = f"timeout -k 5s {timeout}s bash -lc {shlex.quote(command)}"
-        env = self.env or None
+        if self._container is None:
+            raise RuntimeError("task container is not running")
+        return self._exec_via_runner(
+            command, workdir=workdir, timeout=timeout,
+            preview_bytes=8 * 1024 * 1024, out_dir=INTERNAL_OUT_DIR,
+            keep_artifacts=False,
+        )
+
+    def _exec_via_runner(
+        self, command: str, *, workdir: str, timeout: int, preview_bytes: int,
+        out_dir: str, keep_artifacts: bool,
+    ) -> ExecResult:
         container = self._container
         if container is None:
             raise RuntimeError("task container is not running")
+        safe_timeout = max(1, int(timeout or 60))
+        argv = [
+            "python3", RUNNER_CONTAINER_PATH, "exec",
+            "--cwd", str(workdir),
+            "--timeout", str(safe_timeout),
+            "--preview-bytes", str(max(512, int(preview_bytes))),
+            "--dir", str(out_dir),
+            "--keep-artifacts", "1" if keep_artifacts else "0",
+            "--", command,
+        ]
         with self._exec_slots:
             res = container.exec_run(
-                ["bash", "-lc", wrapped], workdir=workdir, demux=True, environment=env
+                argv, workdir="/", demux=True, environment=self.env or None
             )
         out, err = res.output if isinstance(res.output, tuple) else (res.output, None)
         stdout = out.decode(errors="replace") if out else ""
         stderr = err.decode(errors="replace") if err else ""
-        timed_out = res.exit_code in (124, 137)
-        return ExecResult(res.exit_code if res.exit_code is not None else -1, stdout, stderr, timed_out)
+        if res.exit_code != 0:
+            raise RuntimeError(
+                f"sandbox runner failed (exit {res.exit_code}): {(stderr or stdout).strip()[:500]}"
+            )
+        try:
+            payload = json.loads(stdout.strip())
+            code = int(payload["exit_code"])
+            return ExecResult(
+                code,
+                str(payload["stdout"]),
+                str(payload["stderr"]),
+                bool(payload.get("timed_out", False)),
+                payload.get("artifacts") or {},
+                payload.get("duration_seconds"),
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"sandbox runner returned an invalid envelope: {(stdout or stderr)[:300]!r}"
+            ) from exc
 
     def exec_bounded(self, command: str, workdir: str, timeout: int = 60) -> ExecResult:
         if self._container is None:
             self.start()
-        identifier = uuid.uuid4().hex
-        directory = f"{SHARED_DIR}/.ipc-output"
-        stdout, stderr = (f"{directory}/{identifier}.{stream}" for stream in ("stdout", "stderr"))
         limit = max(1024, int(getattr(self, "output_limit", DEFAULT_OUTPUT_BYTES)))
-        script = "\n".join([
-            f"mkdir -p {shlex.quote(directory)}",
-            f"timeout -k 5s {timeout}s bash -lc {shlex.quote(command)} >{shlex.quote(stdout)} 2>{shlex.quote(stderr)}",
-            "ipc_output_status=$?",
-            (f"python3 -c {shlex.quote(OUTPUT_FINALIZER)} {shlex.quote(stdout)} {shlex.quote(stderr)} "
-             f'"$ipc_output_status" {limit // 2}'),
-        ])
-        started = time.monotonic()
-        envelope = self._raw_exec(script, workdir=workdir, timeout=timeout + 15)
-        if not envelope.ok:
-            return envelope
-        try:
-            payload = json.loads(envelope.stdout)
-            code = int(payload["exit_code"])
-            return ExecResult(code, payload["stdout"], payload["stderr"], code in (124, 137),
-                              payload["artifacts"], round(time.monotonic() - started, 6))
-        except (ValueError, KeyError, TypeError):
-            raise RuntimeError("sandbox output finalizer returned an invalid envelope") from None
+        return self._exec_via_runner(
+            command,
+            workdir=workdir,
+            timeout=timeout,
+            preview_bytes=limit // 2,
+            out_dir=f"{WORKSPACE}/.ipc/output",
+            keep_artifacts=True,
+        )
+
+    def _run_control_runner(
+        self, args: list[str], *, retry_once: bool = False
+    ) -> tuple[int, str, str]:
+        container = self._container
+        if container is None:
+            raise RuntimeError("task container is not running")
+        attempts = 2 if retry_once else 1
+        result: tuple[int, str, str] = (1, "", "")
+        for index in range(attempts):
+            try:
+                res = container.exec_run(
+                    ["python3", RUNNER_CONTAINER_PATH, *args],
+                    workdir="/", demux=True, environment=self.env or None,
+                )
+            except Exception:
+                if index + 1 >= attempts:
+                    raise
+                time.sleep(0.15)
+                continue
+            out, err = res.output if isinstance(res.output, tuple) else (res.output, None)
+            result = (
+                int(res.exit_code or 0),
+                out.decode(errors="replace") if out else "",
+                err.decode(errors="replace") if err else "",
+            )
+            if result[0] == 0:
+                return result
+            if index + 1 < attempts:
+                time.sleep(0.15)
+        return result
 
     async def aexec(self, command: str, workdir: str, timeout: int = 60) -> ExecResult:
         return await asyncio.to_thread(self.exec, command, workdir=workdir, timeout=timeout)
@@ -495,76 +566,104 @@ class TaskSandbox:
     async def awrite_file(self, workdir: str, rel_path: str, content: str) -> None:
         await asyncio.to_thread(self.write_file, workdir, rel_path, content)
 
-
     def read_page(self, path: str, *, workdir: str, offset: int = 0, limit: int = 8192) -> dict:
         target = str(PurePosixPath(workdir) / path) if not PurePosixPath(path).is_absolute() else path
-        result = self._raw_exec(f"python3 -c {shlex.quote(OUTPUT_PAGE_READER)} {shlex.quote(target)} {int(offset)} {int(limit)}",
-                                workdir=workdir, timeout=10)
-        if not result.ok:
+        code, out, _ = self._run_control_runner(
+            ["read-page", "--path", target, "--offset", str(int(offset)), "--limit", str(int(limit))]
+        )
+        if code != 0:
             raise ValueError("artifact is unavailable or outside this workspace")
-        return json.loads(result.stdout)
+        return json.loads(out)
 
-    def exec_detached(self, job_id: str, command: str, workdir: str) -> int:
-        """Start ``command`` with no timeout and return its process-group PID.
-
-        No ``timeout`` wrapper: removing the 60s ceiling is the point. The
-        durable handle is the PID and output files under ``job_dir``, not a
-        docker exec id, because an exec id dies with a container restart while
-        the workspace volume survives it.
-        """
+    def exec_detached(
+        self, job_id: str, command: str, workdir: str, timeout: int = DEFAULT_JOB_TIMEOUT
+    ) -> int:
+        """Start ``command`` under a supervised detached job runner with a bounded TTL."""
         if self._container is None:
             self.start()
-        result = self._raw_exec(
-            job_launch_script(job_dir(job_id), command, workdir),
-            workdir=workdir,
-            timeout=20,
-        )
-        if not result.ok:
+        code, out, err = self._run_control_runner([
+            "job-start", "--dir", job_dir(job_id), "--workdir", workdir,
+            "--timeout", str(max(1, int(timeout or DEFAULT_JOB_TIMEOUT))), "--", command,
+        ])
+        if code != 0:
             raise RuntimeError(
-                f"failed to start detached job: {(result.stderr or result.stdout).strip()}"
+                f"failed to start detached job: {(err or out).strip()}"
             )
         try:
-            return int(result.stdout.strip().splitlines()[-1])
+            return int(out.strip().splitlines()[-1])
         except (ValueError, IndexError) as exc:
             raise RuntimeError(
-                f"detached job reported no pid: {result.stdout.strip()!r}"
+                f"detached job reported no pid: {out.strip()!r}"
             ) from exc
+
+    @staticmethod
+    def _lost_state() -> dict:
+        return {"state": "lost", "exit_code": None, "pid": None, "stdout_bytes": 0, "stderr_bytes": 0}
 
     def job_state(self, job_id: str) -> dict:
         """Report a detached job's liveness and exit status from its files."""
-        result = self._raw_exec(
-            job_probe_script(job_dir(job_id)), workdir=WORKSPACE, timeout=15
-        )
-        return parse_job_probe(result.stdout)
+        if not self.attach_existing():
+            return self._lost_state()
+        try:
+            code, out, err = self._run_control_runner(
+                ["job-state", "--dir", job_dir(job_id)], retry_once=True
+            )
+        except Exception as exc:
+            if self._is_container_gone_error(exc):
+                self._container = None
+                return self._lost_state()
+            raise
+        if code != 0:
+            raise RuntimeError(f"job-state probe failed (exit {code}): {(err or out).strip()[:300]}")
+        return json.loads(out)
+
+    def job_scan(self) -> dict | None:
+        """Probe every job in this project in one container exec; None if container is not running."""
+        if not self.attach_existing():
+            return None
+        try:
+            code, out, err = self._run_control_runner(["job-scan"], retry_once=True)
+        except Exception as exc:
+            if self._is_container_gone_error(exc):
+                self._container = None
+                return None
+            raise
+        if code != 0:
+            raise RuntimeError(f"job-scan failed (exit {code}): {(err or out).strip()[:300]}")
+        return json.loads(out)
 
     def job_output(
         self, job_id: str, stream: str = "stdout", *, offset: int = 0,
         limit: int = 32_768,
     ) -> tuple[str, int]:
-        """Read a job's output incrementally; returns ``(text, next_offset)``.
-
-        Byte offsets rather than line counts so a partially written line cannot
-        shift the cursor and duplicate output on the next poll.
-        """
+        """Read a job's output incrementally; returns ``(text, next_byte_offset)``."""
         if stream not in {"stdout", "stderr"}:
             raise ValueError("stream must be stdout or stderr")
-        path = f"{job_dir(job_id)}/{stream}"
-        quoted = shlex.quote(path)
-        result = self._raw_exec(
-            f"tail -c +{max(0, offset) + 1} {quoted} 2>/dev/null | head -c {max(1, limit)}",
-            workdir=WORKSPACE,
-            timeout=20,
-        )
-        text = result.stdout or ""
-        return text, max(0, offset) + len(text.encode("utf-8", errors="replace"))
+        if not self.attach_existing():
+            return "", max(0, offset)
+        code, out, err = self._run_control_runner([
+            "job-read", "--dir", job_dir(job_id), "--stream", stream,
+            "--offset", str(max(0, int(offset))), "--limit", str(max(1, int(limit))),
+        ], retry_once=True)
+        if code != 0:
+            raise RuntimeError(f"job-read failed (exit {code}): {(err or out).strip()[:300]}")
+        payload = json.loads(out)
+        return str(payload["text"]), int(payload["next_offset"])
 
     def job_cancel(self, job_id: str) -> bool:
-        """Kill a job's whole process group; see ``job_cancel_script``."""
-        result = self._raw_exec(
-            job_cancel_script(job_dir(job_id)), workdir=WORKSPACE, timeout=20
-        )
-        return result.ok
-
+        """Cancel a job's supervisor and whole process group."""
+        if not self.attach_existing():
+            return True
+        try:
+            code, _, _ = self._run_control_runner(
+                ["job-cancel", "--dir", job_dir(job_id)], retry_once=True
+            )
+        except Exception as exc:
+            if self._is_container_gone_error(exc):
+                self._container = None
+                return True
+            raise
+        return code == 0
 
     def write_file(self, workdir: str, rel_path: str, content: str) -> None:
         if self._container is None:
@@ -586,7 +685,6 @@ class TaskSandbox:
         if not res.ok:
             return None
         return res.stdout
-
 
     def proxy_target_host(self) -> str:
         if self._container is None:
@@ -655,12 +753,14 @@ class MemberSandbox:
     async def ajob_cancel(self, job_id: str) -> bool:
         return await self._task.ajob_cancel(job_id)
 
-
     def exec_detached(self, job_id: str, command: str) -> int:
         return self._task.exec_detached(job_id, command, workdir=self.workdir)
 
     def job_state(self, job_id: str) -> dict:
         return self._task.job_state(job_id)
+
+    def job_scan(self) -> dict | None:
+        return self._task.job_scan()
 
     def job_output(
         self, job_id: str, stream: str = "stdout", *, offset: int = 0,

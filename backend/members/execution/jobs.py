@@ -54,7 +54,8 @@ class MemberJobsMixin:
         store the tools report themselves unavailable instead of starting work
         whose result nothing can read back.
         """
-        if self._job_service is not None:
+        owned = getattr(self, "_job_service_owned", False)
+        if self._job_service is not None and not owned:
             return self._job_service
         store = getattr(self.deps, "job_store", None)
         if store is None or not hasattr(self.deps.sandbox, "exec_detached"):
@@ -62,6 +63,15 @@ class MemberJobsMixin:
         session_id = self._resolve_job_session_id()
         if not session_id:
             return None
+        if self._job_service is not None and self._job_service.session_id == session_id:
+            return self._job_service
+        if self._job_service is not None:
+            previous = self._job_service
+            self._job_service = None
+            try:
+                previous.cancel_active(limit=8)
+            except Exception:  # noqa: BLE001
+                _recovery_logger.debug("failed to cancel previous session jobs", exc_info=True)
         from backend.agent.job_service import JobService
 
         project_id = self._progress_project_id
@@ -81,7 +91,55 @@ class MemberJobsMixin:
             member=self.name if project_id else None,
             intent_id=self._progress_intent_id if project_id else None,
         )
+        self._job_service_owned = True
+        self._cleanup_prior_session_jobs(session_id, project_id)
         return self._job_service
+
+    def _cleanup_prior_session_jobs(self, session_id: str, project_id: str | None) -> None:
+        """Cancel still-running jobs left behind by earlier sessions of this member slot."""
+        store = getattr(self.deps, "job_store", None)
+        sandbox = getattr(self.deps, "sandbox", None)
+        if store is None or sandbox is None or not project_id:
+            return
+        finder = getattr(store, "running_for_member", None)
+        if not callable(finder):
+            return
+        try:
+            rows = finder(project_id, self.name, limit=12)
+        except Exception:
+            _recovery_logger.debug("running_for_member failed", exc_info=True)
+            return
+        for row in rows:
+            if row.get("session_id") == session_id or row.get("state") != "running":
+                continue
+            try:
+                sandbox.job_cancel(row["id"])
+                store.finish(row["id"], "cancelled")
+            except Exception:
+                _recovery_logger.debug("prior session job cleanup failed: %s", row.get("id"), exc_info=True)
+
+    def _cancel_active_jobs_on_stop(self) -> None:
+        """Best-effort cancellation of background jobs when the Member stops."""
+        sandbox = getattr(self.deps, "sandbox", None)
+        if sandbox is None or not hasattr(sandbox, "job_cancel"):
+            return
+        service = self._job_service
+        try:
+            if service is not None and callable(getattr(service, "cancel_active", None)):
+                service.cancel_active(limit=8)
+            else:
+                store = getattr(self.deps, "job_store", None)
+                session_id = self._resolve_job_session_id() if store is not None else None
+                if store is not None and session_id:
+                    from backend.agent.job_service import JobService
+
+                    JobService(store, sandbox, session_id).cancel_active(limit=8)
+        except Exception:
+            _recovery_logger.debug("stop-time job cancellation failed", exc_info=True)
+        project_id = self._progress_project_id or (getattr(service, "project_id", None) if service else None)
+        if project_id and getattr(self, "name", None):
+            session_id = (getattr(service, "session_id", None) if service else None) or getattr(self, "_job_session_cache", "") or ""
+            self._cleanup_prior_session_jobs(session_id, project_id)
 
     def _dispatch_job(
         self, project_id: str, intent_id: str, action: MemberAction

@@ -104,6 +104,10 @@ class BaseMember(
         if self._recon_subscriber is not None:
             self._recon_subscriber.close()
             self._recon_subscriber = None
+        try:
+            self._cancel_active_jobs_on_stop()
+        except Exception:
+            pass
 
     def _competition_recon(self) -> ReconSubscriber | None:
         if self._recon_subscriber is not None:
