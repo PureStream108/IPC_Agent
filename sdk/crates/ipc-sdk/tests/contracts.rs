@@ -16,7 +16,8 @@ async fn seat_handoff_keeps_the_session_and_bumps_the_epoch() {
     let client = Client::connect(&url, ModelConfig::mock(), 128)
         .await
         .unwrap();
-    let scope = "scope-seat";
+    let scope = Uuid::new_v4().to_string();
+    let scope = scope.as_str();
     let first = client
         .claim_seat(
             scope,
@@ -71,10 +72,36 @@ async fn seat_handoff_keeps_the_session_and_bumps_the_epoch() {
             .await
             .unwrap()
     );
-    assert_eq!(client.seats(scope).await.unwrap(), vec![moved]);
+    assert_eq!(client.seats(scope).await.unwrap(), vec![moved.clone()]);
     assert!(
         client
             .release_seat(scope, "primary", "worker-b", 2)
+            .await
+            .unwrap()
+    );
+    let next = client
+        .claim_seat(scope, "primary", "solver", "worker-b", None, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.epoch > moved.epoch);
+    assert_eq!(next.session_ref, None);
+    assert!(
+        client
+            .handoff_seat(scope, "primary", "worker-b", moved.epoch, "worker-c", 60)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !client
+            .release_seat(scope, "primary", "worker-b", moved.epoch)
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .release_seat(scope, "primary", "worker-b", next.epoch)
             .await
             .unwrap()
     );
@@ -126,7 +153,8 @@ async fn work_and_engine_leases() {
     let client = Client::connect(&url, ModelConfig::mock(), 128)
         .await
         .unwrap();
-    let scope = "scope-lease";
+    let scope = Uuid::new_v4().to_string();
+    let scope = scope.as_str();
     let item = WorkItem {
         scope_id: scope.into(),
         item_key: "task-1".into(),
@@ -205,6 +233,18 @@ async fn work_and_engine_leases() {
             .unwrap()
     );
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(
+        !client
+            .heartbeat_work_item(scope, "task-2", "tok-exp", 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !client
+            .release_work_item(scope, "task-2", "tok-exp", "done")
+            .await
+            .unwrap()
+    );
     assert_eq!(client.expire_work_items(scope).await.unwrap(), 1);
     let rows = client.work_items(scope).await.unwrap();
     let done = rows.iter().find(|row| row.item_key == "task-1").unwrap();
@@ -234,8 +274,32 @@ async fn work_and_engine_leases() {
         .await
         .unwrap()
         .unwrap();
+    let seat = client
+        .claim_seat(scope, "timed", "solver", "worker", None, 1)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(takeover.epoch, 2);
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert!(
+        !client
+            .renew_engine_lease(scope, "engine-a", takeover.epoch, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !client
+            .heartbeat_seat(scope, "timed", "worker", seat.epoch, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .handoff_seat(scope, "timed", "worker", seat.epoch, "next", 60)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let second = client
         .acquire_engine_lease(scope, "engine-b", 60)
         .await
@@ -257,6 +321,30 @@ async fn work_and_engine_leases() {
     assert!(
         client
             .release_engine_lease(scope, "engine-b", 3)
+            .await
+            .unwrap()
+    );
+    let next = client
+        .acquire_engine_lease(scope, "engine-b", 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(next.epoch > second.epoch);
+    assert!(
+        !client
+            .release_engine_lease(scope, "engine-b", second.epoch)
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .renew_engine_lease(scope, "engine-b", next.epoch, 60)
+            .await
+            .unwrap()
+    );
+    assert!(
+        client
+            .release_engine_lease(scope, "engine-b", next.epoch)
             .await
             .unwrap()
     );
@@ -352,5 +440,70 @@ async fn committed_exchanges() {
         client.resume(Uuid::new_v4()).await,
         Err(SdkError::Missing)
     ));
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated PostgreSQL database with SDK schema"]
+async fn tool_completion_follows_commit() {
+    struct NoTools;
+    impl ToolHandler for NoTools {
+        fn execute(&self, _: ToolCall) -> ToolFuture {
+            panic!("unexpected tool call")
+        }
+    }
+    let url = std::env::var("IPC_SDK_TEST_URL").unwrap();
+    let client = Client::connect(&url, ModelConfig::mock(), 128)
+        .await
+        .unwrap();
+    let session = client.create_session().await.unwrap();
+    let mut events = Vec::new();
+    let result = session
+        .run_tools(
+            "loser",
+            &[],
+            &NoTools,
+            RunLimits::default(),
+            RequestOptions::default(),
+            |event| {
+                if matches!(event, TextEvent::Delta(_)) {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(session.send("winner"))
+                    })?;
+                }
+                events.push(event);
+                Ok(())
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(SdkError::Conflict)));
+    assert_eq!(events, vec![TextEvent::Delta("loser".into())]);
+    assert_eq!(
+        session.history(0, 10).await.unwrap(),
+        [Message::user("winner"), Message::assistant("winner")]
+    );
+    events.clear();
+    session
+        .run_tools(
+            "next",
+            &[],
+            &NoTools,
+            RunLimits::default(),
+            RequestOptions::default(),
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            TextEvent::Delta("next".into()),
+            TextEvent::Usage(Usage::default()),
+            TextEvent::Completed
+        ]
+    );
     client.close().await;
 }

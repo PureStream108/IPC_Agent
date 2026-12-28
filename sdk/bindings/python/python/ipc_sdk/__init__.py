@@ -29,7 +29,10 @@ class ModelConfig:
 
     @classmethod
     def from_env(cls) -> Self:
-        return cls(*(os.getenv(f"IPC_SDK_{k}", "") for k in ("PROTOCOL", "MODEL", "ENDPOINT", "API_KEY")))
+        return cls(
+            *(os.getenv(f"IPC_SDK_{k}", "") for k in ("PROTOCOL", "MODEL", "ENDPOINT", "API_KEY")),
+            reasoning_effort=os.getenv("IPC_SDK_REASONING_EFFORT") or None,
+        )
 
 
 @dataclass(frozen=True)
@@ -231,6 +234,7 @@ async def run_loop(
         repeated_batch_limit,
         timeout_seconds,
         max_output_tokens,
+        config.reasoning_effort,
     )
     data = json.loads(raw)
     return LoopResult(
@@ -399,6 +403,7 @@ class Client:
             self._limit,
             self._timeout,
             self._ceiling,
+            cfg.reasoning_effort,
         )
         return self
 

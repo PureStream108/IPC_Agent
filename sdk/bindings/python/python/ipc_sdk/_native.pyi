@@ -67,6 +67,7 @@ def turn_wire(
     timeout_seconds: int | None = None,
     max_output_tokens: int | None = None,
     headers: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> Future[str]: ...
 def run_loop(
     protocol: str,
@@ -82,6 +83,7 @@ def run_loop(
     repeated_batch_limit: int = 8,
     timeout_seconds: int | None = None,
     max_output_tokens: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> Future[str]: ...
 def connect(
     url: str,
@@ -92,6 +94,7 @@ def connect(
     limit: int,
     timeout_seconds: int | None = None,
     max_output_tokens: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> Future[PyClient]: ...
 def estimate_text_tokens(text: str) -> int: ...
 def parse_json_object(text: str) -> str: ...

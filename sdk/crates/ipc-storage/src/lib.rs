@@ -222,10 +222,10 @@ impl Store {
         let row = sqlx::query(
             "UPDATE ipc_sdk.work_items SET
                status='claimed', member=$3, lease_owner=$4, lease_token=$5,
-               lease_expires_at=now()+make_interval(secs=>$6),
+               lease_expires_at=clock_timestamp()+make_interval(secs=>$6),
                attempts=attempts+1, updated_at=now()
              WHERE scope_id=$1 AND item_key=$2 AND status IN ('open','claimed')
-               AND (lease_expires_at IS NULL OR lease_expires_at < now())
+               AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
              RETURNING item_key",
         )
         .bind(scope_id)
@@ -253,8 +253,9 @@ impl Store {
         }
         let row = sqlx::query(
             "UPDATE ipc_sdk.work_items
-             SET lease_expires_at=now()+make_interval(secs=>$4), updated_at=now()
+             SET lease_expires_at=clock_timestamp()+make_interval(secs=>$4), updated_at=now()
              WHERE scope_id=$1 AND item_key=$2 AND lease_token=$3 AND status='claimed'
+               AND lease_expires_at > clock_timestamp()
              RETURNING item_key",
         )
         .bind(scope_id)
@@ -282,7 +283,8 @@ impl Store {
             "UPDATE ipc_sdk.work_items SET
                status=$4, member='', lease_owner=NULL, lease_token=NULL,
                lease_expires_at=NULL, updated_at=now()
-             WHERE scope_id=$1 AND item_key=$2 AND lease_token=$3
+             WHERE scope_id=$1 AND item_key=$2 AND lease_token=$3 AND status='claimed'
+               AND lease_expires_at > clock_timestamp()
              RETURNING item_key",
         )
         .bind(scope_id)
@@ -311,15 +313,15 @@ impl Store {
         }
         let row = sqlx::query_as::<_, (String, String, String, String, i64, Option<String>)>(
             "INSERT INTO ipc_sdk.seats(scope_id, seat_key, role, owner, epoch, session_ref, expires_at, updated_at)
-             VALUES($1,$2,$3,$4,1,$5, now()+make_interval(secs=>$6), now())
+             VALUES($1,$2,$3,$4,1,$5, clock_timestamp()+make_interval(secs=>$6), now())
              ON CONFLICT (scope_id, seat_key) DO UPDATE SET
                role=EXCLUDED.role,
                owner=EXCLUDED.owner,
                epoch=ipc_sdk.seats.epoch + 1,
                session_ref=COALESCE(EXCLUDED.session_ref, ipc_sdk.seats.session_ref),
-               expires_at=EXCLUDED.expires_at,
+               expires_at=clock_timestamp()+make_interval(secs=>$6),
                updated_at=now()
-             WHERE ipc_sdk.seats.expires_at < now()
+             WHERE ipc_sdk.seats.expires_at <= clock_timestamp()
                 OR ipc_sdk.seats.owner = EXCLUDED.owner
              RETURNING scope_id, seat_key, role, owner, epoch, session_ref",
         )
@@ -347,8 +349,9 @@ impl Store {
             return Err(SdkError::Config);
         }
         let row = sqlx::query(
-            "UPDATE ipc_sdk.seats SET expires_at=now()+make_interval(secs=>$5), updated_at=now()
+            "UPDATE ipc_sdk.seats SET expires_at=clock_timestamp()+make_interval(secs=>$5), updated_at=now()
              WHERE scope_id=$1 AND seat_key=$2 AND owner=$3 AND epoch=$4
+               AND expires_at > clock_timestamp()
              RETURNING seat_key",
         )
         .bind(scope_id)
@@ -378,8 +381,9 @@ impl Store {
         }
         let row = sqlx::query_as::<_, (String, String, String, String, i64, Option<String>)>(
             "UPDATE ipc_sdk.seats SET
-               owner=$5, epoch=epoch + 1, expires_at=now()+make_interval(secs=>$6), updated_at=now()
+               owner=$5, epoch=epoch + 1, expires_at=clock_timestamp()+make_interval(secs=>$6), updated_at=now()
              WHERE scope_id=$1 AND seat_key=$2 AND owner=$3 AND epoch=$4
+               AND expires_at > clock_timestamp()
              RETURNING scope_id, seat_key, role, owner, epoch, session_ref",
         )
         .bind(scope_id)
@@ -394,6 +398,7 @@ impl Store {
         Ok(row.map(seat_row))
     }
 
+    // Keep the epoch across releases, including reacquisition by the same owner.
     pub async fn release_seat(
         &self,
         scope_id: &str,
@@ -402,7 +407,9 @@ impl Store {
         epoch: i64,
     ) -> Result<bool> {
         let done = sqlx::query(
-            "DELETE FROM ipc_sdk.seats WHERE scope_id=$1 AND seat_key=$2 AND owner=$3 AND epoch=$4",
+            "UPDATE ipc_sdk.seats SET owner='', session_ref=NULL, expires_at='-infinity', updated_at=now()
+             WHERE scope_id=$1 AND seat_key=$2 AND owner=$3 AND epoch=$4
+               AND expires_at > clock_timestamp()",
         )
         .bind(scope_id)
         .bind(seat_key)
@@ -417,7 +424,7 @@ impl Store {
     pub async fn seats(&self, scope_id: &str) -> Result<Vec<Seat>> {
         let rows = sqlx::query_as::<_, (String, String, String, String, i64, Option<String>)>(
             "SELECT scope_id, seat_key, role, owner, epoch, session_ref
-             FROM ipc_sdk.seats WHERE scope_id=$1 ORDER BY seat_key",
+             FROM ipc_sdk.seats WHERE scope_id=$1 AND expires_at > clock_timestamp() ORDER BY seat_key",
         )
         .bind(scope_id)
         .fetch_all(&self.0)
@@ -432,7 +439,7 @@ impl Store {
             "UPDATE ipc_sdk.work_items SET
                status='open', member='', lease_owner=NULL, lease_token=NULL,
                lease_expires_at=NULL, updated_at=now()
-             WHERE scope_id=$1 AND status='claimed' AND lease_expires_at < now()",
+             WHERE scope_id=$1 AND status='claimed' AND lease_expires_at <= clock_timestamp()",
         )
         .bind(scope_id)
         .execute(&self.0)
@@ -454,13 +461,13 @@ impl Store {
         }
         let row = sqlx::query_as::<_, (String, String, i64)>(
             "INSERT INTO ipc_sdk.engine_leases(scope_id, owner, epoch, expires_at, updated_at)
-             VALUES($1,$2,1, now()+make_interval(secs=>$3), now())
+             VALUES($1,$2,1, clock_timestamp()+make_interval(secs=>$3), now())
              ON CONFLICT (scope_id) DO UPDATE SET
                owner=EXCLUDED.owner,
                epoch=ipc_sdk.engine_leases.epoch + 1,
-               expires_at=EXCLUDED.expires_at,
+               expires_at=clock_timestamp()+make_interval(secs=>$3),
                updated_at=now()
-             WHERE ipc_sdk.engine_leases.expires_at < now()
+             WHERE ipc_sdk.engine_leases.expires_at <= clock_timestamp()
                 OR ipc_sdk.engine_leases.owner = EXCLUDED.owner
              RETURNING scope_id, owner, epoch",
         )
@@ -488,8 +495,9 @@ impl Store {
             return Err(SdkError::Config);
         }
         let row = sqlx::query(
-            "UPDATE ipc_sdk.engine_leases SET expires_at=now()+make_interval(secs=>$4), updated_at=now()
+            "UPDATE ipc_sdk.engine_leases SET expires_at=clock_timestamp()+make_interval(secs=>$4), updated_at=now()
              WHERE scope_id=$1 AND owner=$2 AND epoch=$3
+               AND expires_at > clock_timestamp()
              RETURNING scope_id",
         )
         .bind(scope_id)
@@ -509,7 +517,9 @@ impl Store {
         epoch: i64,
     ) -> Result<bool> {
         let done = sqlx::query(
-            "DELETE FROM ipc_sdk.engine_leases WHERE scope_id=$1 AND owner=$2 AND epoch=$3",
+            "UPDATE ipc_sdk.engine_leases SET owner='', expires_at='-infinity', updated_at=now()
+             WHERE scope_id=$1 AND owner=$2 AND epoch=$3
+               AND expires_at > clock_timestamp()",
         )
         .bind(scope_id)
         .bind(owner)
