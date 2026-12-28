@@ -395,7 +395,7 @@ def client(tmp_path, monkeypatch):
     cfgdir = write_mock_config(tmp_path / "config")
     monkeypatch.setenv("IPC_ROOT", str(tmp_path))
     project_cache.reset_caches()
-    app = create_app(root=tmp_path)
+    app = create_app(root=tmp_path, config_dir=cfgdir)
     with TestClient(app) as test_client:
         setup_test_auth(test_client)
         test_client.app.state.ipc.config_dir = cfgdir

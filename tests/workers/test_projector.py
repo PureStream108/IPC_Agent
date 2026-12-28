@@ -527,7 +527,7 @@ def test_observations_attach_evidence_and_finding_refs():
 
 @pytest.fixture
 def db():
-    database = Database().configure()
+    database = Database().configure(skip_if_migrated=True)
     try:
         yield database
     finally:

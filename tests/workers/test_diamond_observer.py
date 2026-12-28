@@ -32,7 +32,7 @@ READONLY_TABLES = (
 
 @pytest.fixture
 def db():
-    database = Database().configure()
+    database = Database().configure(skip_if_migrated=True)
     try:
         yield database
     finally:
@@ -505,7 +505,7 @@ def test_compact_success_keeps_concurrent_append_and_blocks_reentry(db):
         assert input_dict["base_watermark"]["journal_id"] == first["last_journal_id"]
         assert input_dict["previous_checkpoint"] == {}
         assert [entry["kind"] for entry in input_dict["new_journal"]] == ["snapshot"]
-        inner_db = Database().configure()
+        inner_db = Database().configure(skip_if_migrated=True)
         try:
             reentry = obs.compact(inner_db, pid, lambda inner: _summary_for(inner), force=True)
             captured["reentry"] = reentry

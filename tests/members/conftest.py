@@ -84,7 +84,7 @@ def deps(tmp_path):
     from backend.sandbox.sandbox import LocalSandbox
     from backend.tools.tool_registry import ToolRegistry
 
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     memory = MemoryStore(db).configure()
     registry = ToolRegistry().load()
     mcps = MCPRegistry()

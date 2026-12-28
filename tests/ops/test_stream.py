@@ -44,7 +44,7 @@ class _Tools:
             }
         ]
 
-    def execute(self, name, arguments):
+    def execute(self, name, arguments, **_kwargs):
         return {"ok": True}
 
 

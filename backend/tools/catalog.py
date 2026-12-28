@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ CATALOG_PATH = Path(__file__).with_name("catalog.yaml")
 CATALOG_DOCS_PATH = Path(__file__).with_name("catalog_docs")
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _DOC_LINK_RE = re.compile(r"/memory/catalog/([a-z0-9][a-z0-9_-]*)/document")
+_DOC_VALIDATION_CACHE: set[tuple[str, tuple[str, ...]]] = set()
+_DOC_VALIDATION_LOCK = threading.Lock()
 
 
 @dataclass(slots=True)
@@ -142,6 +145,10 @@ class ToolCatalog:
 
     def _validate_documents(self) -> None:
         assert self.docs_dir is not None
+        key = (str(self.docs_dir.resolve()), tuple(self._entries))
+        with _DOC_VALIDATION_LOCK:
+            if key in _DOC_VALIDATION_CACHE:
+                return
         for entry_id in self._entries:
             document = self.docs_dir / f"{entry_id}.md"
             if not document.is_file():
@@ -152,6 +159,10 @@ class ToolCatalog:
                     raise ValueError(
                         f"catalog document {entry_id} links to unknown id: {linked_id}"
                     )
+        with _DOC_VALIDATION_LOCK:
+            if len(_DOC_VALIDATION_CACHE) >= 64:
+                _DOC_VALIDATION_CACHE.clear()
+            _DOC_VALIDATION_CACHE.add(key)
 
     def get(self, entry_id: str) -> CatalogEntry | None:
         return self._entries.get(entry_id)

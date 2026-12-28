@@ -47,7 +47,7 @@ def _project(db, *, status="created", platform=None, external_id=None):
 
 
 def test_review_reports_insufficient_without_evidence():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         pid = _project(db, status="solved")
         payload = review(db, pid)
@@ -62,7 +62,7 @@ def test_review_reports_insufficient_without_evidence():
 
 
 def test_review_supports_an_accepted_flag():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         pid = _project(db, status="solved")
         with db.connect() as conn:
@@ -78,7 +78,7 @@ def test_review_supports_an_accepted_flag():
 
 
 def test_review_refuses_a_running_project():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     try:
         pid = _project(db, status="running")
         with pytest.raises(Exception) as excinfo:
@@ -90,7 +90,7 @@ def test_review_refuses_a_running_project():
 
 
 def test_api_readonly_and_privacy():
-    db = Database().configure()
+    db = Database().configure(skip_if_migrated=True)
     role = "review_" + uuid4().hex
     secret = "flag{SENSITIVE}"
     pid = _project(db, status="solved")

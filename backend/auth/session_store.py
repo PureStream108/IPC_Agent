@@ -28,7 +28,7 @@ class ActiveSessionStore:
             if self._configured:
                 return
             if self._owns_db:
-                self.db.configure()
+                self.db.configure(skip_if_migrated=True)
             self._configured = True
 
     def register(self, session_id: str, expires_at: int, now: int) -> None:

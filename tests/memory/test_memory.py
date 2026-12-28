@@ -22,7 +22,7 @@ from backend.memory.memory_store import Memory, MemoryStore, _tokenize
 def store(tmp_path):
     from backend.persistence.database import Database
 
-    return MemoryStore(Database().configure(), export_dir=tmp_path / "mem").configure()
+    return MemoryStore(Database().configure(skip_if_migrated=True), export_dir=tmp_path / "mem").configure()
 
 
 def _seed(store):

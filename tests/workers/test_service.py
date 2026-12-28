@@ -55,7 +55,7 @@ def _shadow_off(monkeypatch):
 
 @pytest.fixture
 def db():
-    database = Database().configure()
+    database = Database().configure(skip_if_migrated=True)
     try:
         yield database
     finally:
