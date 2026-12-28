@@ -23,7 +23,7 @@ from backend.members.adapters import (
 from backend.ops.ipc_mcp import build_ipc_mcp
 from backend.ops.network import NetworkPolicyError, WorkflowHttpClient
 from backend.ops.store import OpsStore
-from backend.ops.tools import OpsToolExecutor
+from backend.ops.tools import OpsToolError, OpsToolExecutor
 
 pytestmark = pytest.mark.postgres
 
@@ -93,7 +93,7 @@ class _HealthTools:
             }
         ]
 
-    def execute(self, name, arguments):
+    def execute(self, name, arguments, **_kwargs):
         return {"ok": True, "status": "running"}
 
 
@@ -142,7 +142,8 @@ def test_ops_tool_transcript_is_durable_and_visible_to_the_next_turn(client, mon
     ]
 
     adapter = adapter_class.instances[0]
-    assert "propose_platform_workflow" in adapter.tool_names
+    assert "task_sandbox_health" in adapter.tool_names
+    assert "propose_platform_workflow" not in adapter.tool_names
 
     second_turn = adapter.seen[1]
     assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in second_turn)
@@ -198,114 +199,6 @@ def test_ops_has_no_fixed_tool_round_ceiling(client, monkeypatch):
     assert result["reply"] == "done after 20"
     assert len(result["tool_calls"]) == 20
 
-
-def test_ops_workflow_proposal_is_an_explicit_tool_call(client, monkeypatch):
-    from backend.competition.conversation import ToolCall, Turn
-
-    service = _configure_openai(client)
-    spec = {
-        "name": "Fixture CTF 2026",
-        "challenges": {
-            "list_url": "https://ctf.invalid/api/challenges",
-            "list_path": "data",
-            "id_field": "id",
-            "title_field": "name",
-        },
-    }
-    adapter_class = _streaming_adapter(
-        [
-            Turn(
-                [{"role": "assistant", "tool_calls": [{"id": "wf-1"}]}],
-                [ToolCall("wf-1", "propose_platform_workflow", {"spec": spec})],
-                "",
-            ),
-            Turn(
-                [{"role": "assistant", "content": "drafted a workflow"}],
-                [],
-                "drafted a workflow",
-            ),
-        ]
-    )
-    monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", adapter_class)
-
-    result = service.chat(message="build me a platform workflow")
-
-    assert result["reply"] == "drafted a workflow"
-    assert len(result["proposals"]) == 1
-    assert result["proposals"][0]["name"] == "Fixture CTF 2026"
-    assert result["proposals"][0]["status"] == "draft"
-
-
-def test_ops_gzctf_preset_tool_creates_a_native_draft(client, monkeypatch):
-    from backend.competition.conversation import ToolCall, Turn
-
-    service = _configure_openai(client)
-    adapter_class = _streaming_adapter(
-        [
-            Turn(
-                [{"role": "assistant", "tool_calls": [{"id": "gz-1"}]}],
-                [
-                    ToolCall(
-                        "gz-1",
-                        "gzctf_workflow",
-                        {
-                            "settings": {
-                                "base_url": "https://ctf.example",
-                                "game_id": 7,
-                                "name": "GZCTF fixture",
-                            }
-                        },
-                    )
-                ],
-                "",
-            ),
-            Turn(
-                [{"role": "assistant", "content": "GZCTF draft ready"}],
-                [],
-                "GZCTF draft ready",
-            ),
-        ]
-    )
-    monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", adapter_class)
-
-    result = service.chat(message="set up the GZCTF preset")
-
-    assert result["reply"] == "GZCTF draft ready"
-    assert len(result["proposals"]) == 1
-    proposal = result["proposals"][0]
-    assert proposal["status"] == "draft"
-    assert proposal["spec"]["template_id"] == "gzctf"
-    assert proposal["spec"]["competition_id"] == "7"
-    assert proposal["spec"]["challenges"]["list_url"] == "https://ctf.example"
-
-
-def test_ops_rejects_an_invalid_workflow_proposal_without_failing_the_turn(client, monkeypatch):
-    from backend.competition.conversation import ToolCall, Turn
-
-    service = _configure_openai(client)
-    adapter_class = _streaming_adapter(
-        [
-            Turn(
-                [{"role": "assistant", "tool_calls": [{"id": "wf-bad"}]}],
-                [ToolCall("wf-bad", "propose_platform_workflow", {"spec": {"name": "broken"}})],
-                "",
-            ),
-            Turn(
-                [{"role": "assistant", "content": "could not draft it"}],
-                [],
-                "could not draft it",
-            ),
-        ]
-    )
-    monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", adapter_class)
-
-    result = service.chat(message="build a broken workflow")
-
-    assert result["proposals"] == []
-    assert "was not saved" in result["proposal_error"]
-    adapter = adapter_class.instances[0]
-    tool_messages = [m for m in adapter.seen[1] if m.get("role") == "tool"]
-    assert "was not saved" in tool_messages[-1]["content"]
 
 def test_openai_chat_stream_can_be_interrupted(client, monkeypatch):
     """Cancellation must land at a safe boundary and discard the late answer."""
@@ -582,45 +475,6 @@ if __name__ == "__main__":
     assert project == {"flag": "flag{first}", "wp_path": str(path)}
 
 
-def _workflow_payload(*, private: bool = True) -> dict:
-    return {
-        "name": "Example CTF",
-        "challenges": {
-            "list_url": "http://127.0.0.1:9000/api/challenges",
-            "list_path": "data",
-            "id_field": "id",
-            "title_field": "name",
-            "category_field": "category",
-            "description_field": "description",
-            "attachments_field": "files",
-            "attachment_base_url": "http://127.0.0.1:9000/assets/",
-            "headers": [
-                {
-                    "name": "Authorization",
-                    "secret_name": "platform_token",
-                    "prefix": "Token ",
-                }
-            ],
-        },
-        "submit": {
-            "url": "http://127.0.0.1:9000/api/challenges/{{external_id}}/submit",
-            "method": "POST",
-            "headers": [
-                {
-                    "name": "Authorization",
-                    "secret_name": "platform_token",
-                    "prefix": "Token ",
-                }
-            ],
-            "json_template": {"answer": "{{flag}}"},
-            "success_statuses": [200],
-            "success_path": "success",
-            "success_values": [True],
-        },
-        "allow_private_networks": private,
-    }
-
-
 def test_ops_config_is_independent_persistent_and_redacted(client):
     response = _configure_mock(client)
     body = response.json()
@@ -697,43 +551,6 @@ def test_chat_accepts_direct_credentials(client, message):
     assert message in [item["content"] for item in history["messages"]]
 
 
-def test_agent_can_propose_a_workflow_without_seeing_secret(client, monkeypatch):
-    from backend.competition.conversation import ToolCall, Turn
-
-    _configure_mock(client)
-    adapter_class = _streaming_adapter(
-        [
-            Turn(
-                [{"role": "assistant", "tool_calls": [{"id": "wf"}]}],
-                [ToolCall("wf", "propose_platform_workflow", {"spec": _workflow_payload()})],
-                "",
-            ),
-            Turn(
-                [{"role": "assistant", "content": "I prepared a reviewable workflow draft."}],
-                [],
-                "I prepared a reviewable workflow draft.",
-            ),
-        ]
-    )
-    monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", adapter_class)
-    response = client.post(
-        "/api/ops/chat",
-        json={
-            "message": "Create the integration using abcdefghijklmnop",
-            "secrets": {"platform_token": "abcdefghijklmnop"},
-        },
-    )
-    assert response.status_code == 200
-    assert len(response.json()["proposals"]) == 1
-    assert response.json()["proposals"][0]["status"] == "draft"
-    assert response.json()["proposals"][0]["secrets"] == [
-        {"name": "platform_token", "secret_set": True}
-    ]
-    seen = adapter_class.instances[0].seen
-    assert "abcdefghijklmnop" not in json.dumps(seen, ensure_ascii=False)
-    assert "abcdefghijklmnop" not in response.text
-
-
 def test_ops_tools_are_exposed_and_chat_runs_a_tool_loop(client, monkeypatch):
     from backend.competition.conversation import ToolCall, Turn
 
@@ -741,8 +558,8 @@ def test_ops_tools_are_exposed_and_chat_runs_a_tool_loop(client, monkeypatch):
     tools_response = client.get("/api/ops/tools")
     assert tools_response.status_code == 200
     definitions = {item["name"]: item for item in tools_response.json()["tools"]}
-    assert {"list_task_sandboxes", "task_sandbox_health", "task_sandbox_exec", "host_exec"} <= set(definitions)
-    assert definitions["host_exec"]["dangerous"] is True
+    assert {"list_task_sandboxes", "task_sandbox_health", "task_sandbox_exec"} <= set(definitions)
+    assert "host_exec" not in definitions
 
     service = client.app.state.ipc.ops_agent_service
     executed = []
@@ -751,251 +568,53 @@ def test_ops_tools_are_exposed_and_chat_runs_a_tool_loop(client, monkeypatch):
         def catalog(self):
             return [
                 {
-                    "name": "host_exec",
-                    "description": "run as root on the host",
+                    "name": "list_task_sandboxes",
+                    "description": "List active sandboxes",
                     "parameters": {"type": "object", "properties": {}},
                 }
             ]
 
-        def execute(self, name, arguments):
+        def execute(self, name, arguments, **_kwargs):
             executed.append((name, arguments))
-            return {"ok": True, "privilege": "host-root", "stdout": "uid=0(root)"}
+            return {"ok": True, "privilege": "application", "stdout": "No active sandboxes"}
 
     service.tools = FakeTools()
     adapter_class = _streaming_adapter(
         [
             Turn(
-                [{"role": "assistant", "tool_calls": [{"id": "host-1"}]}],
-                [ToolCall("host-1", "host_exec", {"command": "id", "timeout": 10})],
+                [{"role": "assistant", "tool_calls": [{"id": "list-1"}]}],
+                [ToolCall("list-1", "list_task_sandboxes", {})],
                 "",
             ),
             Turn(
-                [{"role": "assistant", "content": "宿主机检查完成：uid=0(root)"}],
+                [{"role": "assistant", "content": "No active sandboxes"}],
                 [],
-                "宿主机检查完成：uid=0(root)",
+                "No active sandboxes",
             ),
         ]
     )
     monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", adapter_class)
-    response = client.post("/api/ops/chat", json={"message": "检查宿主机权限"})
+    response = client.post("/api/ops/chat", json={"message": "List active sandboxes"})
 
     assert response.status_code == 200
-    assert executed == [("host_exec", {"command": "id", "timeout": 10})]
-    assert response.json()["tool_calls"] == [{"name": "host_exec", "project_id": None, "ok": True}]
+    assert executed == [("list_task_sandboxes", {})]
+    assert response.json()["tool_calls"] == [{"name": "list_task_sandboxes", "project_id": None, "ok": True}]
     tool_messages = [
         message
         for message in adapter_class.instances[0].seen[1]
         if message.get("role") == "tool"
     ]
-    assert tool_messages and "uid=0(root)" in tool_messages[-1]["content"]
-    assert "uid=0(root)" in response.json()["reply"]
+    assert tool_messages and "No active sandboxes" in tool_messages[-1]["content"]
+    assert "No active sandboxes" in response.json()["reply"]
 
 
-def test_host_exec_uses_privileged_host_root_helper(client, monkeypatch):
-    class FakeContainer:
-        def wait(self, timeout=None):
-            return {"StatusCode": 0}
-
-        def logs(self, **kwargs):
-            return (b"host-ok\n", b"")
-
-        def remove(self, force=False):
-            return None
-
-    captured = {}
-
-    class FakeContainers:
-        def run(self, **kwargs):
-            captured.update(kwargs)
-            return FakeContainer()
-
-    class FakeClient:
-        containers = FakeContainers()
-
-    class FakeDocker:
-        @staticmethod
-        def from_env():
-            return FakeClient()
-
-    monkeypatch.setattr("backend.ops.tools._load_docker_sdk", lambda: FakeDocker)
-    result = OpsToolExecutor(client.app.state.ipc).host_exec("id")
-
-    assert result["ok"] is True
-    assert result["privilege"] == "host-root"
-    assert captured["privileged"] is True
-    assert captured["pid_mode"] == "host"
-    assert captured["network_mode"] == "host"
-    assert captured["volumes"] == {"/": {"bind": "/host", "mode": "rw"}}
-    assert "chroot /host" in captured["command"][-1]
-
-
-def test_confirmed_workflow_can_preview_import_and_submit(client, monkeypatch):
-    token_value = "platform-super-secret"
-    created = client.post(
-        "/api/ops/workflows",
-        json={"workflow": _workflow_payload(), "secrets": {"platform_token": token_value}},
-    )
-    assert created.status_code == 201
-    workflow_id = created.json()["id"]
-    assert token_value not in created.text
-    assert created.json()["spec"]["challenges"]["header_names"] == ["Authorization"]
-    assert created.json()["spec"]["challenges"]["headers"][0]["secret_set"] is True
-
-    assert client.post(
-        f"/api/ops/workflows/{workflow_id}/confirm",
-        json={"confirmation_phrase": "yes"},
-    ).status_code == 409
-    confirmation = client.post(
-        f"/api/ops/workflows/{workflow_id}/confirm",
-        json={"confirmation_phrase": f"CONFIRM WORKFLOW {workflow_id}"},
-    )
-    assert confirmation.status_code == 200
-    execution_token = confirmation.json()["execution_token"]
-
-    calls = []
-
-    class FakeResponse:
-        def __init__(self, status_code=200, payload=None, content=b""):
-            self.status_code = status_code
-            self._payload = payload
-            self._content = content
-            self.headers = {}
-
-        def raise_for_status(self):
-            if self.status_code >= 400:
-                raise AssertionError(f"unexpected status {self.status_code}")
-
-        def json(self):
-            return self._payload
-
-        def iter_content(self, chunk_size):
-            yield self._content
-
-    challenge_payload = {
-        "data": [
-            {
-                "id": "42",
-                "name": "Ops Web",
-                "category": "web",
-                "description": "Imported by workflow",
-                "files": ["task.txt"],
-            }
-        ]
-    }
-
-    def fake_request(method, url, **kwargs):
-        calls.append((method, url, kwargs))
-        if url.endswith("/api/challenges"):
-            return FakeResponse(payload=challenge_payload)
-        if url.endswith("/assets/task.txt"):
-            return FakeResponse(content=b"attachment")
-        if url.endswith("/api/challenges/42/submit"):
-            assert kwargs["json"] == {"answer": "flag{ops}"}
-            return FakeResponse(payload={"success": True})
-        raise AssertionError(f"unexpected workflow request: {method} {url}")
-
-    monkeypatch.setattr("backend.ops.network._pinned_request", fake_request)
-    base = f"/api/ops/workflows/{workflow_id}/execute"
-    preview = client.post(
-        base,
-        json={"execution_token": execution_token, "operation": "preview"},
-    )
-    assert preview.status_code == 200
-    assert preview.json()["challenges"][0]["attachment_count"] == 1
-    assert "assets/task.txt" not in preview.text
-
-    imported = client.post(
-        base,
-        json={
-            "execution_token": execution_token,
-            "operation": "import",
-            "select": ["42"],
-        },
-    )
-    assert imported.status_code == 200
-    project_id = imported.json()["imported"][0]["project_id"]
-    assert imported.json()["imported"][0]["created"] is True
-    assert client.app.state.ipc.attachments_dir(project_id).joinpath("task.txt").read_bytes() == b"attachment"
-
-    repeated = client.post(
-        base,
-        json={
-            "execution_token": execution_token,
-            "operation": "import",
-            "select": ["42"],
-        },
-    )
-    assert repeated.status_code == 200
-    assert repeated.json()["imported"][0]["project_id"] == project_id
-    assert repeated.json()["imported"][0]["created"] is False
-
-    submitted = client.post(
-        base,
-        json={
-            "execution_token": execution_token,
-            "operation": "submit",
-            "external_id": "42",
-            "flag": "flag{ops}",
-        },
-    )
-    assert submitted.status_code == 200
-    assert submitted.json() == {
-        "operation": "submit",
-        "external_id": "42",
-        "status_code": 200,
-        "accepted": True,
-    }
-    assert "flag{ops}" not in submitted.text
-
-    with client.app.state.ipc.db.connect() as connection:
-        project_store.set_flag(connection, project_id, "flag{ops}")
-    submitted_from_project = client.post(
-        base,
-        json={
-            "execution_token": execution_token,
-            "operation": "submit",
-            "project_id": project_id,
-        },
-    )
-    assert submitted_from_project.status_code == 200
-    assert submitted_from_project.json()["project_id"] == project_id
-    assert "flag{ops}" not in submitted_from_project.text
-    assert all(call[2]["headers"]["Authorization"] == f"Token {token_value}" for call in calls)
-
-
-def test_private_network_requires_explicit_workflow_opt_in(client):
-    payload = _workflow_payload(private=False)
-    payload["challenges"]["list_url"] = payload["challenges"]["list_url"].replace(
-        "http://", "https://"
-    )
-    payload["challenges"]["attachment_base_url"] = payload["challenges"][
-        "attachment_base_url"
-    ].replace("http://", "https://")
-    payload["submit"]["url"] = payload["submit"]["url"].replace("http://", "https://")
-    payload["challenges"]["headers"] = []
-    payload["submit"]["headers"] = []
-    created = client.post("/api/ops/workflows", json={"workflow": payload})
-    workflow_id = created.json()["id"]
-    confirmation = client.post(
-        f"/api/ops/workflows/{workflow_id}/confirm",
-        json={"confirmation_phrase": f"CONFIRM WORKFLOW {workflow_id}"},
-    )
-    assert confirmation.status_code == 400
-    assert "non-public" in confirmation.text
-
-
-def test_workflow_rejects_credentials_in_url_or_unstructured_json(client):
-    query_secret = _workflow_payload()
-    query_secret["challenges"]["list_url"] += "?token=literal-secret"
-    response = client.post("/api/ops/workflows", json={"workflow": query_secret})
-    assert response.status_code == 400
-    assert "credentials" in response.text
-
-    body_secret = _workflow_payload()
-    body_secret["submit"]["json_template"]["api_key"] = "literal-secret"
-    response = client.post("/api/ops/workflows", json={"workflow": body_secret})
-    assert response.status_code == 400
-    assert "structured secret placeholder" in response.text
+def test_host_access_is_not_available(client):
+    executor = OpsToolExecutor(client.app.state.ipc)
+    assert not hasattr(executor, "host_exec")
+    with pytest.raises(OpsToolError, match="unknown IPC tool"):
+        executor.execute("host_exec", {})
+    server = build_ipc_mcp(lambda: client.app.state.ipc)
+    assert "ipc_host_exec" not in {tool.name for tool in asyncio.run(server.list_tools())}
 
 
 def test_dns_rebinding_to_private_address_is_blocked_before_transport(monkeypatch):
@@ -1017,35 +636,6 @@ def test_dns_rebinding_to_private_address_is_blocked_before_transport(monkeypatc
     with pytest.raises(NetworkPolicyError, match="non-public"):
         http.get("https://example.test/api")
     assert called is False
-
-
-def test_editing_a_workflow_invalidates_the_execution_capability(client, monkeypatch):
-    created = client.post(
-        "/api/ops/workflows",
-        json={
-            "workflow": _workflow_payload(),
-            "secrets": {"platform_token": "platform-super-secret"},
-        },
-    ).json()
-    workflow_id = created["id"]
-    execution_token = client.post(
-        f"/api/ops/workflows/{workflow_id}/confirm",
-        json={"confirmation_phrase": f"CONFIRM WORKFLOW {workflow_id}"},
-    ).json()["execution_token"]
-
-    edited_payload = _workflow_payload()
-    edited_payload["name"] = "Edited workflow"
-    edited = client.put(
-        f"/api/ops/workflows/{workflow_id}",
-        json={"workflow": edited_payload},
-    )
-    assert edited.status_code == 200
-    assert edited.json()["status"] == "draft"
-    denied = client.post(
-        f"/api/ops/workflows/{workflow_id}/execute",
-        json={"execution_token": execution_token, "operation": "preview"},
-    )
-    assert denied.status_code == 403
 
 
 # --- Provider adapters used by the IPC turn layer --------------------------
@@ -1421,13 +1011,102 @@ def test_anthropic_adapter_joins_text_blocks_and_ignores_thinking(monkeypatch):
     assert adapter._last_response_meta["reasoning_present"] is True
     assert adapter._last_response_meta["completion_tokens"] == 2
 
-def test_workflow_view_exposes_duration_minutes(client):
-    payload = _workflow_payload()
-    payload["duration_minutes"] = 60
-    created = client.post("/api/ops/workflows", json={"workflow": payload})
-    assert created.status_code == 201
-    assert created.json()["spec"]["duration_minutes"] == 60
-    fetched = client.get(f"/api/ops/workflows/{created.json()['id']}")
-    assert fetched.status_code == 200
-    assert fetched.json()["spec"]["duration_minutes"] == 60
+def test_conversation_files_are_isolated_and_removed_with_session(client):
+    root = "/api/ops/sessions"
+    first, second = [client.post(root).json()["id"] for _ in range(2)]
+    session = f"{root}/{first}"
+    assert client.patch(session, json={"title": "    "}).status_code == 400
+    assert client.patch(session, json={"title": " Notes "}).json()["title"] == "Notes"
+    assert client.get(session).json()["session"]["title"] == "Notes"
+    store = client.app.state.ipc.ops_agent_service.store
+    store.append_message(first, "user", "What changed?")
+    store.append_message(first, "assistant", "Notes updated.")
+    summary = client.get(session + "/summary").json()
+    assert summary == {"message_count": 2, "latest_request": "What changed?", "latest_reply": "Notes updated."}
+    files = session + "/workspace"
+    saved = client.post(files, files={"file": ("notes.md", b"# notes")})
+    assert saved.status_code == 201, saved.text
+    record = saved.json()
+    assert record["size"] == 7 and "path" not in record
+    assert client.get(files).json()["files"] == [record]
+    file_id = record["id"]
+    download = client.get(f"{files}/{file_id}")
+    assert download.content == b"# notes"
+    assert "HttpOnly" in saved.headers["set-cookie"]
+    cookies = dict(client.cookies)
+    client.cookies.clear()
+    try:
+        assert client.get(files).status_code == 403
+        assert client.get(f"{files}/{file_id}").status_code == 403
+        assert client.delete(f"{files}/{file_id}").status_code == 403
+        assert client.delete(session).status_code == 403
+    finally:
+        client.cookies.update(cookies)
+    assert download.headers["content-disposition"].startswith("attachment;")
+    assert client.get(f"{root}/{second}/workspace/{file_id}").status_code == 404
+    assert client.delete(f"{root}/{second}/workspace/{file_id}").status_code == 404
+    assert client.post(files, files={"file": ("../bad.txt", b"no")}).status_code == 400
+    assert client.get(session + "/summary").json() == summary
+    assert client.delete(f"{files}/{file_id}").status_code == 204
+    assert not client.get(files).json()["files"]
+    client.post(files, files={"file": ("again.txt", b"note")})
+    folder = client.app.state.ipc.ops_agent_service.store.root / "workspace" / "sessions" / first
+    assert folder.exists()
+    assert client.delete(session).status_code == 204
+    assert not folder.exists()
+    assert client.get(files).status_code == 404
 
+
+def test_platform_docs_are_read_only_and_discovered_at_runtime(client, tmp_path, monkeypatch):
+    from backend.ops import platform_docs
+
+    root = "/api/ops/platform-skills"
+    monkeypatch.setattr(platform_docs, "_ROOT", tmp_path.resolve())
+    assert client.get(root).json() == {"skills": []}
+    folder = tmp_path / "example"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text("---\nname: Notes\n---\n# Notes\n\nReference", encoding="utf-8")
+    (folder / "adapter.py").write_text("raise RuntimeError()", encoding="utf-8")
+    assert client.get(root).json()["skills"] == [{"id": "example", "name": "Notes", "description": "Reference"}]
+    assert client.get(root + "/example").json()["content"] == "# Notes\n\nReference"
+    assert client.get(root + "/missing").status_code == 404
+    assert client.post(root + "/example").status_code == 405
+
+
+def test_ops_composer_modes_context_and_export(client, monkeypatch):
+    import io
+    import zipfile
+
+    from backend.competition.conversation import Turn
+    from backend.ops.agent_bridge import OpsToolBridge
+
+    service = _configure_openai(client)
+    adapter = _streaming_adapter([Turn([{"role": "assistant", "content": "draft"}], [], "draft")])
+    models = []
+
+    class CaptureModel(adapter):
+        def __init__(self, config, **kwargs):
+            models.append(config.model)
+            super().__init__(config, **kwargs)
+
+    monkeypatch.setattr("backend.ops.agent_bridge.ConversationAdapter", CaptureModel)
+    result = client.post("/api/ops/chat/stream", json={
+        "message": "outline", "options": {"mode": "plan", "model": "gpt-4o"},
+    })
+    events = [json.loads(line) for line in result.text.splitlines() if line.strip()]
+    sid = events[-1]["response"]["session_id"]
+    assert models == ["gpt-4o"] and not adapter.instances[-1].tool_names
+    assert service.config_view()["model"] == "openai-model"
+    bridge = OpsToolBridge(service, sid, tools_enabled=False)
+    assert not bridge.execute("unavailable", {}, idempotency_key="test")["ok"]
+    context = client.get("/api/ops/context", params={"session_id": sid, "model": "gpt-4o"}).json()
+    assert context["used"] > 0 and context["limit"] > 0
+    assert not context["compacted"]
+    for i in range(128):
+        service.store.append_message(sid, "user", f"note {i}")
+    response = client.get(f"/api/ops/sessions/{sid}/export")
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+        assert set(bundle.namelist()) == {"activity.jsonl", "messages.jsonl"}
+        exported = [json.loads(line)["content"] for line in bundle.read("messages.jsonl").splitlines()]
+        assert exported == ["outline", "draft", *(f"note {i}" for i in range(128))]

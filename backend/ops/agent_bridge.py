@@ -14,30 +14,6 @@ from backend.agent.session import (
 # The Ops turn layer is the SDK adapter; the module-level name stays
 # patchable for tests that script provider responses.
 from backend.ops.sdk_adapter import SdkConversationAdapter as ConversationAdapter
-from backend.platform.presets import preset_tool_names
-
-PRESET_WORKFLOW_TOOLS = preset_tool_names()
-PROPOSE_WORKFLOW_TOOL = {
-    "name": "propose_platform_workflow",
-    "description": (
-        "Propose a declarative platform workflow. The workflow is saved as a "
-        "draft and needs no confirmation phrase: the operator reviews the stored "
-        "URL, method and JSON template and starts the run themselves. Never put "
-        "literal credentials in any field; use a {{secret.NAME}} alias."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "spec": {
-                "type": "object",
-                "description": "A PlatformWorkflowSpec object.",
-                "additionalProperties": True,
-            }
-        },
-        "required": ["spec"],
-        "additionalProperties": False,
-    },
-}
 
 
 class OpsSessionWriter(AgentSessionWriter):
@@ -55,28 +31,41 @@ class OpsSessionWriter(AgentSessionWriter):
 
 
 class OpsToolBridge:
-    """Adapt :class:`OpsToolExecutor` to the runtime's executor protocol."""
+    """Adapt the Ops tool executor to the runtime executor protocol."""
 
-    def __init__(self, service, session_id: str, *, on_event=None) -> None:
+    def __init__(
+        self,
+        service,
+        session_id: str,
+        *,
+        owner: str = "",
+        last_assistant_message_id: int | None = None,
+        on_event=None,
+        tools_enabled=True,
+    ) -> None:
+        self.tools_enabled = tools_enabled
         self.service = service
         self.session_id = session_id
+        self.owner = owner
+        self.last_assistant_message_id = last_assistant_message_id
         self.on_event = on_event
         self.tool_events: list[dict[str, Any]] = []
-        self.proposals: list[dict[str, Any]] = []
-        self.proposal_errors: list[str] = []
+        self.dispatch: dict[str, Any] | None = None
         self.pending_question = False
 
     def execute(
         self, name: str, arguments: dict[str, Any], *, idempotency_key: str
     ) -> dict[str, Any]:
         del idempotency_key
-        if name == PROPOSE_WORKFLOW_TOOL["name"]:
-            return self._propose(arguments)
-        result = self.service._run_ops_tool(name, arguments, self.session_id)
-        if name in PRESET_WORKFLOW_TOOLS and result.get("id"):
-            workflow_id = str(result["id"])
-            if not any(item.get("id") == workflow_id for item in self.proposals):
-                self.proposals.append(result)
+        if not self.tools_enabled:
+            return {"ok": False, "error": "Tools are disabled for this message"}
+        result = self.service._run_ops_tool(
+            name,
+            arguments,
+            self.session_id,
+            owner=self.owner,
+            last_assistant_message_id=self.last_assistant_message_id,
+        )
         self.tool_events.append(
             {
                 "name": name,
@@ -84,29 +73,13 @@ class OpsToolBridge:
                 "ok": bool(result.get("ok", True)),
             }
         )
+        if name == "propose_project_dispatch" and result.get("ok"):
+            self.dispatch = result
         if name == "question" and result.get("state") == "pending":
             self.pending_question = True
         if self.on_event is not None:
             self.on_event(name, arguments, result)
         return result
-
-    def _propose(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        spec = arguments.get("spec")
-        if not isinstance(spec, dict):
-            return {"ok": False, "error": "spec must be an object"}
-        try:
-            view = self.service._save_workflow_proposal(spec, self.session_id)
-        except (TypeError, ValueError) as exc:
-            message = f"The proposed workflow was not saved: {exc}"
-            self.proposal_errors.append(message)
-            return {"ok": False, "error": message}
-        self.proposals.append(view)
-        return {
-            "ok": True,
-            "workflow_id": view.get("id"),
-            "status": view.get("status"),
-            "note": "Saved as a draft; preflight it, then let the operator press Start.",
-        }
 
 
 def ensure_ops_agent_session(
