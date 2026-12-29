@@ -42,6 +42,8 @@ def search(
     category: str | None = None,
     limit: int = 5,
 ) -> list[tuple[Memory, float]]:
+    if limit <= 0:
+        return []
     terms = _query_terms(query)
     candidates = store.list(category)
     scored = [(m, score_memory(m, terms)) for m in candidates]

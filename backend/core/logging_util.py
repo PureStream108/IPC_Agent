@@ -57,6 +57,13 @@ class IPCLogger:
         with self._project_locks[hash(project_id) % len(self._project_locks)]:
             self._filename_cache[project_id] = log_name(filename)
 
+    def project_lock(self, project_id: str) -> threading.RLock:
+        return self._project_locks[hash(project_id) % len(self._project_locks)]
+
+    def archive_sources(self, project_id: str) -> dict[str, Path]:
+        filename = self._project_filename(project_id)
+        return {kind: self.root / folder / filename for kind, folder in self.KINDS.items()}
+
     def _path_lock(self, path: Path) -> threading.RLock:
         return self._file_locks[hash(path) % len(self._file_locks)]
 

@@ -3,7 +3,7 @@ function ipcSettings() {
       async openIPCConfig(){
         this.cfg=await this.api("GET","/config");
         try{ this.opsCfg=await this.api("GET","/api/ops/config"); }catch(error){ this.opsCfg=null; }
-        this.health={}; this._edits={}; this._removedMembers=[]; this.showIPC=true;
+        this.configVersion++; this.health={}; this._edits={}; this._removedMembers=[]; this.showIPC=true;
       },
       escapeAttr(value){ return String(value??"").replaceAll("&","&amp;").replaceAll('"',"&quot;").replaceAll("<","&lt;").replaceAll(">","&gt;"); },
       llmFields(name, obj){
@@ -24,34 +24,37 @@ function ipcSettings() {
         </div>`;
       },
       _edits: {},
-      pendingQuestions: [], questionAnswers: {}, questionExpanded: {}, questionCollapsed: {}, questionBusy: false, questionError: "",
+      questionRequest:0, pendingQuestions: [], questionAnswers: {}, questionExpanded: {}, questionCollapsed: {}, questionBusy: false, questionError: "",
       async loadQuestions(){
-        const sessionId=this.opsSessionId;
+        const sessionId=this.opsSessionId, version=++this.questionRequest;
         if(!sessionId){ this.pendingQuestions=[]; return; }
         try{
           const result=await this.api("GET","/questions?session_id="+encodeURIComponent(sessionId));
-          if(sessionId===this.opsSessionId) this.pendingQuestions=result.questions||[];
-        }catch(error){ if(sessionId===this.opsSessionId) this.pendingQuestions=[]; }
+          if(sessionId===this.opsSessionId && version===this.questionRequest) this.pendingQuestions=result.questions||[];
+        }catch(error){ if(version===this.questionRequest) this.questionError=error.message; }
       },
       async answerQuestion(questionId){
-        const question=this.pendingQuestions.find(item=>item.id===questionId)||this.pendingQuestions[0];
+        const sessionId=this.opsSessionId, queue=this.opsNextCalls, options=this.opsOptions?.();
+        const question=this.pendingQuestions.find(item=>item.id===questionId);
         if(this.questionBusy||!question) return;
         const value=this.questionAnswers[question.id]||"";
         if(!value.trim()) return;
         this.questionBusy=true; this.questionError="";
         try{
-          await this.api("POST","/questions/"+question.id+"/answer",{session_id:this.opsSessionId,value});
+          await this.api("POST","/questions/"+question.id+"/answer",{session_id:sessionId,value});
           delete this.questionAnswers[question.id];
-          await this.loadQuestions();
-          this.opsNextCalls.push({
+          queue.push({
             id:"answer-"+question.id,
             message:"已回答问题「"+question.title+"」："+value
               +"\n\n请使用该问题原本的 operation key 读取答案，并继续之前的操作。",
-            attachments:[]
+            attachments:[],options
           });
+          if(this.opsSessionId!==sessionId) return;
+          await this.loadQuestions();
+          if(this.opsSessionId!==sessionId) return;
           await this.drainOpsNextCalls();
           this.scrollOpsToLatest(true);
-        }catch(error){ this.questionError=error.message; }
+        }catch(error){ if(this.opsSessionId===sessionId) this.questionError=error.message; }
         finally{ this.questionBusy=false; }
       },
       showSkills: false, skillPackages: [], skillTree: {}, skillFolders: [],
@@ -129,30 +132,52 @@ function ipcSettings() {
       },
       async selectLegacyMember(name){
         this.cfg=await this.api("PUT","/config",{use_legacy_member:name});
+        this.configVersion++; this.health={};
         delete this._edits.member;
         this.flash("Shared Member configuration selected");
       },
       async clearMemberBackup(){
         this.cfg=await this.api("PUT","/config",{clear_member_backup:true});
+        this.configVersion++; this.health={};
         delete this._edits.member_backup;
         this.flash("backup slot cleared");
       },
-      setField(name, field, value){ (this._edits[name]=this._edits[name]||{})[field]=value; },
+      configVersion:0, savingConfig:false,
+      setField(name, field, value){
+        this.configVersion++; this.health={};
+        const edit=this._edits[name] ||= {};
+        if(field==='api_key' && !value.trim()) delete edit[field];
+        else edit[field]=value;
+        if(!Object.keys(edit).length) delete this._edits[name];
+      },
       async saveIPC(){
-        const body={}; if(this._edits.diamond) body.diamond=this._edits.diamond;
-        if(this._edits.member) body.member=this._edits.member;
-        if(this._edits.member_backup) body.member_backup=this._edits.member_backup;
-        this.cfg=await this.api("PUT","/config",body);
-        if(this._edits.ops_agent) this.opsCfg=await this.api("PUT","/api/ops/config",this._edits.ops_agent);
-        this._edits={}; this._removedMembers=[]; this.flash("config saved");
+        if(this.savingConfig) return;
+        this.savingConfig=true; this.configVersion++; this.health={};
+        const {ops_agent,...main}=JSON.parse(JSON.stringify(this._edits));
+        let saved=false;
+        try{
+          if(Object.keys(main).length){
+            this.cfg=await this.api('PUT','/config',main);
+            for(const name of Object.keys(main)) delete this._edits[name];
+            saved=true;
+          }
+          if(ops_agent){
+            this.opsCfg=await this.api('PUT','/api/ops/config',ops_agent);
+            delete this._edits.ops_agent;
+          }
+          this.flash('config saved');
+        }catch(error){this.flash((saved?'主配置已保存；对话配置未保存：':'')+error.message);}
+        finally{this.savingConfig=false;}
       },
       async runHealth(){
-        const result=await this.api("POST","/config/health"); this.health=result.results;
+        const version=++this.configVersion;
+        const result=await this.api('POST','/config/health');
+        const health=result.results;
         if(this.opsCfg?.configured){
-          try{ this.health={...this.health,ops_agent:await this.api("POST","/api/ops/config/health")}; }
-          catch(error){ this.health={...this.health,ops_agent:{ok:false}}; }
+          try{ health.ops_agent=await this.api('POST','/api/ops/config/health'); }
+          catch{ health.ops_agent={ok:false}; }
         }
-        this.flash("health checked");
+        if(version===this.configVersion){ this.health=health; this.flash('health checked'); }
       },
 
       async openMemory(){
@@ -197,6 +222,6 @@ function ipcSettings() {
           this.memories=await this.api("GET","/memory");
         }finally{ this.savingMemory=false; }
       },
-      async deriveMemory(){ const r=await this.api("POST","/memory/derive"); this.flash("exported: "+r.vault); },
+      async deriveMemory(){ const r=await this.api("POST","/memory/derive"); this.flash("exported: "+r.vault+(r.conflicts?.length?" · 已保留冲突文件 "+r.conflicts.length:"")); },
   };
 }

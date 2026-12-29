@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import psycopg
 import pytest
 import uvicorn
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
@@ -44,6 +44,7 @@ def admin_app(tmp_path):
     state.config_lock = threading.RLock()
     state.config_dir = write_mock_config(tmp_path / "config")
     state.config = load_config(state.config_dir)
+    state.export_lock = threading.RLock()
     state.orchestrator = None
     state.pool, state.network, state.limiter = MagicMock(), MagicMock(), MagicMock()
     app.state.ipc = state
@@ -103,12 +104,14 @@ def test_duplicate_and_failed_attachments(admin, monkeypatch):
 
     with pytest.raises(OSError, match="stream interrupted"):
         project.upload_attachment(
-            pid, UploadFile(BrokenStream(b"abc"), filename="broken"), state
+            pid, Request({"type": "http", "headers": []}),
+            UploadFile(BrokenStream(b"abc"), filename="broken"), state,
         )
     monkeypatch.setattr(project, "MAX_PROJECT_ATTACHMENT_BYTES", 2)
     with pytest.raises(HTTPException) as error:
         project.upload_attachment(
-            pid, UploadFile(io.BytesIO(b"abc"), filename="large"), state
+            pid, Request({"type": "http", "headers": []}),
+            UploadFile(io.BytesIO(b"abc"), filename="large"), state,
         )
     assert error.value.status_code == 413
     assert list(path.parent.iterdir()) == [path]

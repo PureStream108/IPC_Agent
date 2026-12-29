@@ -34,7 +34,7 @@ def _completed_writeups(state: AppState, errors: list | None = None) -> list[dic
     with state.db.connect() as conn:
         rows = conn.execute(
             """
-            SELECT id, title, status, wp_path, updated_at, created_at
+            SELECT id, title, status, wp_path, updated_at, created_at, archive_uid
             FROM projects
             WHERE status IN ('solved','completed') AND wp_path IS NOT NULL
             ORDER BY created_at, id
@@ -50,7 +50,7 @@ def _completed_writeups(state: AppState, errors: list | None = None) -> list[dic
             continue
         filename = numbered_filename(row["title"], ".md", used, fallback=row["id"])
         used.add(filename)
-        archive_id = project_archive_id(str(row["id"]), str(row["created_at"]))
+        archive_id = project_archive_id(str(row["id"]), str(row["created_at"]), row.get("archive_uid"))
         live_archive_ids.add(archive_id)
         out.append(
             {

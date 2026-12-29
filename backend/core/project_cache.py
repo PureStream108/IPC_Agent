@@ -112,7 +112,7 @@ class BoundedCache(Generic[T]):
 
 
 project_detail_cache: BoundedCache = BoundedCache(configured_limit(), "project_detail")
-project_list_cache: BoundedCache = BoundedCache(1, "project_list")
+project_list_cache: BoundedCache = BoundedCache(min(1, project_detail_cache.limit), "project_list")
 
 
 def invalidate_project(project_id: str) -> None:
@@ -127,5 +127,5 @@ def reset_caches() -> None:
 
     project_detail_cache.limit = configured_limit()
     project_detail_cache.clear()
-    project_list_cache.limit = 1
+    project_list_cache.limit = min(1, project_detail_cache.limit)
     project_list_cache.clear()

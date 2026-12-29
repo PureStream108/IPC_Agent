@@ -45,7 +45,7 @@ def export_log_path(state: AppState, kind: str, filename: str):
 def project_log_rows(conn) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT id, title, status, created_at, log_filename
+        SELECT id, title, status, created_at, log_filename, archive_uid
         FROM projects
         ORDER BY created_at, id
         """
@@ -56,6 +56,7 @@ def project_log_rows(conn) -> list[dict]:
             "title": str(row["title"]),
             "status": str(row["status"]),
             "created_at": str(row["created_at"]),
+            "archive_uid": row.get("archive_uid"),
             "log_filename": str(row["log_filename"] or "") or f"{row['id']}.jsonl",
         }
         for row in rows
@@ -110,7 +111,7 @@ def read_project_logs(competition_id: str = "", state: AppState = _GET_STATE_DEP
     logs = []
     live_archive_ids: set[str] = set()
     for project in projects:
-        live_archive_ids.add(project_archive_id(project["project_id"], project["created_at"]))
+        live_archive_ids.add(project_archive_id(project["project_id"], project["created_at"], project.get("archive_uid")))
         item = {
             "project_id": project["project_id"],
             "title": project["title"],

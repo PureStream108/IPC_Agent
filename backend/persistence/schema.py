@@ -7,7 +7,7 @@ from backend.competition.collaboration_schema import COLLABORATION_SCHEMA
 from backend.foundation.schema import FOUNDATION_COMPATIBILITY_STATEMENTS, FOUNDATION_SCHEMA
 from backend.pentest.schema import PENTEST_SCHEMA
 from backend.platform_skills.schema import PLATFORM_SKILLS_SCHEMA
-from backend.projects.schema import PROJECT_SCHEMA
+from backend.projects.schema import PROJECT_RECORDS, PROJECT_SCHEMA
 from backend.browser.schema import BROWSER_SCHEMA
 from backend.ops.schema_ops import OPS_MANAGEMENT_SCHEMA
 from backend.workers.schema import WORKER_SCHEMA
@@ -298,6 +298,7 @@ SCHEMA_STATEMENTS = (
     *FOUNDATION_SCHEMA,
     *WORKER_SCHEMA,
     *PROJECT_SCHEMA,
+    *PROJECT_RECORDS,
     *PLATFORM_SKILLS_SCHEMA,
     *BROWSER_SCHEMA,
     *OPS_MANAGEMENT_SCHEMA,
