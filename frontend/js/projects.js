@@ -3,7 +3,13 @@ function ipcProjects() {
       detailRequest: 0, detailStale:false, listRequest: 0, deletingId: null,
       hintDrafts: new Map(), savingHints: new Set(),
       projectReady(){ return !!this.selectedId && !this.detailStale && this.current?.project?.id===this.selectedId; },
-      creatingProject: false,
+      creatingProject: false, stoppingAll:false,
+      projectRequest:null, uploadKeys:new WeakMap(),
+      requestKey(){
+        return Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16).padStart(8,'0')).join('');
+      },
+      isActiveProject(p){return p?.status==='running'|| (!!p?.queued && ['created','stopped','parked'].includes(p.status));},
+      canResumeProject(p){return !!p && !p.queued && ['parked','stopped','timeout','infra_error','failed'].includes(p.status);},
       pendingProject: null,
       pendingFiles: [],
       projectFormError: '',
@@ -56,13 +62,14 @@ function ipcProjects() {
         try{ detail=await this.api("GET","/projects/"+encodeURIComponent(id), undefined, headers, meta); }
         catch(error){
           if(request!==this.detailRequest || id!==this.selectedId) return false;
-          if(error.status===404 || !this.current){ this.resetSelection(null); return false; }
+          if(error.status===404){ this.resetSelection(null); return false; }
+          this.detailStale=true;
           throw error;
         }
         if(id !== this.selectedId || request !== this.detailRequest) return false;
+        this.detailStale=!!meta.stale;
         if(detail){
           this._detailEtag = meta.etag || ""; this._detailEtagId = id;
-          this.detailStale=!!meta.stale;
           this.current = detail;
         }
         if(this.current && this.current.project.category === "pentest") await this.loadPentest(id);
@@ -77,7 +84,7 @@ function ipcProjects() {
       resetSelection(id){
         if(this.selectedId && this.newHint) this.hintDrafts.set(this.selectedId,this.newHint);
         this.newHint=this.hintDrafts.get(id)||{content:"",creator:"human"};
-        this.detailRequest++; this.current=null;
+        this.detailRequest++; this.current=null; this.detailStale=false; this.logRequest++; this._loadingLog=null;
         if(this.showWP && this.wpSource==="project" && this.wpProjectId!==id) this.closeProjectWP();
         this._detailEtag=""; this._detailEtagId=null;
         this.selectedId=id; this.selectedNode=null; this.ctfInspectorOpen=false; this.pentestSelected=null; this.pentestBoard=null; this.pentestGraph=null; this.pentestRequest++; this.pentestInspectorOpen=false; this.sideTab=this.workspaceMode==='pentest' ? 'pentest' : 'detail';
@@ -93,7 +100,7 @@ function ipcProjects() {
       },
       closeProjectForm(){
         this.showNewProject=false;
-        this.pendingProject=null; this.pendingFiles=[]; this.projectFormError='';
+        this.pendingProject=null; this.projectRequest=null; this.pendingFiles=[]; this.projectFormError='';
         this.$refs.npfile.value='';
         this.np={title:'',category:'web',origin:'',goal:'',hints:[{content:''}]};
       },
@@ -115,7 +122,9 @@ function ipcProjects() {
           constraints: this.pentestConstraints.split("\n").map(s=>s.trim()).filter(Boolean),
           goals: this.pentestGoals.split("\n").map(s=>s.trim()).filter(Boolean)};
         if(!this.pendingProject){
-          const created=await this.api('POST','/projects',body);
+          const payload=JSON.stringify(body);
+          if(this.projectRequest?.payload!==payload) this.projectRequest={payload,key:this.requestKey()};
+          const created=await this.api('POST','/projects',body,{'Idempotency-Key':this.projectRequest.key});
           this.pendingProject=created.project;
           this.pendingFiles=Array.from(this.$refs.npfile.files);
         }
@@ -123,7 +132,10 @@ function ipcProjects() {
         for(const file of this.pendingFiles){
           const fd=new FormData(); fd.append('file',file);
           try {
-            const response=await fetch('/projects/'+project.id+'/attachments',{method:'POST',body:fd});
+            if(!this.uploadKeys.has(file)) this.uploadKeys.set(file,this.requestKey());
+            const response=await fetch('/projects/'+project.id+'/attachments',{
+              method:'POST',body:fd,headers:{'Idempotency-Key':this.uploadKeys.get(file)}
+            });
             if(!response.ok){
               const error=await response.json().catch(()=>null);
               throw new Error(error?.detail || 'HTTP '+response.status);
@@ -147,12 +159,12 @@ function ipcProjects() {
       async addHint(){
         const id=this.selectedId, draft=this.newHint;
         if(!this.projectReady() || this.savingHints.has(id)) return;
-        const text=draft.content, content=text.trim(), creator=(draft.creator||"human").trim()||"human";
+        const initialCreator=draft.creator, text=draft.content, content=text.trim(), creator=(draft.creator||"human").trim()||"human";
         if(!content) return;
         this.savingHints.add(id);
         try{
           await this.api("POST","/projects/"+encodeURIComponent(id)+"/hints",{content,creator});
-          if(draft.content===text) draft.content="";
+          if(draft.content===text && draft.creator===initialCreator) draft.content="";
           if(this.selectedId===id){ await this.loadProject(id); this.flash("hint recorded"); }
         }finally{ this.savingHints.delete(id); }
       },
@@ -160,11 +172,20 @@ function ipcProjects() {
       async resumeSolve(){ const r=await this.api("POST","/projects/"+this.selectedId+"/resume"); this.flash("IPC queued: "+(r.phase||r.status)); await this.loadProject(this.selectedId); this.renderGraph(); },
       async stopSolve(){ await this.api("POST","/projects/"+this.selectedId+"/stop"); await this.loadProject(this.selectedId); },
       async stopAll(){
-        const active = this.workspaceProjects().filter(p=>!["solved","completed","stopped","timeout","infra_error","failed"].includes(p.status));
-        if(!active.length) return;
-        if(!confirm("Stop active projects in this workspace?")) return;
-        for(const project of active) await this.api("POST","/projects/"+project.id+"/stop");
-        await this.loadProjects();
+        const active=this.workspaceProjects().filter(p=>this.isActiveProject(p));
+        if(this.stoppingAll || !active.length || !confirm('Stop active projects in this workspace?')) return;
+        this.stoppingAll=true;
+        const failed=[];
+        try{
+          for(const {id} of active){
+            try{ await this.api('POST','/projects/'+encodeURIComponent(id)+'/stop'); }
+            catch{ failed.push(id); }
+          }
+        }finally{
+          await Promise.allSettled([this.loadProjects(),this.selectedId && this.loadProject(this.selectedId)]);
+          this.stoppingAll=false;
+          if(failed.length) this.flash('未停止：'+failed.join(', '));
+        }
       },
       async deleteProject(){
         if(!this.projectReady() || this.deletingId) return;

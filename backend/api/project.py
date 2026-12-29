@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TypeVar
 
@@ -112,8 +113,15 @@ def _log_saved(state, event: str, project_id: str, **fields) -> None:
         logging.getLogger(__name__).exception("Committed %s; logging failed for %s", event, project_id)
 
 
+def _request_id(request: Request) -> str | None:
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and (not key.strip() or len(key) > 128):
+        raise HTTPException(400, "invalid request identifier")
+    return key
+
+
 @router.post("/projects", response_model=ProjectDetail, status_code=201)
-def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPENDENCY):
+def create_project(body: CreateProjectRequest, request: Request, state: AppState = _GET_STATE_DEPENDENCY):
     if body.category not in CATEGORIES:
         raise HTTPException(400, f"category must be one of {CATEGORIES}")
     if body.pentest is not None:
@@ -126,7 +134,18 @@ def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPE
         if body.category != "pentest":
             raise HTTPException(400, "pentest setup requires pentest category")
     hints = [(h.content, h.creator) for h in (body.hints or [])]
+    key = _request_id(request)
     with state.db.connect() as conn:
+        if key:
+            digest = hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("create:" + key,))
+            previous = conn.execute(
+                "SELECT id, create_digest FROM projects WHERE create_request = %s FOR UPDATE", (key,)
+            ).fetchone()
+            if previous:
+                if previous["create_digest"] != digest:
+                    raise HTTPException(409, "request identifier reused with different project")
+                return _read_detail(conn, previous["id"])
         pid = project_store.create_project(
             conn,
             body.title,
@@ -136,7 +155,13 @@ def create_project(body: CreateProjectRequest, state: AppState = _GET_STATE_DEPE
             hints,
             external_id=(body.external_id or "").strip()[:240] or None,
             pentest_setup=body.pentest,
+            priority=body.priority,
         )
+        if key:
+            conn.execute(
+                "UPDATE projects SET create_request=%s, create_digest=%s WHERE id=%s",
+                (key, digest, pid),
+            )
         detail = _read_detail(conn, pid)
     project_list_cache.clear()
     if detail is not None:
@@ -192,39 +217,42 @@ def get_project(
 
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
-    with state.db.connect() as conn:
-        row = conn.execute(
-            "SELECT id, status, wp_path FROM projects WHERE id = %s FOR UPDATE", (project_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, "Project not found")
-        ownership = project_ownership(conn, [project_id]).get(project_id)
-        if ownership and ownership["ownership"] == "competition":
-            raise HTTPException(
-                409,
-                detail={
-                    "message": "run-owned projects keep their competition history",
-                    "run_id": ownership["run_id"],
-                    "challenge_id": ownership["challenge_id"],
-                    "control": f"/api/runs/{ownership['run_id']}/stop",
-                },
-            )
-        if row["status"] in {"solved", "completed"}:
-            try:
-                archive_completed_project(
-                    state, project_id, connection=conn, allow_logs_only=not state.config.wp_enabled,
+    with ExitStack() as guard:
+        with state.db.connect() as conn:
+            row = conn.execute(
+                "SELECT id, status, wp_path FROM projects WHERE id = %s FOR UPDATE", (project_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "Project not found")
+            ownership = project_ownership(conn, [project_id]).get(project_id)
+            if ownership and ownership["ownership"] == "competition":
+                raise HTTPException(
+                    409,
+                    detail={
+                        "message": "run-owned projects keep their competition history",
+                        "run_id": ownership["run_id"],
+                        "challenge_id": ownership["challenge_id"],
+                        "control": f"/api/runs/{ownership['run_id']}/stop",
+                    },
                 )
-            except (OSError, ValueError, RuntimeError) as exc:
-                raise HTTPException(409, "历史归档尚未完成，已保留项目，请检查文档及日志后重试") from exc
-        state.pool.stop_project(project_id)
-        state.network.stop(project_id)
-        conn.execute(
-            "DELETE FROM workflow_challenges WHERE project_id = %s", (project_id,)
-        )
-        project_store.delete_project(conn, project_id)
-    invalidate_project(project_id)
-    if not state.finish_project_cleanup(project_id):
-        return JSONResponse({"cleanup_pending": True}, status_code=202)
+            guard.enter_context(state.export_lock)
+            guard.enter_context(state.logger.project_lock(project_id))
+            if row["status"] in {"solved", "completed"}:
+                try:
+                    archive_completed_project(
+                        state, project_id, connection=conn, allow_logs_only=not state.config.wp_enabled,
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise HTTPException(409, "历史归档尚未完成，已保留项目，请检查文档及日志后重试") from exc
+            state.pool.stop_project(project_id)
+            state.network.stop(project_id)
+            conn.execute(
+                "DELETE FROM workflow_challenges WHERE project_id = %s", (project_id,)
+            )
+            project_store.delete_project(conn, project_id)
+        invalidate_project(project_id)
+        if not state.finish_project_cleanup(project_id):
+            return JSONResponse({"cleanup_pending": True}, status_code=202)
 
 
 _REQUIRED_UPLOAD_FILE = File(...)
@@ -232,8 +260,9 @@ _REQUIRED_UPLOAD_FILE = File(...)
 
 @router.post("/projects/{project_id}/attachments")
 def upload_attachment(
-    project_id: str, file: UploadFile = _REQUIRED_UPLOAD_FILE, state: AppState = _GET_STATE_DEPENDENCY
+    project_id: str, request: Request, file: UploadFile = _REQUIRED_UPLOAD_FILE, state: AppState = _GET_STATE_DEPENDENCY
 ):
+    key = _request_id(request)
     filename = Path(file.filename or "").name
     if not filename or filename in {".", ".."}:
         raise HTTPException(400, "attachment filename is required")
@@ -248,6 +277,17 @@ def upload_attachment(
             ).fetchone() is None:
                 raise HTTPException(404, "Project not found")
             dest = state.attachments_dir(project_id) / filename
+            if key:
+                previous = conn.execute(
+                    "SELECT id,filename,path,created_at FROM attachments WHERE project_id=%s AND upload_request=%s",
+                    (project_id, key),
+                ).fetchone()
+                if previous:
+                    if previous["filename"] == filename and dest.is_file():
+                        with dest.open("rb") as saved:
+                            if hashlib.file_digest(saved, "sha256").digest() == hashlib.file_digest(file.file, "sha256").digest():
+                                return previous
+                    raise HTTPException(409, "upload identifier reused with different or missing file")
             try:
                 handle = dest.open("xb")
             except FileExistsError as exc:
@@ -260,6 +300,11 @@ def upload_attachment(
                         raise HTTPException(413, "attachment exceeds the size limit")
                     handle.write(chunk)
             att = project_store.create_attachment(conn, project_id, filename, str(dest))
+            if key:
+                conn.execute(
+                    "UPDATE attachments SET upload_request=%s WHERE project_id=%s AND id=%s",
+                    (key, project_id, att.id),
+                )
     except Exception:
         if created is not None:
             try:

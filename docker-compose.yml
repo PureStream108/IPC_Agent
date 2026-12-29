@@ -54,6 +54,13 @@ services:
       - START_MODE=${START_MODE:-Pentest}
       - IPC_TASK_IMAGE=ipc-task:${START_MODE:-Pentest}
       - IPC_DATABASE_URL=${IPC_DATABASE_URL:-postgresql://ipc:ipc@ipc-postgres:5432/ipc}
+      # Route model provider traffic through host proxy; keep CCB and local traffic direct.
+      - HTTP_PROXY=${IPC_PROXY:-http://host.docker.internal:7890}
+      - HTTPS_PROXY=${IPC_PROXY:-http://host.docker.internal:7890}
+      - http_proxy=${IPC_PROXY:-http://host.docker.internal:7890}
+      - https_proxy=${IPC_PROXY:-http://host.docker.internal:7890}
+      - NO_PROXY=${IPC_NO_PROXY:-localhost,127.0.0.1,ipc-postgres,.ccb.xctf.org.cn,ccb.xctf.org.cn,host.docker.internal}
+      - no_proxy=${IPC_NO_PROXY:-localhost,127.0.0.1,ipc-postgres,.ccb.xctf.org.cn,ccb.xctf.org.cn,host.docker.internal}
     volumes:
       # PostgreSQL owns runtime facts. ./data holds deployment-owned secrets,
       # IPC conversation files and the shared Artifact tree (workspaces,

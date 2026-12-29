@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -54,7 +54,7 @@ def delete_memory(memory_id: str, state: AppState = _GET_STATE_DEPENDENCY):
 
 
 @router.get("/memory/search")
-def search_memory(q: str, category: str | None = None, limit: int = 5, state: AppState = _GET_STATE_DEPENDENCY):
+def search_memory(q: str, category: str | None = None, limit: int = Query(5, ge=1, le=100), state: AppState = _GET_STATE_DEPENDENCY):
     results = mem_search(state.memory, q, category=category, limit=limit)
     with state.db.connect() as conn:
         flags = {
@@ -103,5 +103,7 @@ def memory_catalog_document(
 
 @router.post("/memory/derive")
 def derive_memory(state: AppState = _GET_STATE_DEPENDENCY):
-    vault = export_obsidian(state.memory, state.memory_export_dir / "vault")
-    return {"vault": str(vault)}
+    conflicts = []
+    with state.export_lock:
+        vault = export_obsidian(state.memory, state.memory_export_dir / "vault", conflicts=conflicts)
+    return {"vault": str(vault), "conflicts": conflicts}

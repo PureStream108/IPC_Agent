@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from backend.projects import store as project_store
-from backend.core.logging_util import IPCLogger
 from backend.core.project_cache import invalidate_project
 from backend.core.wp_writer import validate_writeup
 from backend.filename_util import safe_stem
@@ -18,9 +17,9 @@ _ARCHIVE_VERSION = 1
 _LOG_KINDS = ("project", "llm", "tool", "memory")
 
 
-def project_archive_id(project_id: str, created_at: str) -> str:
+def project_archive_id(project_id: str, created_at: str, uid: str | None = None) -> str:
     digest = hashlib.sha256(
-        f"{project_id}\0{created_at}".encode("utf-8", "replace")
+        f"{project_id}\0{uid or created_at}".encode("utf-8", "replace")
     ).hexdigest()[:16]
     return f"{safe_stem(project_id, fallback='project', max_length=64)}-{digest}"
 
@@ -65,14 +64,20 @@ def archive_completed_project(
                 f"project {project_id} does not have a valid final writeup: {'; '.join(writeup_errors)}"
             )
 
-    archive_id = project_archive_id(str(row["id"]), str(row["created_at"]))
+    archive_id = project_archive_id(str(row["id"]), str(row["created_at"]), row.get("archive_uid"))
     manifest_dir = state.log_export_dir / ".ipc-archives"
     manifest_path = manifest_dir / f"{archive_id}.json"
-    with state.export_lock:
+    with state.export_lock, state.logger.project_lock(project_id):
+        state.logger.remember_project_filename(project_id, row.get("log_filename"))
+        sources = state.logger.archive_sources(project_id)
+        signatures = {k: _signature(sources[k]) for k in _LOG_KINDS}
         existing = _read_manifest(manifest_path)
         if (
             existing and existing["archive_id"] == archive_id
             and existing["project_id"] == project_id and existing["created_at"] == str(row["created_at"])
+            and existing.get("log_digests") == signatures
+            and existing.get("foundation") == counts
+            and existing.get("title") == row["title"]
             and (content is None or existing["wp_filename"])
             and _complete(state, existing, verify=True)
             and (content is None or (state.wp_export_dir / existing["wp_filename"]).read_text(encoding="utf-8") == content)
@@ -110,11 +115,20 @@ def archive_completed_project(
             log_counts = {}
             for kind, folder in folders.items():
                 target = folder / log_filename
-                with target.open("x", encoding="utf-8") as handle:
+                with target.open("xb") as handle:
                     created.append(target)
-                    handle.write(
-                        IPCLogger.jsonl_text(state.logger.read_log(kind, project_id, None))
-                    )
+                    try:
+                        source = sources[kind].open("rb")
+                    except FileNotFoundError:
+                        source = None
+                    if source is not None:
+                        with source:
+                            for line in source:
+                                if not line.endswith(b"\n") or not isinstance(json.loads(line), dict):
+                                    raise ValueError(f"Incomplete {kind} log")
+                                handle.write(line)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 log_counts[kind] = state.logger.count_file(target)
 
             manifest = {
@@ -132,6 +146,7 @@ def archive_completed_project(
                 "logs_only": content is None,
                 "log_filename": log_filename,
                 "log_counts": log_counts,
+                "log_digests": signatures,
             }
             if not _complete(state, manifest, verify=True):
                 raise OSError("Archive verification failed")
@@ -159,6 +174,14 @@ def _publish_manifest(path: Path, value: dict) -> None:
             temp.unlink(missing_ok=True)
 
 
+def _signature(path: Path) -> str:
+    try:
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    except FileNotFoundError:
+        return hashlib.sha256(b"").hexdigest()
+
+
 def _complete(state, record: dict, *, verify: bool = False) -> bool:
     if not record.get("logs_only"):
         doc = state.wp_export_dir / record["wp_filename"]
@@ -168,6 +191,8 @@ def _complete(state, record: dict, *, verify: bool = False) -> bool:
     for kind in _LOG_KINDS:
         path = state.log_export_dir / state.logger.KINDS[kind] / record["log_filename"]
         if not path.is_file():
+            return False
+        if verify and (not isinstance(record.get("log_digests"), dict) or record["log_digests"].get(kind) != _signature(path)):
             return False
         if verify and (not isinstance(counts, dict) or counts.get(kind) != state.logger.count_file(path)):
             return False
@@ -194,20 +219,7 @@ def _foundation_counts(connection, project_id: str) -> dict[str, int]:
     """Snapshot the contract/observation counts the archive records with its files."""
 
     row = connection.execute(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM foundation_items i
-              WHERE i.project_id = %s) AS item_count,
-            (SELECT COUNT(*) FROM foundation_judgments j
-              WHERE j.project_id = %s AND j.result <> 'supported') AS open_item_count,
-            (SELECT COUNT(*) FROM foundation_observations o
-              WHERE o.project_id = %s) AS observation_count,
-            (SELECT COUNT(*) FROM foundation_work w
-              WHERE w.project_id = %s AND w.status IN ('open','claimed')) AS open_work_count,
-            (SELECT COUNT(DISTINCT w.member) FROM foundation_work w
-              WHERE w.project_id = %s AND w.member IS NOT NULL) AS member_count
-        """,
-        (project_id,) * 5,
+        project_store.PROJECT_TOTALS_SQL + " WHERE p.id = %s", (project_id,)
     ).fetchone()
     if row is None:
         return {}

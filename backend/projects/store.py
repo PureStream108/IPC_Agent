@@ -150,6 +150,8 @@ def project_meta(row: Any) -> ProjectMeta:
         runtime_error=row["runtime_error"],
         verdict=row.get("verdict"),
         priority=int(row.get("priority") or 0),
+        queued=row.get("queued_at") is not None,
+        ended_at=row.get("ended_at"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         reason=reason_from_row(row),
@@ -480,27 +482,27 @@ def project_detail(conn: Any, project_id: str) -> ProjectDetail | None:
     )
 
 
+PROJECT_TOTALS_SQL = """
+    SELECT p.*,
+        totals.item_count, totals.open_item_count,
+        (SELECT COUNT(*) FROM foundation_observations o WHERE o.project_id = p.id) AS observation_count,
+        (SELECT COUNT(*) FROM foundation_work w WHERE w.project_id = p.id AND w.status IN ('open','claimed')) AS open_work_count,
+        (SELECT COUNT(DISTINCT w.member) FROM foundation_work w WHERE w.project_id = p.id AND w.member IS NOT NULL) AS member_count
+    FROM projects p
+    CROSS JOIN LATERAL (
+        SELECT COUNT(*) AS item_count,
+           COUNT(*) FILTER (WHERE i.required AND j.result IS DISTINCT FROM 'supported') AS open_item_count
+        FROM foundation_items i
+        LEFT JOIN foundation_judgments j USING (project_id, contract_version, item_key)
+        WHERE i.project_id = p.id AND i.contract_version = (
+        SELECT MAX(version) FROM foundation_contracts WHERE project_id = p.id
+        )
+    ) totals
+"""
+
+
 def project_summaries(conn: Any) -> list[ProjectSummary]:
-    rows = conn.execute(
-        """
-        SELECT p.*,
-            totals.item_count, totals.open_item_count,
-            (SELECT COUNT(*) FROM foundation_observations o WHERE o.project_id = p.id) AS observation_count,
-            (SELECT COUNT(*) FROM foundation_work w WHERE w.project_id = p.id AND w.status IN ('open','claimed')) AS open_work_count,
-            (SELECT COUNT(DISTINCT w.member) FROM foundation_work w WHERE w.project_id = p.id AND w.member IS NOT NULL) AS member_count
-        FROM projects p
-        CROSS JOIN LATERAL (
-            SELECT COUNT(*) AS item_count,
-                   COUNT(*) FILTER (WHERE i.required AND j.result IS DISTINCT FROM 'supported') AS open_item_count
-            FROM foundation_items i
-            LEFT JOIN foundation_judgments j USING (project_id, contract_version, item_key)
-            WHERE i.project_id = p.id AND i.contract_version = (
-                SELECT MAX(version) FROM foundation_contracts WHERE project_id = p.id
-            )
-        ) totals
-        ORDER BY p.created_at
-        """
-    ).fetchall()
+    rows = conn.execute(PROJECT_TOTALS_SQL + " ORDER BY p.created_at").fetchall()
     result: list[ProjectSummary] = []
     for row in rows:
         meta = project_meta(row)

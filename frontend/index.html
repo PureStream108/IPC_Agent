@@ -61,7 +61,7 @@
 
   <div class="bg-white/70 border-b border-slate-200/60 px-4 py-2 flex items-center gap-2 shrink-0">
     <button class="h-7 px-2.5 rounded-lg border border-amber-200 text-xs text-amber-700 hover:bg-amber-50 transition inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
-      :disabled="!hasActive" @click="stopAll()" title="Stop active projects in this workspace">
+      :disabled="!hasActive || stoppingAll" @click="stopAll()" title="Stop active projects in this workspace">
       <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg>
       Stop Active
     </button>
@@ -158,8 +158,8 @@
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M16 3h3a2 2 0 0 1 2 2v3"/><path d="M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
           </button>
           <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.status==='created'" @click="startSolve()">Start</button>
-          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="current && ['stopped','timeout','infra_error','failed'].includes(current.project.status)" @click="resumeSolve()">Resume</button>
-          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.status==='running'" @click="stopSolve()">Stop</button>
+          <button class="btn h-7 px-2.5 rounded-lg text-xs" x-show="current && canResumeProject(current.project)" @click="resumeSolve()">Resume</button>
+          <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && isActiveProject(current.project)" @click="stopSolve()">Stop</button>
           <button class="btn-ghost h-7 px-2.5 rounded-lg text-xs" x-show="current && current.project.wp_path" @click="openWP()">WP</button>
           <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=yaml'" download>Export</a>
           <a class="btn-ghost h-7 px-2.5 rounded-lg text-xs inline-flex items-center justify-center leading-none" x-show="selectedId" :href="'/projects/'+encodeURIComponent(selectedId)+'/export?format=timeline'" download>Timeline</a>
@@ -228,7 +228,7 @@
             <button class="pentest-tool" @click="openPentestRecords()">记录</button>
             <button class="pentest-tool" @click="openPentestReport()">报告</button>
             <button x-show="current?.project?.status==='running'" class="pentest-tool" @click="api('POST','/projects/'+selectedId+'/pause').then(()=>loadProject(selectedId))">暂停</button>
-            <button x-show="current?.project?.status==='stopped'" class="pentest-tool" @click="resumeSolve()">继续</button>
+            <button x-show="canResumeProject(current?.project)" class="pentest-tool" @click="resumeSolve()">继续</button>
             <button class="pentest-tool" @click="fit()" title="适应视图">
               <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3m13 5h3a2 2 0 0 0 2-2v-3"/></svg>
               适应视图
@@ -777,6 +777,7 @@
   </div>
 
   <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showIPC" x-cloak>
+    <fieldset class="contents" :disabled="savingConfig">
     <div class="panel rounded-2xl w-[720px] max-h-[90vh] overflow-y-auto p-5">
       <div class="flex items-center justify-between mb-4">
         <div class="text-lg font-semibold text-slate-700">Config</div>
@@ -806,7 +807,7 @@
           </div>
           <div class="rounded-2xl border border-slate-200 bg-white p-3 mb-3">
             <div class="text-sm font-semibold text-slate-700 mb-1">Member (backup) · 5 seats <span class="text-[10px]" :class="health.member_backup?(health.member_backup.skipped?'text-slate-400':(health.member_backup.ok?'text-emerald-600':'text-rose-600')):'text-slate-400'" x-text="health.member_backup?(health.member_backup.skipped?'skipped':(health.member_backup.ok?'healthy':'unreachable')):''"></span></div>
-            <div x-html="llmFields('member_backup', cfg.member_backup || {api_format:'openai',api_surface:'auto',reasoning_effort:'max',model:'',base_url:'',api_key_set:false,api_key_preview:''})"></div>
+            <div x-html="llmFields('member_backup', cfg.member_backup || {api_format:'openai',api_surface:'auto',reasoning_effort:'high',model:'',base_url:'',api_key_set:false,api_key_preview:''})"></div>
             <div class="mt-2 flex justify-end" x-show="cfg.member_backup">
               <button class="btn-ghost text-xs px-2 py-1 rounded" @click="clearMemberBackup()">Clear backup slot</button>
             </div>
@@ -824,6 +825,7 @@
         </div>
       </template>
     </div>
+    </fieldset>
   </div>
 
   <div class="fixed inset-0 overlay flex items-center justify-center z-30 p-4" x-show="showMemory" x-cloak>
@@ -981,7 +983,7 @@
             <span class="relative inline-flex h-4 w-7 items-center rounded-full transition-colors" :class="wpEnabled?'bg-emerald-500':'bg-slate-300'">
               <span class="absolute left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform" :class="wpEnabled?'translate-x-3':'translate-x-0'"></span>
             </span>
-            <input type="checkbox" class="sr-only" aria-label="WP 功能热开关" x-model="wpEnabled" @change="toggleWP()" />
+            <input type="checkbox" class="sr-only" aria-label="WP 功能热开关" x-model="wpEnabled" :disabled="savingWP" @change="toggleWP()" />
             <span x-text="wpEnabled?'WP 开':'WP 关'"></span>
           </label>
           <button class="btn-ghost px-3 py-1.5 rounded-lg text-sm" @click="deriveWP()">Derive</button>
@@ -1256,7 +1258,7 @@
                   <button type="button" class="ops-model-name" aria-label="选择模型" :title="opsModelName()+' '+opsEffort()" @click="showOpsPopover('model')"><span class="truncate" x-text="opsModelName()"></span><small x-show="opsEffort()" x-text="opsEffort()"></small></button>
                 </div>
                 <button type="button" class="h-8 w-8 rounded-lg bg-brand-500 text-white transition hover:bg-brand-600 disabled:opacity-30 inline-flex items-center justify-center"
-                  :disabled="!opsInput.trim() || (!opsCfg?.configured && opsPopover!=='slash' && !opsExactCommand(opsInput.trim()))" @click="sendOpsMessage()"
+                  :disabled="opsUploading || !opsInput.trim() || (!opsCfg?.configured && opsPopover!=='slash' && !opsExactCommand(opsInput.trim()))" @click="sendOpsMessage()"
                   :title="opsBusy?'Queue as the next message':'Send'">
                   <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg>
                 </button>
@@ -1407,7 +1409,7 @@
             <span class="relative inline-flex h-4 w-7 items-center rounded-full transition-colors" :class="wpEnabled?'bg-emerald-500':'bg-slate-300'">
               <span class="absolute left-0.5 h-3 w-3 rounded-full bg-white shadow transition-transform" :class="wpEnabled?'translate-x-3':'translate-x-0'"></span>
             </span>
-            <input type="checkbox" class="sr-only" aria-label="WP 功能热开关" x-model="wpEnabled" @change="toggleWP()" />
+            <input type="checkbox" class="sr-only" aria-label="WP 功能热开关" x-model="wpEnabled" :disabled="savingWP" @change="toggleWP()" />
             <span x-text="wpEnabled?'WP 开':'WP 关'"></span>
           </label>
           <div x-show="wpSource==='project'" x-cloak role="status" aria-live="polite"

@@ -7,6 +7,8 @@ import shutil
 import socket
 import threading
 import uuid
+
+import psycopg
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -55,8 +57,6 @@ class AppState:
         )
         self.config_dir = config_dir
         self.config_lock = threading.RLock()
-        if _env_flag("IPC_CLEAN_START"):
-            self._clean_runtime_state()
         self.config: AppConfig = load_config(config_dir)
 
         self.db = Database().configure(skip_if_migrated=True)
@@ -74,6 +74,8 @@ class AppState:
             _recovery_logger.warning("built-in memory seed skipped: %s", exc)
         self.registry = ToolRegistry().load()
         self.catalog = ToolCatalog.load(self.registry)
+        if _env_flag("IPC_CLEAN_START"):
+            self._clean_runtime_state()
         for directory in (
             self.projects_dir,
             self.wp_dir,
@@ -149,13 +151,58 @@ class AppState:
             )
 
     def _clean_runtime_state(self) -> None:
-        for target in (self.projects_dir, self.wp_dir, self.logs_dir):
-            if not target.exists():
-                continue
-            if target.is_dir():
-                shutil.rmtree(target, ignore_errors=True)
-            else:
-                target.unlink(missing_ok=True)
+        # Preserve recoverable files while clearing the active runtime.
+        backup = self.artifact_root / ".clean-backups" / uuid.uuid4().hex
+        moved = []
+        restored = []
+        try:
+            with self.db.connect() as conn:
+                records = conn.execute(
+                    "SELECT id, status, wp_path, log_filename FROM projects FOR UPDATE"
+                ).fetchall()
+                for target in (self.projects_dir, self.wp_dir, self.logs_dir):
+                    if target.exists():
+                        backup.mkdir(parents=True, exist_ok=True)
+                        saved = target.rename(backup / target.name)
+                        moved.append((saved, target))
+                for row in records:
+                    if row["status"] in {"solved", "completed"}:
+                        name = row["log_filename"] or row["id"] + ".jsonl"
+                        if Path(name).name != name or name in {".", ".."}:
+                            raise ValueError("invalid project log filename")
+                        for folder in IPCLogger.KINDS.values():
+                            src = backup / self.logs_dir.name / folder / name
+                            if src.is_file():
+                                target = self.logs_dir / folder / name
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                restored.append(target)
+                                shutil.copyfile(src, target)
+                    if not row["wp_path"]:
+                        continue
+                    path = Path(row["wp_path"])
+                    if path.is_relative_to(self.wp_dir):
+                        saved = backup / self.wp_dir.name / path.relative_to(self.wp_dir)
+                        if saved.is_file():
+                            conn.execute("UPDATE projects SET wp_path=%s WHERE id=%s", (str(saved), row["id"]))
+                for item in conn.execute("SELECT id,project_id,path FROM attachments FOR UPDATE").fetchall():
+                    path = Path(item["path"])
+                    if path.is_relative_to(self.projects_dir):
+                        saved = backup / self.projects_dir.name / path.relative_to(self.projects_dir)
+                        if saved.is_file():
+                            conn.execute(
+                                "UPDATE attachments SET path=%s WHERE project_id=%s AND id=%s",
+                                (str(saved), item["project_id"], item["id"]),
+                            )
+        except Exception:
+            for path in restored:
+                path.unlink(missing_ok=True)
+            for folder in {p.parent for p in restored}:
+                folder.rmdir()
+            if restored:
+                self.logs_dir.rmdir()
+            for saved, target in reversed(moved):
+                saved.rename(target)
+            raise
 
     def reload_config(self) -> None:
         with self.config_lock:
@@ -232,7 +279,7 @@ class AppState:
                 project_store.reset_project_counter_if_empty(conn)
                 self._reserve_existing_project_ids(conn)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, psycopg.Error):
             _recovery_logger.exception("Project cleanup pending: %s", project_id)
             return False
 

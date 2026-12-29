@@ -66,7 +66,8 @@ function ipcApp() {
         window._ipc = this;
         this.sidebarOpen = window.innerWidth >= 768;
         this.workspaceModes = [];
-        this.workspaceMode = localStorage.getItem("ipc.workspace") === "pentest" ? "pentest" : "ctf";
+        this.workspaceMode="ctf";
+      try{ if(localStorage.getItem("ipc.workspace")==="pentest") this.workspaceMode="pentest"; }catch{}
         this.ctfReducedMotion=window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
         this.edgeFlowEnabled=!this.ctfReducedMotion;
         try{ this.wpViewMode = localStorage.getItem("ipc.wp.viewMode") === "source" ? "source" : "preview"; }catch(error){}
@@ -115,25 +116,28 @@ function ipcApp() {
         this.stopEdgeFlow();
         this._clock=null; this._poll=null; this._appStarted=false;
       },
-      async tick() {
-        if(this._ticking) return;
-        if (typeof document !== "undefined" && document.hidden) return;
-        this._ticking=true;
-        this.nowMs = Date.now();
-        try{
-          await Promise.allSettled([this.loadProjects(),this.loadBroadcasts()]);
-          const id=this.selectedId;
-          if(id) await this.loadProject(id).then(changed=>{
-            if(changed && this.selectedId===id) this.renderGraph(false);
-          }).catch(()=>{});
-          const jobs=[];
-          if(this.selectedId && this.sideTab==='log') jobs.push(this.loadLog());
-          if(this.showOps && this.opsRunId && !this.opsStreaming) jobs.push(this.pollOpsRun());
-          if(this.showOps && this.opsSessionId) jobs.push(this.loadQuestions());
-          await Promise.allSettled(jobs);
-        }finally{ this._ticking=false; }
-      },
-      errorText(detail){
+      pollBusy:new Set(),
+    async tick(){
+      if(typeof document!=="undefined" && document.hidden) return;
+      this.nowMs=Date.now();
+      const jobs=[];
+      const poll=(key,load)=>{
+        if(this.pollBusy.has(key)) return;
+        this.pollBusy.add(key);
+        jobs.push(Promise.resolve().then(load).finally(()=>this.pollBusy.delete(key)));
+      };
+      poll('list',()=>this.loadProjects());
+      poll('broadcasts',()=>this.loadBroadcasts());
+      const id=this.selectedId;
+      if(id) poll('detail:'+id,async()=>{
+        if(await this.loadProject(id) && this.selectedId===id) this.renderGraph(false);
+      });
+      if(id && this.sideTab==='log') poll('log:'+id,()=>this.loadLog());
+      if(this.showOps && this.opsRunId && !this.opsStreaming) poll('run',()=>this.pollOpsRun());
+      if(this.showOps && this.opsSessionId) poll('questions',()=>this.loadQuestions());
+      await Promise.allSettled(jobs);
+    },
+    errorText(detail){
         if(Array.isArray(detail)) return detail.map(item=>this.errorText(item)).join("; ");
         if(!detail || typeof detail!=="object") return String(detail||"Request failed");
         const field=Array.isArray(detail.loc)?detail.loc.join(".")+": ":"";
@@ -142,7 +146,8 @@ function ipcApp() {
       async api(method, path, body, headers, meta) {
         const opt = { method, headers: Object.assign({}, headers||{}), credentials:"same-origin" };
         if (body !== undefined) { opt.headers["Content-Type"]="application/json"; opt.body=JSON.stringify(body); }
-        const r = await fetch(path, opt);
+        if(method==='GET' && typeof AbortSignal!=='undefined' && AbortSignal.timeout) opt.signal=AbortSignal.timeout(15000);
+      const r = await fetch(path, opt);
         const stale=r.headers.get("X-IPC-Stale")==="1";
         if(stale) this.flash("数据库暂不可用，正在显示最近的快照");
         if(meta){ meta.etag=r.headers.get("etag")||""; meta.stale=stale; }
@@ -159,7 +164,7 @@ function ipcApp() {
       },
       flash(m){ clearTimeout(this._toastTimer); this.toast=m; this._toastTimer=setTimeout(()=>this.toast="",2500); },
       countBy(s){ return this.projectStatusGroupCount(s); },
-      get hasActive(){ return this.workspaceProjects().some(p=>!["solved","completed","stopped","timeout","infra_error","failed"].includes(p.status)); },
+      get hasActive(){ return this.workspaceProjects().some(p=>this.isActiveProject(p)); },
       statusColor(s){ return {running:"text-teal-600",created:"text-slate-500",flag_found:"text-emerald-600",
         solved:"text-emerald-700",completed:"text-emerald-700",timeout:"text-orange-600",infra_error:"text-rose-600",failed:"text-rose-600",
         stopped:"text-amber-600",active:"text-teal-600",done:"text-slate-500",paused:"text-amber-600",idle:"text-slate-400"}[s]||"text-slate-500"; },
@@ -179,7 +184,7 @@ function ipcApp() {
       projectElapsed(project){
         const start = this.parseTimestamp(project?.created_at);
         if (start === null) return "--:--:--";
-        const frozen = ["solved","completed","stopped","timeout","infra_error","failed"].includes(project.status) ? this.parseTimestamp(project.flag_verified_at||project.updated_at) : null;
+        const frozen = ["solved","completed","stopped","timeout","infra_error","failed","parked"].includes(project.status) ? this.parseTimestamp(project.ended_at||project.flag_verified_at||project.updated_at) : null;
         const end = frozen === null ? this.nowMs : frozen;
         return this.formatDuration(Math.max(0, end - start));
       },

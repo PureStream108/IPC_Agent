@@ -57,19 +57,23 @@ def pause_solving(project_id: str, state: AppState = _GET_STATE_DEPENDENCY):
 
 @router.post("/projects/stop-all")
 def stop_all(state: AppState = _GET_STATE_DEPENDENCY):
-    stopped = []
+    stopped, failed = [], []
     with state.db.connect() as conn:
         rows = conn.execute(
-            "SELECT id FROM projects WHERE status NOT IN ('solved','completed','stopped')"
+            "SELECT id FROM projects WHERE status='running' OR "
+            "(queued_at IS NOT NULL AND status IN ('created','parked','stopped')) ORDER BY id"
         ).fetchall()
-        ids = [r["id"] for r in rows]
-    for pid in ids:
+    for row in rows:
+        pid = row["id"]
         try:
             project_control.stop_project(state, pid)
             stopped.append(pid)
         except project_control.ProjectControlError:
-            pass
-    return {"stopped": stopped, "stopped_runs": []}
+            failed.append(pid)
+    result = {"stopped": stopped, "stopped_runs": []}
+    if failed:
+        result["failed"] = failed
+    return result
 
 
 @router.post("/projects/{project_id}/resume")

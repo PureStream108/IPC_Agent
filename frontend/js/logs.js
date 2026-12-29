@@ -11,27 +11,33 @@ function ipcLogs() {
           try{ this.logEnabled=(await this.api("GET","/logs/status")).enabled; }catch{}
         }finally{ this.savingLog=false; }
       },
+      savingWP:false, logRequest:0,
       async toggleWP(){
-        try{
-          await this.api("PUT","/wp/status",{enabled:this.wpEnabled});
-          this.flash(this.wpEnabled ? "WP 已开启（立即生效）" : "WP 已关闭（立即生效）");
-        }catch(error){ this.wpEnabled=!this.wpEnabled; }
+        if(this.savingWP) return;
+        this.savingWP=true;
+        const enabled=this.wpEnabled;
+        try{ this.wpEnabled=(await this.api('PUT','/wp/status',{enabled})).enabled; }
+        catch{
+          this.wpEnabled=!enabled;
+          try{ this.wpEnabled=(await this.api('GET','/wp/status')).enabled; }catch{}
+        }finally{ this.savingWP=false; }
       },
       async loadLog(){
         const id=this.selectedId;
         if(!id || this._loadingLog===id) return;
+        const request=++this.logRequest;
         this._loadingLog=id;
         try{
           const p=await this.api("GET","/logs/"+id+"?kind=project&limit=80");
-          if(id!==this.selectedId) return;
+          if(request!==this.logRequest || id!==this.selectedId) return;
           const l=await this.api("GET","/logs/"+id+"?kind=llm&limit=80");
-          if(id!==this.selectedId) return;
+          if(request!==this.logRequest || id!==this.selectedId) return;
           this.logEntries=p.entries||[]; this.llmEntries=l.entries||[];
           const replay=await this.api("GET","/projects/"+encodeURIComponent(id)+"/replay");
-          if(id!==this.selectedId) return;
+          if(request!==this.logRequest || id!==this.selectedId) return;
           this.replayEvents=Array.isArray(replay?.events)?replay.events:[];
         }finally{
-          if(this._loadingLog===id) this._loadingLog=null;
+          if(request===this.logRequest) this._loadingLog=null;
         }
       },
       logSummary(e){ const k=Object.keys(e).filter(x=>!["ts","event","project_id"].includes(x)); return k.map(x=>x+"="+JSON.stringify(e[x])).join(" ").slice(0,160); },
@@ -89,7 +95,13 @@ function ipcLogs() {
           const params=new URLSearchParams({kind, limit:"400"});
           const cursor=this._logCursor;
           if(cursor){ params.set("after", String(cursor.offset)); if(cursor.fileId) params.set("file_id", cursor.fileId); if(cursor.fingerprint) params.set("fingerprint",cursor.fingerprint); }
-          const r=await this.api("GET","/logs/"+encodeURIComponent(item.project_id)+"?"+params.toString());
+          const url="/logs/"+encodeURIComponent(item.project_id)+"?";
+          let r=await this.api("GET",url+params.toString());
+          if(token!==this.globalLogToken) return;
+          if(r?.has_more){
+            r=await this.api('GET',url+new URLSearchParams({kind,limit:'400'}));
+            r.reset=true;
+          }
           if(token!==this.globalLogToken) return;
           const incoming=r?.entries||[];
           const offset=typeof r?.next_offset==="number" ? r.next_offset : null;

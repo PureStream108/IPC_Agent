@@ -67,6 +67,8 @@ class ProjectMeta(BaseModel):
     runtime_error: str | None = None
     verdict: str | None = None
     priority: int = 0
+    queued: bool = False
+    ended_at: str | None = None
     created_at: str
     updated_at: str
     reason: ProjectReason | None = None
